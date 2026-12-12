@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-TDOX v40 — universal, read-only OSINT checks.
+TDOX v41 — universal, read-only OSINT checks.
 
 Targets: username, email, discord id, phone, ip, domain, wallet and url.
 A profile counts as a hit only when the username appears in the page's own
@@ -59,7 +59,7 @@ try:  # optional: offline phone parsing, carrier and timezone data
 except ImportError:  # pragma: no cover - optional dependency
     phonenumbers = None
 
-VERSION = "40.0"
+VERSION = "41.0"
 
 # --------------------------------------------------------------------------
 # configuration
@@ -181,6 +181,7 @@ class Config:
     find_token: bool = False
     save_token: Optional[str] = None
     forget_token: bool = False
+    doctor: bool = False
 
 
 CFG = Config()
@@ -247,6 +248,7 @@ def _defaults() -> Dict[str, Any]:
         "verbose": False, "list_sites": False, "keep_cases": 20,
         "fail_on_change": False, "variants": 0, "webhook": None,
         "audit": 0, "no_wmn": False, "tool": None, "list_tools": False,
+        "doctor": False,
         "phone_region": None, "config_path": "", "strict": True,
         "find_token": False, "save_token": None, "forget_token": False,
     }
@@ -390,6 +392,8 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
                         help="exit with code 4 when hits or fields change")
     parser.add_argument("--config", metavar="PATH", default=None,
                         help="config file (default ~/.tdox/config.json)")
+    parser.add_argument("--doctor", action="store_true", default=None,
+                        help="check the install, data dir, tokens and endpoints")
     parser.add_argument("--version", action="version", version=f"tdox {VERSION}")
 
     ns = parser.parse_args(list(argv) if argv is not None else None)
@@ -1523,6 +1527,7 @@ chesscom|https://www.chess.com/member/{u}|gaming
 roblox|https://www.roblox.com/user.aspx?username={u}|gaming
 faceit|https://www.faceit.com/en/players/{u}|gaming
 twitch|https://www.twitch.tv/{u}|video
+tiktok|https://www.tiktok.com/@{u}|video
 kick|https://kick.com/{u}|video
 dlive|https://dlive.tv/{u}|video
 trovo|https://trovo.live/s/{u}|video
@@ -2113,7 +2118,7 @@ BANNER = [
     "      ██║   ██║  ██║██║   ██║ ██╔██╗ ",
     "      ██║   ██████╔╝╚██████╔╝██╔╝ ██╗",
     "      ╚═╝   ╚═════╝  ╚═════╝ ╚═╝  ╚═╝",
-    "       investigation engine v37",
+    "       investigation engine v41",
 ]
 
 
@@ -2713,6 +2718,60 @@ async def tryhackme_check(session, username: str,
                confidence=85, extra={"bio": bio})
 
 
+async def tiktok_check(session, username: str,
+                       limiter: Optional[HostLimiter] = None):
+    """Public TikTok profile. The page embeds the owner's uniqueId."""
+    page = await fetch_page(
+        session, "GET", f"https://www.tiktok.com/@{quote(username, safe='')}",
+        headers={**HEADERS, "Accept-Language": "en-US,en;q=0.9"},
+        limiter=limiter, timeout=20)
+    if page.error or page.status != 200:
+        return None
+    body = page.body or ""
+    owner = re.search(r'"uniqueId":"([^"]+)"', body)
+    if not owner or owner.group(1).lower() != username.lower():
+        return None
+
+    def number(key: str) -> Optional[int]:
+        match = re.search(r'"%s":(\d+)' % key, body)
+        return int(match.group(1)) if match else None
+
+    nickname = re.search(r'"nickname":"([^"]*)"', body)
+    signature = re.search(r'"signature":"([^"]*)"', body)
+    verified = re.search(r'"verified":(true|false)', body)
+    followers = number("followerCount")
+    following = number("followingCount")
+    videos = number("videoCount")
+    likes = number("heartCount")
+    parts = []
+    for label, value in (("followers", followers), ("following", following),
+                         ("videos", videos), ("likes", likes)):
+        if value is not None:
+            parts.append(f"{label}={value:,}")
+    if verified and verified.group(1) == "true":
+        parts.append("verified")
+    bio = signature.group(1) if signature else ""
+    if bio:
+        parts.append(f"bio={bio[:80]}")
+    extra = {"bio": bio, "followers": followers, "following": following,
+             "videos": videos, "likes": likes,
+             "verified": bool(verified and verified.group(1) == "true"),
+             "username": username}
+    return Hit("tiktok", "profile:video",
+               nickname.group(1) if nickname else username,
+               detail="  ".join(parts) or "profile exists",
+               url=f"https://www.tiktok.com/@{username}",
+               confidence=90, extra=extra)
+
+
+async def tiktok_lookup(session, username, stream, limiter=None):
+    hit = await tiktok_check(session, username, limiter)
+    if hit is None:
+        return []
+    await stream.emit(hit)
+    return [hit]
+
+
 def evidence_of(page: Page, reason: str) -> dict:
     body = page.body or ""
     raw = body.encode("utf-8", "ignore")
@@ -2728,7 +2787,8 @@ def evidence_of(page: Page, reason: str) -> dict:
     }
 
 
-def wmn_verdict(page: Page, site: dict) -> Tuple[bool, str, int]:
+def wmn_verdict(page: Page, site: dict,
+                username: str = "") -> Tuple[bool, str, int]:
     """Apply the WhatsMyName contract: status plus a unique string.
 
     Status alone is never enough. Short markers such as '"id":' appear on
@@ -2750,6 +2810,11 @@ def wmn_verdict(page: Page, site: dict) -> Tuple[bool, str, int]:
         if e_string not in body:
             return False, "wmn-inconclusive", 0
         if len(e_string) < 8:
+            # Short markers such as '"id":' match almost any JSON page. Keep
+            # one only when the page also shows the queried handle. The
+            # catch-all control probes still guard the shared path.
+            if username and _name_in(username, body):
+                return True, "wmn-weak-marker", 45
             return False, "wmn-weak-marker", 0
         confidence = 55
         confidence += 20
@@ -2776,7 +2841,7 @@ def _page_verdict(page: Page, site: dict, probe_user: str,
     if page.error:
         return False, page.error, 0
     if site.get("check") == "wmn":
-        return wmn_verdict(page, site)
+        return wmn_verdict(page, site, probe_user)
     if page.status in (404, 410):
         return False, "not-found", 0
     if page.status in (401, 403):
@@ -2867,6 +2932,14 @@ async def check_site(session, site: dict, username: str, sem,
             await stream.emit(hit)
         return hit
 
+    if name == "tiktok":
+        async with sem:
+            hit = await tiktok_check(session, username, limiter)
+        await stream.site_done(name, "ok" if hit else "miss")
+        if hit:
+            await stream.emit(hit)
+        return hit
+
     target_url = _expand_url(site["url_tpl"], site.get("url_main", ""),
                              probe_user)
     probe_url = ""
@@ -2904,7 +2977,7 @@ async def check_site(session, site: dict, username: str, sem,
         await stream.site_done(name, page.error)
         return None
     if site.get("check") == "wmn":
-        found, reason, confidence = wmn_verdict(page, site)
+        found, reason, confidence = wmn_verdict(page, site, probe_user)
         await stream.site_done(name, "ok" if found else reason)
         if not found:
             return None
@@ -3997,6 +4070,10 @@ async def discord_risk_pass(session, user_id, user, connections, created,
                             stream) -> List[Hit]:
     """Score public risk and sniff leaks for a Discord id."""
     hits: List[Hit] = []
+    if not user and not connections:
+        # No profile and no links means there is nothing to score. Emitting
+        # default-avatar or no-links here turned missing accounts into hits.
+        return hits
     is_bot = bool((user or {}).get("bot"))
     flags = discord_risk_flags(user or {}, connections or [], created)
     if is_bot:
@@ -4073,6 +4150,7 @@ async def discord_id_full(session, user_id, stream):
         sys.stderr.write(
             "  discord: no public profile visible. add a token: "
             "tdox --save-token\n")
+        return []
     hits.extend(await discord_risk_pass(
         session, user_id, user, connections, created, stream))
 
@@ -4670,6 +4748,51 @@ async def dns_full(session, domain, stream, limiter=None):
     return [hit]
 
 
+def parse_dmarc(record: str) -> dict:
+    out = {}
+    for part in (record or "").split(";"):
+        if "=" not in part:
+            continue
+        key, value = part.split("=", 1)
+        key = key.strip().lower()
+        if key:
+            out[key] = value.strip()
+    return out
+
+
+async def email_policy(session, domain, stream, limiter=None):
+    """SPF and DMARC records: the domain's mail anti-spoof policy."""
+    txt, dmarc = await asyncio.gather(
+        doh_query(session, domain, "TXT", limiter),
+        doh_query(session, f"_dmarc.{domain}", "TXT", limiter))
+    def clean(row: str) -> str:
+        return (row or "").strip().strip('"').strip()
+
+    spf = next((clean(row) for row in txt
+                if "v=spf1" in clean(row).lower()), "")
+    record = next((clean(row) for row in dmarc
+                   if clean(row).lower().startswith("v=dmarc1")), "")
+    if not spf and not record:
+        return []
+    policy = parse_dmarc(record)
+    spf_all = next((part for part in spf.lower().split()
+                    if part.endswith("all")), "")
+    parts = []
+    if record:
+        parts.append(f"dmarc={policy.get('p', '?')}")
+        if policy.get("rua"):
+            parts.append("rua=yes")
+    if spf:
+        parts.append(f"spf={spf_all or 'present'}")
+    hit = Hit("email-policy", "domain", domain,
+              detail="  ".join(parts), confidence=80,
+              extra={"dmarc": record, "policy": policy.get("p"),
+                     "rua": policy.get("rua"), "spf": spf,
+                     "spf_all": spf_all})
+    await stream.emit(hit)
+    return [hit]
+
+
 def parse_rdap(data: dict) -> dict:
     out = {"registrar": "", "created": "", "expires": "", "updated": "",
            "status": [], "nameservers": []}
@@ -4735,16 +4858,44 @@ async def rdap_lookup(session, domain, stream, limiter=None):
 
 
 async def gravatar_check(session, email, stream, limiter=None):
+    """Gravatar profile JSON: display name, bio, linked accounts."""
     digest = hashlib.md5(email.strip().lower().encode("utf-8")).hexdigest()
     page = await fetch_page(
-        session, "HEAD", f"https://www.gravatar.com/avatar/{digest}",
-        params={"d": "404", "s": "64"}, limiter=limiter, timeout=10,
-        use_cache=False)
+        session, "GET", f"https://gravatar.com/{digest}.json",
+        limiter=limiter, timeout=10, use_cache=False)
     if page.error or page.status != 200:
         return []
-    hit = Hit("gravatar", "avatar", email, detail=f"hash={digest[:16]}",
-              url=f"https://gravatar.com/{digest}", confidence=85,
-              extra={"md5": digest})
+    try:
+        data = json.loads(page.body)
+    except Exception:
+        return []
+    entries = data.get("entry") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not entries:
+        return []
+    profile = entries[0] if isinstance(entries[0], dict) else {}
+    accounts = []
+    for account in profile.get("accounts") or []:
+        if isinstance(account, dict) and account.get("shortname"):
+            accounts.append({"site": account.get("shortname"),
+                             "username": account.get("username"),
+                             "url": account.get("url")})
+    name = str(profile.get("displayName") or "").strip()
+    about = str(profile.get("aboutMe") or "").strip()
+    parts = [f"hash={digest[:16]}"]
+    if name:
+        parts.append(f"name={name}")
+    if about:
+        parts.append(f"bio={about[:80]}")
+    if accounts:
+        parts.append("accounts=" + ", ".join(
+            str(row["site"]) for row in accounts[:6]))
+    hit = Hit("gravatar", "enriched", name or email,
+              detail="  ".join(parts),
+              url=profile.get("profileUrl") or f"https://gravatar.com/{digest}",
+              confidence=90,
+              extra={"md5": digest, "display_name": name, "name": name,
+                     "bio": about, "accounts": accounts,
+                     "avatar": profile.get("thumbnailUrl")})
     await stream.emit(hit)
     return [hit]
 
@@ -4766,6 +4917,7 @@ async def domain_full(session, domain, stream, limiter=None):
     hits = []
     results = await asyncio.gather(
         dns_full(session, domain, stream, limiter),
+        email_policy(session, domain, stream, limiter),
         rdap_lookup(session, domain, stream, limiter),
         return_exceptions=True)
     for result in results:
@@ -5276,6 +5428,10 @@ TOOLKIT: Dict[str, dict] = {
     "spotify": {"kinds": ("username", "url"),
                 "help": "public profile: name, followers, playlists",
                 "func": lambda s, t, st, l: spotify_lookup(s, t, st)},
+    "tiktok": {"kinds": ("username",), "help": "followers, likes and bio",
+               "func": lambda s, t, st, l: tiktok_lookup(s, t, st, l)},
+    "dmarc": {"kinds": ("domain",), "help": "SPF and DMARC policy",
+              "func": lambda s, t, st, l: email_policy(s, t, st, l)},
     "youtube": {"kinds": ("username",), "help": "YouTube about page",
                 "func": lambda s, t, st, l: youtube_about(s, t, st)},
     "wayback": {"kinds": ("username", "domain"),
@@ -5374,6 +5530,22 @@ def run_tool(name: str, target: str, target_type: str) -> int:
                                  default=str) + "\n")
     if CFG.csv_out is not None:
         export_csv(case.hits, Path(CFG.csv_out), case.target)
+    if CFG.html_out is not None:
+        path = (OUTDIR / ".stdout.html" if CFG.html_out == "-"
+                else Path(CFG.html_out).expanduser())
+        path = export_html(case, None, path)
+        if CFG.html_out == "-":
+            _write_output("-", Path(path).read_text(encoding="utf-8"))
+        else:
+            print(f"html written: {path}", file=sys.stderr)
+    if CFG.md_out is not None:
+        path = (OUTDIR / ".stdout.md" if CFG.md_out == "-"
+                else Path(CFG.md_out).expanduser())
+        path = export_markdown(case, None, path)
+        if CFG.md_out == "-":
+            _write_output("-", Path(path).read_text(encoding="utf-8"))
+        else:
+            print(f"md written: {path}", file=sys.stderr)
     if CFG.fail_on_hit and case.hits:
         return 3
     return 0
@@ -6258,7 +6430,7 @@ async def _audit_probe(session, site: dict, username: str, limiter) -> tuple:
                             headers=headers, data=data, limiter=limiter)
     if page.error:
         return "error", page.error, page
-    found, reason, _confidence = wmn_verdict(page, site)
+    found, reason, _confidence = wmn_verdict(page, site, probe_user)
     if found:
         state = "pass"
     elif reason == "wmn-absent":
@@ -6315,7 +6487,7 @@ async def audit_wmn(limit: int = 10, write_json: bool = True) -> int:
         padding = " " * max(0, 7 - len(row["state"]))
         print(f"  {row['site'][:26]:<26} {mark}{padding} {row['reason']}")
     print(f"\n  pass {passed} · fail {failed} · unknown {unknown} "
-          f"· error {errors} · pass rate {rate}%")
+          f"· error {errors} · pass rate {rate}% of {decisive} decisive")
     print("  fail means the canary was clearly absent; unknown means blocked "
           "or changed layout.")
     print("  Neither is a miss of your target.\n")
@@ -6895,6 +7067,7 @@ def _help_screen() -> None:
     print("    tdox 0x... --type wallet --json wallet.json")
     print("    tdox https://example.com --type url")
     print("    tdox alice --tool github")
+    print("    tdox --doctor")
     print("    tdox --list-tools")
     print("    tdox --save-token / --find-token")
     print("    tdox alice --loose (skip catch-all probes)")
@@ -7183,6 +7356,65 @@ def _export_batch(cases) -> None:
             print(f"csv written: {path}", file=sys.stderr)
 
 
+def doctor_command() -> int:
+    """Check the install, the data directory, tokens and live endpoints."""
+    print(f"\n  {c('36', 'TDOX DOCTOR')} — version {VERSION}\n")
+    failures = 0
+
+    def row(name: str, state: bool, note: str = "") -> None:
+        mark = c("32", "ok") if state else c("31", "fail")
+        print(f"  {name:<14} {mark:<6} {note}")
+
+    row("python", sys.version_info >= (3, 9),
+        f"{sys.version.split()[0]} · {sys.executable}")
+    if sys.version_info < (3, 9):
+        failures += 1
+    for module, note in (("aiohttp", "required"),
+                         ("phonenumbers", "phone details"),
+                         ("Crypto", "Discord token decrypt")):
+        try:
+            __import__(module)
+            row(module, True, "installed")
+        except Exception:
+            row(module, note != "phone details", note)
+            if note == "required":
+                failures += 1
+    try:
+        OUTDIR.mkdir(parents=True, exist_ok=True)
+        probe = OUTDIR / ".doctor"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        row("data dir", True, str(OUTDIR))
+    except OSError as exc:
+        row("data dir", False, str(exc))
+        failures += 1
+    for label, path in (("discord token", TOKEN_FILE),
+                        ("spotify token", SPOTIFY_TOKEN_FILE),
+                        ("spotify key", SPOTIFY_KEY_FILE)):
+        row(label, True, "saved" if path.exists() else "not saved (optional)")
+    for label, url in (("github", "https://api.github.com/zen"),
+                       ("discord", "https://discord.com/api/v10/gateway"),
+                       ("spotify", "https://open.spotify.com/")):
+        started = time.time()
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(request, timeout=8) as response:
+                code = int(response.status)
+            good = 200 <= code < 400
+            row(label, good, f"HTTP {code} · {time.time() - started:.2f}s")
+            if not good:
+                failures += 1
+        except Exception as exc:
+            row(label, False, f"{type(exc).__name__}: {exc}")
+            failures += 1
+    print()
+    if failures:
+        print(f"  {failures} check(s) failed. Fix them before a scan.\n")
+        return 1
+    print("  all checks passed. try: tdox alice --top 200\n")
+    return 0
+
+
 def main(argv: Optional[Iterable[str]] = None) -> int:
     global CFG
     CFG = parse_args(argv)
@@ -7191,6 +7423,9 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     ensure_data_dir()
     apply_runtime_headers()
     init_color()
+
+    if CFG.doctor:
+        return doctor_command()
 
     if CFG.find_token:
         return find_token_command()

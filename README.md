@@ -1,4 +1,4 @@
-# Dox2live — TDOX 40.0
+# Dox2live — TDOX 41.0
 
 TDOX is a local, read-only OSINT tool for public data. It checks usernames
 across a bundled list, the maigret registry and the WhatsMyName registry. It
@@ -8,7 +8,7 @@ profiles are clustered, and the evidence stays in local SQLite.
 
 - 143 bundled sites, fast first run.
 - 4,869 unique sites with `--full` (4,579 without WhatsMyName).
-- 34 single-run modules with `--tool`.
+- 36 single-run modules with `--tool`.
 - 8 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
@@ -100,6 +100,8 @@ python3 Tdox.py https://example.com --type url
 python3 Tdox.py alice --tool github
 python3 Tdox.py spotify --tool spotify
 python3 Tdox.py https://open.spotify.com/user/barackobama --tool spotify
+python3 Tdox.py tiktok --tool tiktok
+python3 Tdox.py --doctor
 python3 Tdox.py --list-tools
 ```
 
@@ -244,6 +246,24 @@ Modules: `github`, `gitlab`, `codeberg`, `dockerhub`, `npm`, `pypi`,
 `gravatar`, `emailrep`, `xposedornot`, `leakcheck`, `hudsonrock`, `mx`,
 `dns`, `rdap`, `crtsh`, `ip`, `ptr`, `phone`, `wallet`, `url`, `spotify`.
 The menu has the same list under `t`.
+
+## What v41 adds
+
+- **Truth pass for Discord.** A missing profile no longer emits risk or
+  audit hits. A fake id returns zero hits, not four.
+- **TikTok module.** Public profile with followers, following, videos,
+  likes, verification and bio. It reads the page's own `uniqueId`.
+- **Gravatar profiles.** Display name, bio and linked accounts from the
+  public Gravatar JSON, not just the avatar hash.
+- **SPF and DMARC.** Domain scans now show the mail policy and whether
+  `-all` or `~all` is set.
+- **Exports work with `--tool`.** `--html` and `--md` now write a report
+  for one module too. Before, they wrote nothing.
+- **`tdox --doctor`.** Checks Python, modules, data directory, saved
+  tokens and the GitHub, Discord and Spotify endpoints.
+- **Short WMN markers.** Accepted only when the page shows the queried
+  handle, so generic `"id":` JSON no longer counts by itself.
+- **CI.** GitHub Actions runs the test suite on Python 3.9 and 3.12.
 
 ## What v40 adds
 
@@ -483,9 +503,11 @@ shown with their source and are not proof.
 python3 -m unittest discover -s tests -v
 ```
 
-121 tests cover signal parsing, verification, bot walls, catch-all probes,
-the cache key, token handling, Discord risk flags, Spotify TOTP and profile
-parsing, body limits, WhatsMyName mapping and verdicts, alias variants,
-clusters, evidence, alerts, config, filtering, database round-trips,
-pruning, report escaping, RDAP and DNS parsing. They also cover the target
-types, phone parsing, the tool registry and the installer text.
+133 tests cover signal parsing, verification, bot walls, catch-all probes,
+the cache key, token handling, Discord risk flags and the missing-profile
+truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
+TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
+alias variants, clusters, evidence, alerts, config, filtering, database
+round-trips, pruning, report escaping, RDAP and DNS parsing. They also cover
+the target types, phone parsing, the tool registry, the doctor flag and the
+installer text.

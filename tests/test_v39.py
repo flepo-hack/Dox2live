@@ -355,7 +355,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('if [ "$IN_VENV" = "1" ]; then', text)
 
     def test_version(self):
-        self.assertEqual(Tdox.VERSION, "40.0")
+        self.assertEqual(Tdox.VERSION, "41.0")
 
 
 if __name__ == "__main__":
