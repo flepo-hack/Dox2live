@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-TDOX v38 — universal, read-only OSINT checks.
+TDOX v39 — universal, read-only OSINT checks.
 
 Targets: username, email, discord id, phone, ip, domain, wallet and url.
 A profile counts as a hit only when the username appears in the page's own
-identity fields (title, h1, og:title, twitter:title), and no negative signal
-contradicts it. Every miss is stored with a reason. The tool sends HTTP
+identity fields (title, h1, og:title, twitter:title) or JSON body, no
+negative signal contradicts it, and two made-up usernames do not also match.
+Every miss is stored with a reason. The tool sends HTTP
 probes, keeps cases in local SQLite and exports JSON, CSV, Markdown or HTML.
 
 Registries: bundled list, maigret, and WhatsMyName (CC BY-SA 4.0).
@@ -55,7 +56,7 @@ try:  # optional: offline phone parsing, carrier and timezone data
 except ImportError:  # pragma: no cover - optional dependency
     phonenumbers = None
 
-VERSION = "38.0"
+VERSION = "39.0"
 
 # --------------------------------------------------------------------------
 # configuration
@@ -92,6 +93,7 @@ _CONFIG_FIELDS = {
     "webhook": str,
     "audit": int,
     "no_wmn": bool,
+    "strict": bool,
     "tool": str,
     "phone_region": str,
     "proxy": str,
@@ -120,6 +122,7 @@ _ENV_FIELDS = {
     "TDOX_VERBOSE": ("verbose", bool),
     "TDOX_WEBHOOK": ("webhook", str),
     "TDOX_PHONE_REGION": ("phone_region", str),
+    "TDOX_STRICT": ("strict", bool),
 }
 
 
@@ -171,6 +174,10 @@ class Config:
     list_tools: bool = False
     phone_region: Optional[str] = None
     config_path: str = ""
+    strict: bool = True
+    find_token: bool = False
+    save_token: Optional[str] = None
+    forget_token: bool = False
 
 
 CFG = Config()
@@ -237,7 +244,8 @@ def _defaults() -> Dict[str, Any]:
         "verbose": False, "list_sites": False, "keep_cases": 20,
         "fail_on_change": False, "variants": 0, "webhook": None,
         "audit": 0, "no_wmn": False, "tool": None, "list_tools": False,
-        "phone_region": None, "config_path": "",
+        "phone_region": None, "config_path": "", "strict": True,
+        "find_token": False, "save_token": None, "forget_token": False,
     }
 
 
@@ -290,6 +298,21 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
                         help="also scan N username variants (0-6, default 0)")
     parser.add_argument("--token", metavar="TOKEN", default=None,
                         help="discord user token; prefer DISCORD_USER_TOKEN")
+    parser.add_argument("--save-token", dest="save_token", nargs="?",
+                        const="", default=None, metavar="TOKEN",
+                        help="check and save a Discord token (hidden prompt "
+                             "when no value is given)")
+    parser.add_argument("--find-token", dest="find_token",
+                        action="store_true", default=None,
+                        help="find a token in the local Discord app, check it "
+                             "and save it")
+    parser.add_argument("--forget-token", dest="forget_token",
+                        action="store_true", default=None,
+                        help="delete the saved Discord token")
+    parser.add_argument("--loose", dest="strict", action="store_false",
+                        default=None,
+                        help="skip the catch-all control probes; faster but "
+                             "more false hits")
     parser.add_argument("--json", dest="json_out", nargs="?", const="-",
                         metavar="PATH", help="write JSON to PATH or stdout")
     parser.add_argument("--csv", dest="csv_out", nargs="?", const="-",
@@ -425,6 +448,11 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
         parser.error("--webhook must be an http or https URL")
     if not 0 <= values["variants"] <= 6:
         parser.error("--variants must be between 0 and 6")
+    token_commands = [values["find_token"], values["save_token"] is not None,
+                      values["forget_token"]]
+    if sum(bool(item) for item in token_commands) > 1:
+        parser.error("use only one of --find-token, --save-token, "
+                     "--forget-token")
     if not 0 <= values["audit"] <= 200:
         parser.error("--audit must be between 1 and 200")
     if values["phone_region"]:
@@ -435,8 +463,316 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
     return Config(target=ns.target, **values)
 
 
+DISCORD_TOKEN_RE = re.compile(
+    r"(?:mfa\.[A-Za-z0-9_-]{70,}|[A-Za-z0-9_-]{20,34}"
+    r"\.[A-Za-z0-9_-]{5,10}\.[A-Za-z0-9_-]{25,60})")
+
+_TOKEN_WARNINGS: List[str] = []
+
+
+def _clean_token(value: Any) -> Optional[str]:
+    """Strip quotes, spaces and a Bot/Bearer prefix from a token."""
+    if not value:
+        return None
+    text = str(value).strip().strip("\"'").strip()
+    low = text.lower()
+    if low.startswith("bot ") or low.startswith("bearer "):
+        text = text.split(None, 1)[1].strip()
+    if not text or any(ch.isspace() for ch in text):
+        return None
+    return text
+
+
+def _read_token_file() -> Optional[str]:
+    try:
+        return _clean_token(TOKEN_FILE.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return None
+
+
 def discord_token() -> Optional[str]:
-    return CFG.token or os.environ.get("DISCORD_USER_TOKEN")
+    """Token from --token, DISCORD_USER_TOKEN or ~/.tdox/discord_token."""
+    return (_clean_token(CFG.token)
+            or _clean_token(os.environ.get("DISCORD_USER_TOKEN"))
+            or _read_token_file())
+
+
+def discord_token_source() -> str:
+    if _clean_token(CFG.token):
+        return "flag"
+    if _clean_token(os.environ.get("DISCORD_USER_TOKEN")):
+        return "env"
+    if _read_token_file():
+        return "file"
+    return ""
+
+
+def mask_token(token: str) -> str:
+    if len(token) <= 16:
+        return token[:4] + "…"
+    return token[:10] + "…" + token[-4:]
+
+
+def save_discord_token(token: str) -> Path:
+    ensure_data_dir()
+    TOKEN_FILE.write_text(token.strip() + "\n", encoding="utf-8")
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
+    return TOKEN_FILE
+
+
+def forget_discord_token() -> bool:
+    try:
+        TOKEN_FILE.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+async def _discord_whoami(session, token: str) -> Optional[dict]:
+    try:
+        async with session.get(
+                "https://discord.com/api/v10/users/@me",
+                headers={"Authorization": token, "User-Agent": UA},
+                timeout=NORMAL) as r:
+            if r.status != 200:
+                return None
+            data = await r.json()
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not data.get("id"):
+        return None
+    return data
+
+
+def discord_leveldb_dirs() -> List[Path]:
+    """Local Discord (Electron) storage folders for this OS."""
+    home = Path.home()
+    dirs: List[Path] = []
+    appdata = os.environ.get("APPDATA")
+    clients = ("discord", "discordptb", "discordcanary",
+               "discorddevelopment")
+    if appdata:
+        for client in clients:
+            dirs.append(Path(appdata) / client / "Local Storage" / "leveldb")
+            dirs.append(Path(appdata) / client / "sessionData" /
+                        "Local Storage" / "leveldb")
+    for client in clients:
+        dirs.append(home / "Library" / "Application Support" / client /
+                    "Local Storage" / "leveldb")
+        dirs.append(home / ".config" / client / "Local Storage" / "leveldb")
+    dirs.append(home / ".var" / "app" / "com.discordapp.Discord" /
+                "config" / "discord" / "Local Storage" / "leveldb")
+    return [path for path in dirs if path.is_dir()]
+
+
+def _find_tokens_in_text(text: str) -> List[str]:
+    return [token for token in DISCORD_TOKEN_RE.findall(text)
+            if 40 <= len(token) <= 140]
+
+
+def _linux_local_storage_tokens(blob: bytes) -> List[str]:
+    """Decrypt Chromium OSCrypt v10 values on Linux (key 'peanuts')."""
+    try:
+        from Crypto.Cipher import AES  # type: ignore
+    except Exception:
+        if "pycryptodome" not in " ".join(_TOKEN_WARNINGS):
+            _TOKEN_WARNINGS.append(
+                "encrypted tokens need pycryptodome: pip install pycryptodome")
+        return []
+    key = hashlib.pbkdf2_hmac("sha1", b"peanuts", b"saltysalt", 1, 16)
+    data = blob[3:]
+    data = data[:len(data) - (len(data) % 16)]
+    if not data:
+        return []
+    try:
+        plain = AES.new(key, AES.MODE_CBC, b" " * 16).decrypt(data)
+    except Exception:
+        return []
+    return _find_tokens_in_text(plain.decode("utf-8", "ignore"))
+
+
+def _dpapi_unprotect(data: bytes) -> Optional[bytes]:
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Blob(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD),
+                        ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        buf = ctypes.create_string_buffer(data, len(data))
+        blob_in = Blob(len(data),
+                       ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        blob_out = Blob()
+        ok = ctypes.windll.crypt32.CryptUnprotectData(
+            ctypes.byref(blob_in), None, None, None, None, 0x1,
+            ctypes.byref(blob_out))
+        if not ok:
+            return None
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            ctypes.windll.kernel32.LocalFree(blob_out.pbData)
+    except Exception:
+        return None
+
+
+def _windows_master_key(leveldb_dir: Path) -> Optional[bytes]:
+    state = leveldb_dir.parent.parent / "Local State"
+    try:
+        data = json.loads(state.read_text(encoding="utf-8"))
+        blob = base64.b64decode(data["os_crypt"]["encrypted_key"])
+    except Exception:
+        return None
+    if blob.startswith(b"DPAPI"):
+        blob = blob[5:]
+    return _dpapi_unprotect(blob)
+
+
+def _windows_local_storage_tokens(blob: bytes, key: bytes) -> List[str]:
+    try:
+        from Crypto.Cipher import AES  # type: ignore
+    except Exception:
+        if "pycryptodome" not in " ".join(_TOKEN_WARNINGS):
+            _TOKEN_WARNINGS.append(
+                "encrypted tokens need pycryptodome: pip install pycryptodome")
+        return []
+    nonce = blob[3:15]
+    body = blob[15:]
+    for size in range(24, min(len(body) - 16, 140) + 1):
+        ciphertext = body[:size]
+        tag = body[size:size + 16]
+        if len(tag) < 16:
+            break
+        try:
+            plain = AES.new(key, AES.MODE_GCM, nonce=nonce) \
+                .decrypt_and_verify(ciphertext, tag)
+        except Exception:
+            continue
+        found = _find_tokens_in_text(plain.decode("utf-8", "ignore"))
+        if found:
+            return found
+    return []
+
+
+def find_local_discord_tokens() -> Tuple[List[str], List[str]]:
+    """Scan Discord LevelDB folders for a user token. Read-only."""
+    tokens: List[str] = []
+    notes: List[str] = []
+    dirs = discord_leveldb_dirs()
+    if not dirs:
+        return tokens, ["no local Discord install found; paste a token instead"]
+    for folder in dirs:
+        master_key = None
+        if sys.platform.startswith("win"):
+            master_key = _windows_master_key(folder)
+        files = sorted(folder.glob("*.ldb")) + sorted(folder.glob("*.log"))
+        for path in files[-40:]:
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                continue
+            raw = raw[-8 * 1024 * 1024:]
+            text = raw.decode("utf-8", "ignore")
+            tokens.extend(_find_tokens_in_text(text))
+            for match in re.finditer(b"v10", raw):
+                blob = raw[match.start():match.start() + 400]
+                if sys.platform.startswith("win"):
+                    if master_key:
+                        tokens.extend(
+                            _windows_local_storage_tokens(blob, master_key))
+                elif sys.platform.startswith("linux"):
+                    tokens.extend(_linux_local_storage_tokens(blob))
+        notes.append(str(folder))
+    unique: List[str] = []
+    for token in tokens:
+        if token not in unique:
+            unique.append(token)
+    return unique[:12], notes
+
+
+def find_token_command() -> int:
+    """Discover local tokens, validate them and save the first good one."""
+    tokens, notes = find_local_discord_tokens()
+    if not tokens:
+        print("  no local discord token found")
+        for note in notes[:6]:
+            print(f"  scanned: {note}")
+        for warning in _TOKEN_WARNINGS[:3]:
+            print(f"  note: {warning}")
+        print("\n  easiest path: copy the token from Discord (Ctrl+Shift+I →\n"
+              "  Application → Local Storage → https://discord.com → token)\n"
+              "  then run: tdox --save-token")
+        return 1
+
+    async def probe():
+        good = []
+        async with aiohttp.ClientSession() as session:
+            for token in tokens:
+                user = await _discord_whoami(session, token)
+                if user:
+                    good.append((token, user))
+        return good
+
+    good = asyncio.run(probe())
+    if not good:
+        print(f"  found {len(tokens)} token-shaped values, none are valid now")
+        for token in tokens[:5]:
+            print(f"   · {mask_token(token)}")
+        print("  the app may have rotated the token; paste a fresh one: "
+              "tdox --save-token")
+        return 1
+    for token, user in good:
+        print(f"  token ok: {user.get('username', '?')} "
+              f"(id {user.get('id', '?')}) · {mask_token(token)}")
+    save_discord_token(good[0][0])
+    print(f"  saved to {TOKEN_FILE} (mode 600)")
+    print("  discord id checks, Spotify links and leak pivots now work")
+    return 0
+
+
+def save_token_command(value: Optional[str]) -> int:
+    token = _clean_token(value)
+    if not token:
+        try:
+            import getpass
+            token = _clean_token(getpass.getpass(
+                "  discord token (hidden, enter to cancel) › "))
+        except (EOFError, KeyboardInterrupt):
+            return 130
+    if not token:
+        sys.stderr.write("  error: empty token\n")
+        return 2
+
+    async def probe():
+        async with aiohttp.ClientSession() as session:
+            return await _discord_whoami(session, token)
+
+    user = asyncio.run(probe())
+    if not user:
+        sys.stderr.write("  error: Discord rejected this token (401)\n"
+                         "  copy it again from the app; do not add 'Bot '\n")
+        return 2
+    path = save_discord_token(token)
+    print(f"  token saved for {user.get('username', '?')} "
+          f"(id {user.get('id', '?')}) · {mask_token(token)}")
+    print(f"  file: {path} (owner only)")
+    print("  next: tdox 123456789012345678 --type discord_id")
+    return 0
+
+
+def forget_token_command() -> int:
+    if not TOKEN_FILE.exists():
+        print("  no saved token")
+        return 0
+    forget_discord_token()
+    print(f"  removed {TOKEN_FILE}")
+    return 0
 
 # --------------------------------------------------------------------------
 # constants
@@ -464,6 +800,7 @@ RETRY_STATUS = {429, 500, 502, 503, 504}
 
 OUTDIR = Path.home() / ".tdox"
 CASE_DB = OUTDIR / "cases.db"
+TOKEN_FILE = OUTDIR / "discord_token"
 MAIGRET_CACHE = OUTDIR / "maigret_data.json"
 MAIGRET_CACHE_TTL = 86400
 WMN_URL = ("https://raw.githubusercontent.com/WebBreacher/WhatsMyName/"
@@ -474,7 +811,7 @@ WMN_ATTRIBUTION = "WhatsMyName by Micah Hoffman, CC BY-SA 4.0"
 
 
 def apply_data_dir() -> None:
-    global OUTDIR, CASE_DB, MAIGRET_CACHE, WMN_CACHE
+    global OUTDIR, CASE_DB, TOKEN_FILE, MAIGRET_CACHE, WMN_CACHE
     global _CACHE_CONN, _CACHE_PATH
     if CFG.data_dir:
         base = Path(CFG.data_dir).expanduser()
@@ -488,6 +825,7 @@ def apply_data_dir() -> None:
             pass
     OUTDIR = base
     CASE_DB = base / "cases.db"
+    TOKEN_FILE = base / "discord_token"
     MAIGRET_CACHE = base / "maigret_data.json"
     WMN_CACHE = base / "wmn_data.json"
     _CACHE_CONN = None
@@ -556,6 +894,27 @@ TRUST_404_ONLY = {
     "huggingface", "npm", "pypi", "rubygems", "crates", "packagist",
     "reddit",
 }
+
+# JSON APIs that echo the account name. A 200 from them is trustworthy only
+# when the body contains the handle. Everything else needs an identity echo.
+JSON_ECHO_SITES = {
+    "reddit", "crates", "npm", "pypi", "rubygems", "packagist",
+    "huggingface", "bitbucket",
+}
+
+# Pages that answer 200 for every path still fail these checks.
+BOT_WALL_STRONG = (
+    "just a moment", "cf-chl", "_cf_chl_opt", "challenges.cloudflare.com",
+    "client challenge", "enable javascript and cookies to continue",
+    "attention required! | cloudflare",
+    "checking if the site connection is secure", "ddos-guard", "px-captcha",
+    "perimeterx", "datadome", "incapsula incident",
+    "request unsuccessful. incapsula",
+)
+BOT_WALL_WEAK = (
+    "verify you are human", "bot verification", "captcha", "access denied",
+    "request blocked", "unusual traffic", "too many requests",
+)
 
 # Phrases only trusted in the page identity fields. Body-wide matching
 # produced false negatives on pages that mention "unavailable" or "oops".
@@ -968,6 +1327,21 @@ def extract_bio(body: str) -> str:
     return ""
 
 
+def bot_wall(body: str, content_type: str = "") -> str:
+    """Return the bot-wall marker when a page is a challenge, not a profile."""
+    if not body:
+        return ""
+    low = body[:20000].lower()
+    for marker in BOT_WALL_STRONG:
+        if marker in low:
+            return marker
+    if len(body) < 20000:
+        for marker in BOT_WALL_WEAK:
+            if marker in low:
+                return marker
+    return ""
+
+
 # --------------------------------------------------------------------------
 # verification
 # --------------------------------------------------------------------------
@@ -989,6 +1363,10 @@ def verify_profile(body: str, username: str, target_url: str,
     """Return (verified, reason, confidence)."""
     if not body:
         return False, "empty-body", 0
+
+    wall = bot_wall(body, content_type)
+    if wall:
+        return False, "bot-wall", 0
 
     signals = parse_signals(body)
     identity = " ".join((
@@ -1017,8 +1395,15 @@ def verify_profile(body: str, username: str, target_url: str,
         return False, "json-error", 0
 
     # These platforms answer 404 for unknown users, so a 200 is meaningful.
+    # A 200 still needs the handle in the identity fields or the JSON body.
     if name in TRUST_404_ONLY:
-        return True, "trust-404", 88
+        if name in JSON_ECHO_SITES:
+            if username.lower() in body.lower():
+                return True, "trust-404", 88
+            return False, "no-echo", 0
+        if _name_in(username, identity):
+            return True, "trust-404", 88
+        return False, "no-echo", 0
 
     title_ok = _name_in(username, signals.title)
     h1_ok = _name_in(username, signals.h1)
@@ -2182,6 +2567,14 @@ def _request_log(method: str, url: str, page: Page) -> None:
     sys.stderr.flush()
 
 
+def http_cache_key(method: str, url: str,
+                   params: Optional[dict] = None) -> str:
+    suffix = ""
+    if params:
+        suffix = " " + json.dumps(params, sort_keys=True, default=str)
+    return f"{method.upper()} {url}{suffix}"
+
+
 async def fetch_page(session, method: str, url: str, *,
                      headers: Optional[dict] = None,
                      data: Any = None,
@@ -2196,7 +2589,11 @@ async def fetch_page(session, method: str, url: str, *,
     method = method.upper()
     if method != "GET":
         retries = 0
-    cache_key = f"GET {url}" if method == "GET" and use_cache else ""
+    # Query strings are part of the identity of a response. Without them a
+    # cached ?handle=alice response leaks into a ?handle=bob request.
+    cache_key = ""
+    if method == "GET" and use_cache:
+        cache_key = http_cache_key(method, url, params)
     if cache_key and CFG.cache_ttl > 0 and not CFG.refresh:
         cached = cache_get(cache_key, CFG.cache_ttl)
         if cached is not None:
@@ -2324,22 +2721,125 @@ def evidence_of(page: Page, reason: str) -> dict:
 
 
 def wmn_verdict(page: Page, site: dict) -> Tuple[bool, str, int]:
-    """Apply the WhatsMyName contract: status plus string, never status alone."""
+    """Apply the WhatsMyName contract: status plus a unique string.
+
+    Status alone is never enough. Short markers such as '"id":' appear on
+    every page and caused false hits, so they are refused here.
+    """
     body = page.body or ""
     e_code = _int_or(site.get("e_code"))
     m_code = _int_or(site.get("m_code"))
     e_string = str(site.get("e_string") or "")
     m_string = str(site.get("m_string") or "")
-    if e_code and page.status == e_code:
-        if not e_string or e_string in body:
-            confidence = 80 if e_string else 55
-            if site.get("protection"):
-                confidence -= 8
-            return True, "wmn-match", max(40, confidence)
+    if bot_wall(body):
+        return False, "bot-wall", 0
     if m_code and page.status == m_code:
         if not m_string or m_string in body:
             return False, "wmn-absent", 0
+    if e_code and page.status == e_code:
+        if not e_string:
+            return False, "wmn-no-marker", 0
+        if e_string not in body:
+            return False, "wmn-inconclusive", 0
+        if len(e_string) < 8:
+            return False, "wmn-weak-marker", 0
+        confidence = 55
+        confidence += 20
+        if m_code == 404:
+            confidence += 10
+        if site.get("protection"):
+            confidence -= 5
+        return True, "wmn-match", max(40, min(95, confidence))
     return False, "wmn-inconclusive", 0
+
+
+_CANARY: Dict[str, Optional[bool]] = {}
+
+
+def canary_usernames(username: str) -> List[str]:
+    """Two impossible handles that match the normal username shape."""
+    seed = hashlib.sha1(username.encode("utf-8")).hexdigest()[:12]
+    return [f"zz{seed}xq", f"qq{seed}wz"]
+
+
+def _page_verdict(page: Page, site: dict, probe_user: str,
+                  target_url: str) -> Tuple[bool, str, int]:
+    """Same verdict rules as check_site, reused for control probes."""
+    if page.error:
+        return False, page.error, 0
+    if site.get("check") == "wmn":
+        return wmn_verdict(page, site)
+    if page.status in (404, 410):
+        return False, "not-found", 0
+    if page.status in (401, 403):
+        return False, f"http-{page.status}", 0
+    if not 200 <= page.status < 300:
+        return False, f"http-{page.status}", 0
+    if site.get("check") == "response_url" \
+            and _url_key(page.final_url) != _url_key(target_url):
+        return False, "redirect", 0
+    check = site.get("check") or "status"
+    if check == "message":
+        body_low = page.body.lower()
+        presence = [p for p in (site.get("presence") or []) if p]
+        absence = [a for a in (site.get("absence") or []) if a]
+        if presence or absence:
+            if absence and any(a.lower() in body_low for a in absence):
+                return False, "absence-match", 0
+            if presence and not any(p.lower() in body_low for p in presence):
+                return False, "no-presence", 0
+            return True, "message", 72
+    return verify_profile(page.body, probe_user, target_url,
+                          page.final_url, site["name"], page.content_type)
+
+
+async def site_catch_all(session, site: dict, username: str, limiter,
+                         sem) -> bool:
+    """True when the site reports a made-up username as a real profile.
+
+    Some sites answer 200 for every path and echo the path in the title.
+    Two control probes catch those catch-all pages. The answer is cached
+    per run so each site is probed once.
+    """
+    key = str(site.get("name") or "")
+    if key in _CANARY:
+        return bool(_CANARY[key])
+    result: Optional[bool] = None
+    for probe in canary_usernames(username):
+        strip_chars = site.get("strip_bad_char") or ""
+        probe_user = (probe.translate({ord(ch): None for ch in str(strip_chars)})
+                      if strip_chars else probe)
+        target_url = _expand_url(site["url_tpl"], site.get("url_main", ""),
+                                 probe_user)
+        request_url = target_url
+        if site.get("probe_tpl"):
+            request_url = _expand_url(site["probe_tpl"],
+                                      site.get("url_main", ""), probe_user)
+        if not _is_http_url(request_url):
+            return False
+        req_headers = {**HEADERS, **(site.get("headers") or {})}
+        method = (site.get("method") or "GET").upper()
+        payload: Any = None
+        if method == "POST" and site.get("body_tpl"):
+            payload = (str(site["body_tpl"])
+                       .replace("{account}", probe_user)
+                       .replace("{username}", probe_user)
+                       .replace("{u}", probe_user))
+        async with sem:
+            page = await fetch_page(session, method, request_url,
+                                    headers=req_headers, data=payload,
+                                    limiter=limiter)
+        if page.error:
+            continue
+        found, _reason, _confidence = _page_verdict(page, site, probe_user,
+                                                    target_url)
+        result = bool(found)
+        if found:
+            break
+    if result is None:
+        return False
+    _CANARY[key] = result
+    return result
 
 
 async def check_site(session, site: dict, username: str, sem,
@@ -2400,6 +2900,10 @@ async def check_site(session, site: dict, username: str, sem,
         await stream.site_done(name, "ok" if found else reason)
         if not found:
             return None
+        if CFG.strict and await site_catch_all(
+                session, site, username, limiter, sem):
+            await stream.site_done(name, "catch-all")
+            return None
         bio = extract_bio(page.body)
         hit = Hit(name, f"profile:{site.get('category', 'other')}",
                   username, detail=bio or "profile exists",
@@ -2435,6 +2939,10 @@ async def check_site(session, site: dict, username: str, sem,
             if presence and not any(p.lower() in body_low for p in presence):
                 await stream.site_done(name, "no-presence")
                 return None
+            if CFG.strict and await site_catch_all(
+                    session, site, username, limiter, sem):
+                await stream.site_done(name, "catch-all")
+                return None
             await stream.site_done(name, "ok")
             bio = extract_bio(page.body)
             hit = Hit(name, f"profile:{site.get('category', 'other')}",
@@ -2451,6 +2959,11 @@ async def check_site(session, site: dict, username: str, sem,
         name, page.content_type)
     if not ok:
         await stream.site_done(name, reason)
+        return None
+
+    if CFG.strict and await site_catch_all(
+            session, site, username, limiter, sem):
+        await stream.site_done(name, "catch-all")
         return None
 
     await stream.site_done(name, "ok")
@@ -2717,21 +3230,174 @@ async def roblox_lookup(session, userid, stream):
     return hits
 
 
-async def spotify_lookup(session, userid, stream):
-    hits = []
+SPOTIFY_STATE_RE = re.compile(
+    r'<script[^>]+id="initialState"[^>]*>(.*?)</script>', re.S | re.I)
+SPOTIFY_BROWSER_HEADERS = {
+    **HEADERS,
+    "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
+               "image/avif,image/webp,*/*;q=0.8"),
+    "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none", "Upgrade-Insecure-Requests": "1",
+}
+
+
+def spotify_counts(body: str) -> dict:
+    out = {}
+    for key, pattern in (
+        ("playlists", r"([\d,.]+)\s*(?:Public\s+)?Playlists?"),
+        ("followers", r"([\d,.]+)\s*Followers?"),
+        ("following", r"([\d,.]+)\s*Following"),
+    ):
+        match = re.search(pattern, body, re.I)
+        if match:
+            out[key] = match.group(1).strip()
+    return out
+
+
+def spotify_initial_state(body: str, userid: str) -> dict:
+    """Decode the SSR state blob when Spotify sends a rendered page."""
+    match = SPOTIFY_STATE_RE.search(body)
+    if not match:
+        return {}
+    raw = match.group(1).strip()
     try:
-        async with session.get(f"https://open.spotify.com/user/{userid}",
-                               headers=HEADERS, timeout=NORMAL) as r:
-            if r.status != 200:
-                return hits
-            body = await r.text(errors="ignore")
+        decoded = base64.b64decode(raw + "=" * (-len(raw) % 4))
+        data = json.loads(decoded.decode("utf-8", "ignore"))
     except Exception:
+        return {}
+    entity = (((data.get("entities") or {}).get("items") or {})
+              .get(f"spotify:user:{userid}")) or {}
+    return entity if isinstance(entity, dict) else {}
+
+
+def spotify_detail(info: dict) -> str:
+    parts = []
+    if info.get("name"):
+        parts.append(f"name={info['name']}")
+    if info.get("verified"):
+        parts.append("verified")
+    for key in ("followers", "following", "playlists"):
+        if info.get(key) not in (None, ""):
+            parts.append(f"{key}={info[key]}")
+    artists = info.get("artists") or []
+    if artists:
+        parts.append("artists: " + ", ".join(artists[:5]))
+    if info.get("country"):
+        parts.append(f"country={info['country']}")
+    return "  ".join(parts)
+
+
+async def spotify_spclient(session, userid: str, token: str) -> dict:
+    """Full public profile JSON. Needs a web-player bearer token."""
+    headers = {
+        "Authorization": f"Bearer {token}", "User-Agent": UA,
+        "app-platform": "WebPlayer", "Accept": "application/json",
+    }
+    client_token = _clean_token(os.environ.get("SPOTIFY_CLIENT_TOKEN"))
+    if client_token:
+        headers["client-token"] = client_token
+    url = ("https://spclient.wg.spotify.com/user-profile-view/v3/profile/"
+           f"{quote(userid, safe='')}")
+    params = {"playlist_limit": "10", "artist_limit": "10",
+              "episode_limit": "10", "market": "US"}
+    try:
+        async with session.get(url, headers=headers, params=params,
+                               timeout=NORMAL) as r:
+            if r.status != 200:
+                return {}
+            data = await r.json()
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    info: dict = {}
+    info["name"] = data.get("name") or data.get("display_name") or ""
+    info["verified"] = bool(data.get("is_verified"))
+    info["country"] = data.get("country") or ""
+    for key in ("followers_count", "following_count"):
+        if data.get(key) is not None:
+            info[key.split("_")[0]] = data[key]
+    info["playlists"] = (data.get("total_public_playlists_count")
+                         or data.get("playlist_count") or "")
+    if not info["playlists"]:
+        playlists = data.get("public_playlists") or data.get("playlists") or []
+        if isinstance(playlists, list):
+            info["playlists"] = len(playlists) or ""
+    artists = []
+    for row in (data.get("recently_played_artists") or []):
+        if isinstance(row, dict) and row.get("name"):
+            artists.append(str(row["name"])[:40])
+    info["artists"] = artists[:5]
+    if not info.get("name") and not info.get("followers"):
+        return {}
+    return info
+
+
+async def spotify_lookup(session, userid, stream):
+    """Read the public Spotify fields. No bio or country exists publicly.
+
+    Spotify renders profiles in the browser and its API needs a token. A
+    web-player bearer in SPOTIFY_TOKEN gives name, followers, following,
+    playlist count and top artists. Without a token, only a server-rendered
+    page can be parsed. A client-rendered shell is not a profile, so no hit
+    is emitted for it.
+    """
+    hits: List[Hit] = []
+    userid = (userid or "").strip()
+    if not userid:
         return hits
-    bio = extract_bio(body)
-    h = Hit("spotify-pivot", "profile:music", userid,
-            detail=bio or "spotify profile",
-            url=f"https://open.spotify.com/user/{userid}",
-            confidence=85, extra={"bio": bio})
+    url = f"https://open.spotify.com/user/{quote(userid, safe='')}"
+    info: dict = {}
+    source = ""
+
+    token = _clean_token(os.environ.get("SPOTIFY_TOKEN"))
+    if token:
+        info = await spotify_spclient(session, userid, token)
+        source = "spclient"
+
+    if not info:
+        try:
+            async with session.get(url, headers=SPOTIFY_BROWSER_HEADERS,
+                                   params={"locale": "en-US"},
+                                   timeout=NORMAL) as r:
+                if r.status != 200:
+                    return hits
+                body = await r.text(errors="ignore")
+        except Exception:
+            return hits
+        entity = spotify_initial_state(body, userid)
+        counts = spotify_counts(body)
+        if entity or counts:
+            playlists = entity.get("publicPlaylistsV2") or {}
+            info = {
+                "name": str(entity.get("name") or "")[:80],
+                "followers": counts.get("followers", ""),
+                "following": counts.get("following", ""),
+                "playlists": (playlists.get("totalCount")
+                              or counts.get("playlists", "")),
+                "artists": [],
+            }
+            source = "page"
+
+    if not info:
+        if CFG.verbose:
+            sys.stderr.write(
+                "  spotify: profile is client-rendered; set SPOTIFY_TOKEN "
+                "for name, followers, following and playlists\n")
+        return hits
+
+    detail = spotify_detail(info)
+    h = Hit("spotify-pivot", "profile:music", info.get("name") or userid,
+            detail=detail or "spotify profile", url=url,
+            confidence=95 if source == "spclient" else 75,
+            extra={"bio": "", "name": info.get("name"),
+                   "followers": info.get("followers"),
+                   "following": info.get("following"),
+                   "playlists": info.get("playlists"),
+                   "artists": info.get("artists") or [],
+                   "country": info.get("country") or "",
+                   "source": source,
+                   "note": "spotify publishes no bio or country for others"})
     await stream.emit(h)
     hits.append(h)
     return hits
@@ -2749,7 +3415,8 @@ async def _lookup_connection(session, ctype, name, cid, stream):
     elif tl == "roblox":
         hits.extend(await roblox_lookup(session, cid or name, stream))
     elif tl == "spotify":
-        hits.extend(await spotify_lookup(session, name, stream))
+        # The connection name is the display name; the id is the profile id.
+        hits.extend(await spotify_lookup(session, cid or name, stream))
     elif tl == "youtube":
         hits.extend(await youtube_about(session, name, stream))
     elif tl in ("twitter", "x"):
@@ -2773,21 +3440,30 @@ async def _lookup_connection(session, ctype, name, cid, stream):
     return hits
 
 
-async def discord_profile_full(session, user_id, stream):
+def snowflake_created(user_id: str) -> Optional[datetime]:
+    try:
+        stamp = (int(user_id) >> 22) + 1420070400000
+        return datetime.fromtimestamp(stamp / 1000, tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+async def discord_profile_full(session, user_id, stream,
+                               state: Optional[dict] = None):
     token = discord_token()
     if not token:
         return []
     hits = []
     headers = {"Authorization": token, "User-Agent": UA}
 
-    try:
-        ts = (int(user_id) >> 22) + 1420070400000
-        created = datetime.fromtimestamp(
-            ts / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    created = snowflake_created(user_id)
+    if created is not None:
         hits.append(Hit("snowflake", "discord", "account created",
-                        detail=created, confidence=100))
-    except Exception:
-        pass
+                        detail=created.strftime("%Y-%m-%d %H:%M:%S UTC"),
+                        confidence=100,
+                        extra={"iso": created.isoformat(),
+                               "age_days": (datetime.now(timezone.utc)
+                                            - created).days}))
 
     profile = None
     for ep in (f"https://discord.com/api/v9/users/{user_id}/profile",
@@ -2811,16 +3487,36 @@ async def discord_profile_full(session, user_id, stream):
     user = profile.get("user", {})
     uname = user.get("username", user_id)
     gname = user.get("global_name", "")
-    bio = (profile.get("user_profile") or {}).get("bio", "") or ""
+    user_profile = profile.get("user_profile") or {}
+    bio = user_profile.get("bio", "") or ""
+    pronouns = user_profile.get("pronouns", "") or ""
+    badges = [str(b.get("description", "")) for b in
+              (profile.get("badges") or []) if isinstance(b, dict)]
+    mutual_guilds = profile.get("mutual_guilds") or []
+    parts = [f"global_name={gname}" if gname else "",
+             f"bio={bio[:60]}" if bio else "",
+             f"pronouns={pronouns}" if pronouns else "",
+             f"badges={', '.join(badges[:4])}" if badges else ""]
     hit = Hit("discord-profile", "discord", uname,
-              detail=f"global_name={gname}  bio={bio[:60]}",
+              detail="  ".join(part for part in parts if part)
+              or "discord profile",
               url=f"https://discord.com/users/{user_id}",
               confidence=95,
-              extra={"id": user_id, "global_name": gname, "bio": bio})
+              extra={"id": user_id, "global_name": gname, "bio": bio,
+                     "pronouns": pronouns, "badges": badges,
+                     "premium_since": profile.get("premium_since"),
+                     "mutual_guilds": len(mutual_guilds),
+                     "mutual_friends": profile.get("mutual_friends_count"),
+                     "avatar_decoration": bool(
+                         user.get("avatar_decoration_data"))})
     await stream.emit(hit)
     hits.append(hit)
 
     connections = profile.get("connected_accounts", []) or []
+    if state is not None:
+        state["profile"] = profile
+        state["user"] = user
+        state["connections"] = connections
     for conn in connections:
         ctype = conn.get("type", "?")
         name = conn.get("name", "?")
@@ -2886,29 +3582,236 @@ async def discord_username_search(session, username, stream):
         for member in members:
             user = member.get("user", {})
             if user.get("username", "").lower() == username.lower():
-                return await discord_profile_full(
-                    session, user.get("id"), stream)
+                state: dict = {}
+                found = await discord_profile_full(
+                    session, user.get("id"), stream, state)
+                found.extend(await discord_risk_pass(
+                    session, user.get("id"), state.get("user") or user,
+                    state.get("connections") or [],
+                    snowflake_created(user.get("id")), stream))
+                return found
     return []
 
-async def discord_id_full(session, user_id, stream):
-    hits = await discord_profile_full(session, user_id, stream)
-    for ep, name in (
-        (f"https://dclookup.id/api/v1/user/{user_id}", "dclookup"),
-        (f"https://discordlookup.com/api/v2/user/{user_id}", "discordlookup"),
-    ):
-        try:
-            async with session.get(ep, headers=HEADERS, timeout=NORMAL) as r:
-                if r.status != 200:
-                    continue
-                d = await r.json()
-                hits.append(Hit(name, "discord", d.get("username", user_id),
-                                detail=f"global_name={d.get('global_name','')}",
-                                url=f"https://discordlookup.com/user/{user_id}",
-                                confidence=95, extra=d))
-                break
-        except Exception:
+async def hudson_rock_username(session, username, stream):
+    """Infostealer records that mention this username."""
+    hits = []
+    try:
+        async with session.get(
+                "https://cavalier.hudsonrock.com/api/json/v2/osint-tools/"
+                "search-by-username", params={"username": username},
+                headers=HEADERS, timeout=NORMAL) as r:
+            if r.status != 200:
+                return hits
+            data = await r.json()
+    except Exception:
+        return hits
+    if not isinstance(data, dict):
+        return hits
+    rows = data.get("stealers")
+    if not isinstance(rows, list):
+        rows = (data.get("data") or {}).get("stealers") or []
+    for row in rows[:10]:
+        if not isinstance(row, dict):
             continue
+        h = Hit("hudsonrock", "infostealer",
+                row.get("computerName") or "infected computer",
+                detail=(f"malware={(row.get('malwarePath') or '?')[:60]}  "
+                        f"ip={row.get('ip', '?')}  "
+                        f"date={(row.get('date_compromised') or '')[:10]}"),
+                confidence=92,
+                extra={"severity": "high", "username": username,
+                       "malware": row.get("malwarePath"),
+                       "ip": row.get("ip")})
+        await stream.emit(h)
+        hits.append(h)
     return hits
+
+
+def discord_risk_flags(user: dict, connections: List[dict],
+                       created: Optional[datetime]) -> List[Tuple[str, int, str]]:
+    """Public risk signals. Each tuple is (name, weight, detail)."""
+    flags: List[Tuple[str, int, str]] = []
+    if created is not None:
+        age_days = max(0, (datetime.now(timezone.utc) - created).days)
+        if age_days < 30:
+            flags.append(("new-account", 25, f"account is {age_days} days old"))
+        elif age_days < 180:
+            flags.append(("young-account", 10,
+                          f"account is {age_days} days old"))
+    if user.get("bot"):
+        flags.append(("bot-account", 15, "account is a bot"))
+    if not user.get("avatar"):
+        flags.append(("default-avatar", 10, "no custom avatar"))
+    if not user.get("global_name"):
+        flags.append(("no-display-name", 5, "no global display name"))
+    unverified = [c for c in connections
+                  if isinstance(c, dict) and not c.get("verified")]
+    if unverified:
+        flags.append(("unverified-links", min(20, 5 * len(unverified)),
+                      f"{len(unverified)} connected account(s) not verified"))
+    if not connections:
+        flags.append(("no-links", 5, "no connected accounts visible"))
+    return flags
+
+
+async def discord_public_lookup(session, user_id, stream) -> Tuple[dict, List[Hit]]:
+    """Token-free public user lookup. japi.rest mirrors the public user."""
+    url = f"https://japi.rest/discord/v1/user/{user_id}"
+    try:
+        async with session.get(url, headers=HEADERS, timeout=NORMAL) as r:
+            if r.status != 200:
+                return {}, []
+            data = await r.json()
+    except Exception:
+        return {}, []
+    user = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(user, dict) or not user.get("id"):
+        return {}, []
+    detail = "  ".join(part for part in (
+        f"global_name={user.get('global_name')}" if user.get("global_name")
+        else "",
+        f"bot={bool(user.get('bot'))}" if user.get("bot") else "",
+        f"created={str(user.get('createdAt') or '')[:10]}"
+        if user.get("createdAt") else "",
+    ) if part) or "public discord user"
+    hit = Hit("discord-lookup", "discord", user.get("username", user_id),
+              detail=detail, url=f"https://discord.com/users/{user_id}",
+              confidence=90,
+              extra={"id": user_id, "username": user.get("username"),
+                     "global_name": user.get("global_name"),
+                     "bot": bool(user.get("bot")),
+                     "created_at": user.get("createdAt"),
+                     "flags": user.get("public_flags_array"),
+                     "avatar": user.get("avatar"),
+                     "public_flags": user.get("public_flags")})
+    await stream.emit(hit)
+    return user, [hit]
+
+
+async def discord_public_connections(session, user_id,
+                                      stream) -> Tuple[List[dict], List[Hit]]:
+    url = f"https://japi.rest/discord/v1/user/{user_id}/connections"
+    try:
+        async with session.get(url, headers=HEADERS, timeout=NORMAL) as r:
+            if r.status != 200:
+                return [], []
+            data = await r.json()
+    except Exception:
+        return [], []
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return [], []
+    out: List[Hit] = []
+    connections = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        ctype = str(row.get("type") or "?")
+        name = str(row.get("name") or "?")
+        verified = bool(row.get("verified"))
+        hit = Hit("discord-connection", "connection", f"{ctype}: {name}",
+                  detail=f"verified={verified}  id={row.get('id', '?')}",
+                  confidence=95 if verified else 85,
+                  extra={"type": ctype, "name": name,
+                         "id": row.get("id"), "verified": verified})
+        await stream.emit(hit)
+        out.append(hit)
+        connections.append(row)
+    return connections, out
+
+
+async def discord_risk_pass(session, user_id, user, connections, created,
+                            stream) -> List[Hit]:
+    """Score public risk and sniff leaks for a Discord id."""
+    hits: List[Hit] = []
+    is_bot = bool((user or {}).get("bot"))
+    flags = discord_risk_flags(user or {}, connections or [], created)
+    if is_bot:
+        flags = [flag for flag in flags if flag[0] == "bot-account"]
+    for name, weight, detail in flags:
+        hit = Hit("discord-risk", "risk", name, detail=detail,
+                  confidence=80,
+                  extra={"weight": weight,
+                         "severity": "medium" if weight >= 15 else "low"})
+        await stream.emit(hit)
+        hits.append(hit)
+
+    username = str((user or {}).get("username") or "")
+    breach_hits: List[Hit] = []
+    weak_attribution = False
+    if username and not is_bot and len(username) >= 5:
+        # A shared handle is a lead, not proof. Mark it and cap the weight.
+        weak_attribution = True
+        rows = await hudson_rock_username(session, username, stream)
+        rows.extend(await leakcheck(session, username, stream))
+        for conn in connections or []:
+            linked = str(conn.get("name") or "")
+            if linked and linked.lower() != username.lower() \
+                    and len(linked) >= 5:
+                rows.extend(await hudson_rock_username(session, linked, stream))
+        for hit in rows:
+            hit.confidence = min(hit.confidence, 65)
+            hit.extra["attribution"] = "weak"
+            if "same handle" not in hit.detail:
+                hit.detail = (hit.detail + "  same handle, not proof").strip()
+        breach_hits.extend(rows)
+    hits.extend(breach_hits)
+
+    breaches = min(2, sum(1 for hit in breach_hits if hit.kind == "breach"))
+    stealer = any(hit.kind == "infostealer" for hit in breach_hits)
+    score = sum(weight for _name, weight, _detail in flags)
+    score += min(16, breaches * 8)
+    score += 20 if stealer else 0
+    score = min(100, score)
+    summary = Hit("discord-audit", "risk", f"risk score {score}/100",
+                  detail=(f"{len(flags)} flags · {breaches} breach sources · "
+                          f"stealer={'yes' if stealer else 'no'}"
+                          + (" · weak username match"
+                             if weak_attribution else "")),
+                  confidence=90,
+                  extra={"score": score, "flags": [f[0] for f in flags],
+                         "breaches": breaches, "infostealer": stealer,
+                         "id": user_id, "username_match_only": weak_attribution,
+                         "note": "public signals only; not a verdict"})
+    await stream.emit(summary)
+    hits.append(summary)
+    return hits
+
+
+async def discord_id_full(session, user_id, stream):
+    """Profile, connections, leaks and risk for a Discord snowflake."""
+    hits: List[Hit] = []
+    created = snowflake_created(user_id)
+    state: dict = {}
+    hits.extend(await discord_profile_full(session, user_id, stream, state))
+    user = state.get("user") or {}
+    connections = state.get("connections") or []
+
+    if not user:
+        user, public_hits = await discord_public_lookup(session, user_id,
+                                                        stream)
+        hits.extend(public_hits)
+    if not connections:
+        connections, link_hits = await discord_public_connections(
+            session, user_id, stream)
+        hits.extend(link_hits)
+
+    if not user and not connections:
+        sys.stderr.write(
+            "  discord: no public profile visible. add a token: "
+            "tdox --save-token\n")
+    hits.extend(await discord_risk_pass(
+        session, user_id, user, connections, created, stream))
+
+    seen = set()
+    out: List[Hit] = []
+    for hit in hits:
+        key = (hit.source, hit.title)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(hit)
+    return out
 
 
 async def github_full(session, username, stream, limiter=None):
@@ -5608,6 +6511,44 @@ def _toolbox() -> None:
         _pause()
 
 
+def _token_screen() -> None:
+    _screen("discord · token")
+    token = discord_token()
+    source = discord_token_source()
+    if token:
+        print(f"  saved: {mask_token(token)} (from {source})")
+    else:
+        print("  no token: discord id checks run in public mode only")
+    print("\n  1 find a token in the local Discord app")
+    print("  2 paste a token (hidden input)")
+    print("  3 check the saved token")
+    print("  4 forget the token")
+    print("  b back")
+    choice = (_ask("\n  token › ") or "b").lower()
+    if choice in ("b", "q", ""):
+        return
+    if choice == "1":
+        find_token_command()
+    elif choice == "2":
+        save_token_command("")
+    elif choice == "3":
+        if not token:
+            print("  no token saved")
+        else:
+            async def probe():
+                async with aiohttp.ClientSession() as session:
+                    return await _discord_whoami(session, token)
+            user = asyncio.run(probe())
+            if user:
+                print(f"  token ok: {user.get('username')} "
+                      f"(id {user.get('id')})")
+            else:
+                print("  token is not valid now; paste a fresh one")
+    elif choice == "4":
+        forget_token_command()
+    _pause()
+
+
 def _settings() -> None:
     while True:
         _screen("settings · session only")
@@ -5620,6 +6561,7 @@ def _settings() -> None:
         print(f"  7 timeout        {CFG.timeout:g}s")
         print(f"  8 webhook        {CFG.webhook or 'off'}")
         print(f"  9 offline        {CFG.offline}")
+        print(f"  d discord token  {discord_token_source() or 'not set'}")
         print("\n  Changes apply now and reset when you quit. b) back")
         choice = (_ask("  setting › ") or "b").lower()
         if choice in ("b", "q", ""):
@@ -5647,6 +6589,8 @@ def _settings() -> None:
                     CFG.timeout = value
             except ValueError:
                 pass
+        elif choice in ("10", "d"):
+            _token_screen()
         elif choice == "8":
             raw = _ask(f"  webhook URL (enter={CFG.webhook or 'none'}, "
                        "'off' clears) › ")
@@ -5676,6 +6620,8 @@ def _help_screen() -> None:
     print("    tdox https://example.com --type url")
     print("    tdox alice --tool github")
     print("    tdox --list-tools")
+    print("    tdox --save-token / --find-token")
+    print("    tdox alice --loose (skip catch-all probes)")
     print("\n  Menu keys")
     print("    1 scan · 2 batch · 3 monitor · 4 cases · 5 search")
     print("    6 site health · 7 registry · 8 canary audit")
@@ -5683,8 +6629,9 @@ def _help_screen() -> None:
     print("\n  Exit codes")
     print("    0 ok · 1 runtime · 2 usage · 3 hit · 4 change · 130 interrupt")
     print("\n  Verification")
-    print("    A hit needs the username in title, h1, og:title or twitter:title.")
-    print("    Login walls, soft 404s and URL echoes are rejected with a reason.")
+    print("    A hit needs the username in title, h1, og:title or twitter:title,")
+    print("    or in a JSON body. Two made-up usernames probe each hit.")
+    print("    Bot walls, soft 404s, catch-all pages and URL echoes are rejected.")
     print("\n  Targets")
     print("    username · email · discord id · phone · ip · domain")
     print("    wallet (BTC or ETH) · url")
@@ -5720,7 +6667,9 @@ def menu(conn) -> None:
             print(f"  cases      {overview['cases']} in {overview['targets']} "
                   f"targets · {overview['hits']} hits")
             print(f"  data       {OUTDIR}")
-            print(f"  discord    {'token set' if discord_token() else 'not set'}"
+            token_state = discord_token_source()
+            print(f"  discord    "
+                  f"{'token via ' + token_state if token_state else 'no token · d to add'}"
                   f" · alerts {'on' if CFG.webhook else 'off'}")
             recent = recent_cases(conn)
             if recent:
@@ -5737,8 +6686,8 @@ def menu(conn) -> None:
             print("  REGISTRY                   SYSTEM")
             print("  6  site health              9  settings")
             print("  7  browse registry          t  toolbox")
-            print("  8  canary audit             h  help")
-            print("                              a  about · q quit")
+            print("  8  canary audit             d  discord token")
+            print("                              h  help · a  about · q quit")
             choice = _ask("\n  select › ")
             if choice is None or choice.lower() in ("q", "quit", "0", "exit"):
                 return
@@ -5762,6 +6711,8 @@ def menu(conn) -> None:
                 _site_audit()
             elif choice in ("9", "settings"):
                 _settings()
+            elif choice in ("d", "discord", "token"):
+                _token_screen()
             elif choice in ("t", "tool", "tools", "toolbox"):
                 _toolbox()
             elif choice in ("h", "help", "?"):
@@ -5964,6 +6915,13 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     ensure_data_dir()
     apply_runtime_headers()
     init_color()
+
+    if CFG.find_token:
+        return find_token_command()
+    if CFG.save_token is not None:
+        return save_token_command(CFG.save_token)
+    if CFG.forget_token:
+        return forget_token_command()
 
     if CFG.audit:
         if CFG.target or CFG.input_file:

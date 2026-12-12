@@ -122,7 +122,7 @@ class CheckSiteTests(unittest.IsolatedAsyncioTestCase):
             if path == "/message":
                 return page("Profile · Example", "welcome, alice")
             if path == "/trust":
-                return page("Profile · Example", "member page")
+                return page("alice · Profile", "member page for alice")
             if path == "/small":
                 return web.Response(
                     text="<title>alice</title><h1>alice</h1>",

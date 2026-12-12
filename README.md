@@ -1,4 +1,4 @@
-# Dox2live — TDOX 38.0
+# Dox2live — TDOX 39.0
 
 TDOX is a local, read-only OSINT tool for public data. It checks usernames
 across a bundled list, the maigret registry and the WhatsMyName registry. It
@@ -10,45 +10,47 @@ profiles are clustered, and the evidence stays in local SQLite.
 - 4,869 unique sites with `--full` (4,579 without WhatsMyName).
 - 33 single-run modules with `--tool`.
 - 8 target types, no paid data, no account, no quota.
+- Every hit is probed twice with impossible usernames. A site that reports
+  those as profiles is rejected as `catch-all`.
+- Discord: token finder, saved token file, public risk score and leak checks.
+- Spotify: name, followers, following, playlists and top artists.
 
 ## Install
 
-One command for Termux (Android), Linux and macOS:
+No `sh install.sh` is needed. Copy one block.
+
+Termux (Android):
 
 ```sh
-sh install.sh
+pkg update -y && pkg install -y git python python-aiohttp
+git clone --depth 1 -b freebuff/89d77560c9cd43d16a96f459 \
+  https://github.com/flepo-hack/Dox2live.git ~/dox2live
+cd ~/dox2live && python3 Tdox.py
 ```
 
-Or copy the steps by hand:
+Linux or macOS:
 
 ```sh
-# Termux
-pkg update && pkg install -y python git
-git clone https://github.com/flepo-hack/Dox2live.git ~/dox2live
-cd ~/dox2live && pip install -r requirements.txt
-
-# Debian or Ubuntu
-sudo apt install -y python3 python3-venv python3-pip git
-git clone https://github.com/flepo-hack/Dox2live.git ~/dox2live
+# Debian or Ubuntu: sudo apt install -y python3 python3-venv python3-pip git
+# Fedora: sudo dnf install -y python3 python3-pip git
+# Arch: sudo pacman -S --needed python python-pip git
+# macOS: brew install python git
+git clone --depth 1 -b freebuff/89d77560c9cd43d16a96f459 \
+  https://github.com/flepo-hack/Dox2live.git ~/dox2live
 cd ~/dox2live && python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-
-# Fedora
-sudo dnf install -y python3 python3-pip git
-
-# Arch
-sudo pacman -S --needed python python-pip git
-
-# macOS
-brew install python git
+.venv/bin/python Tdox.py
 ```
 
-`install.sh` detects the package manager, clones the repo, makes a private
-venv, installs `aiohttp` and the optional `phonenumbers` parser, then writes
-a `tdox` launcher to `$PREFIX/bin` (Termux) or `~/.local/bin`. Run it again
-to update. `sh install.sh --uninstall` removes the launcher and the venv.
+`main` currently holds an older stub. The blocks above use the working
+branch. When `main` has the code, drop the `-b ...` part.
 
-The venv keeps the system Python clean. The launcher works from any folder.
+Want a `tdox` command in PATH? Run `sh install.sh`. It detects the package
+manager, clones the repo, makes a private venv, installs `aiohttp` and the
+optional `phonenumbers` parser, then writes a launcher to `$PREFIX/bin`
+(Termux) or `~/.local/bin`. Run it again to update.
+`sh install.sh --uninstall` removes the launcher and the venv. If the cloned
+branch has no runnable code, it switches to the development branch by itself.
 
 ## Menu
 
@@ -60,7 +62,7 @@ registry, case count, recent cases and all actions.
   registry   bundle (143)
   cases      12 in 4 targets · 87 hits
   data       /home/you/.tdox
-  discord    not set · alerts off
+  discord    no token · d to add · alerts off
 
   SCAN                       CASES
   1  new investigation        4  open case
@@ -68,9 +70,9 @@ registry, case count, recent cases and all actions.
   3  monitor a target
   REGISTRY                   SYSTEM
   6  site health              9  settings
-  7  browse registry          t  toolbox
-  8  canary audit             h  help
-                              a  about · q quit
+  7  browse registry          d  discord token
+  8  canary audit             t  toolbox
+                              h  help · a  about · q quit
 ```
 
 The scan wizard asks for the target type (or detects it), the registry depth,
@@ -90,6 +92,8 @@ python3 Tdox.py --audit 20 --json audit.json
 python3 Tdox.py example.com --type domain
 python3 Tdox.py me@example.com --csv -
 python3 Tdox.py 123456789012345678 --type discord_id
+python3 Tdox.py --save-token
+python3 Tdox.py --find-token
 python3 Tdox.py +14155550100 --type phone
 python3 Tdox.py 0x742d35Cc6634C0532925a3b844Bc454e4438f44e --json eth.json
 python3 Tdox.py https://example.com --type url
@@ -105,7 +109,7 @@ python3 Tdox.py --list-tools
 | --- | --- | --- |
 | username | `alice` | grid hits, profile fields, pivots, clusters |
 | email | `me@example.com` | MX, Gravatar, breach sources, reputation |
-| discord_id | 17-20 digits | public profile and connections with a token |
+| discord_id | 17-20 digits | profile, connections, risk score, leaks |
 | phone | `+14155550100` | validity, country, carrier, line type, timezones |
 | ip | `8.8.8.8` | geo, ISP, ASN, open ports, vulns, PTR |
 | domain | `example.com` | DNS, RDAP, certificates, first archive snapshot |
@@ -119,6 +123,78 @@ a local number.
 
 Wallet checks read public chain data from mempool.space and Blockscout. They
 report the address balance and volume only. They never claim who owns it.
+
+## False hits: how they are stopped
+
+A 200 response only says that a page was served. TDOX checks the page, not
+just the status:
+
+- bot walls: Cloudflare `Just a moment`, `Client Challenge`, captcha and WAF
+  pages are rejected as `bot-wall`;
+- soft 404s: "user not found" and similar titles are rejected;
+- echo rule: the handle must appear in the title, h1, og:title or
+  twitter:title, or in the JSON body for JSON APIs;
+- WhatsMyName: a hit needs a unique marker of 8 or more characters, not a
+  generic key such as `"id":`; short markers are refused;
+- catch-all probes: after a hit, the same route is fetched with two made-up
+  usernames. If either is reported as a profile, the site is marked
+  `catch-all` and its hits are dropped.
+
+`--loose` skips only the catch-all probes. Every rejected site keeps its
+reason in the report, the Markdown export and the case database.
+
+## Discord: token in one step
+
+A Discord id check works without a token, but a token shows the profile,
+connections and mutual guilds. Save one once:
+
+```sh
+python3 Tdox.py --save-token        # hidden prompt, checks the token, saves it
+python3 Tdox.py --find-token        # reads the local Discord app, checks, saves
+python3 Tdox.py --forget-token      # delete ~/.tdox/discord_token
+```
+
+The lookup order is `--token`, `DISCORD_USER_TOKEN`, then
+`~/.tdox/discord_token` (mode `600`). Quotes, spaces and a `Bot ` prefix are
+removed. A bad token is rejected before it is saved. The token is never
+written to a case, a report or a log.
+
+`--find-token` scans the Discord, PTB, Canary and Development LevelDB
+folders on Windows, macOS and Linux. Encrypted values need
+`pip install pycryptodome`. If the app has no token, paste one instead.
+
+## Discord id: risk and leaks
+
+`--type discord_id` now runs a full public pass:
+
+- account age from the snowflake, plus `japi.rest` public fields without a
+  token (username, display name, flags, bot, avatar, created date);
+- connected accounts, verified state and the linked profile of each one;
+- risk flags: new account, young account, bot, default avatar, no display
+  name, unverified links, no visible links;
+- leak sniff for the username and each linked name (Hudson Rock stealer
+  records and LeakCheck source names);
+- one `discord-audit` hit with a 0-100 risk score.
+
+A shared username is a lead, not proof. Those hits say `same handle, not
+proof`, use confidence 65 and add at most 16 points to the score. Bot
+accounts skip the leak pass.
+
+## Spotify
+
+Spotify renders profiles in the browser. The public page gives no bio and no
+country: Spotify has no bio field for other users and keeps country private.
+TDOX only reports what is visible:
+
+- display name, image, follower count, following count, public playlist
+  count, top public playlists and recently played artists;
+- without a token: server-rendered fields when Spotify sends them; a browser
+  shell is not counted as a profile;
+- with a web-player bearer in `SPOTIFY_TOKEN`: the full public profile JSON
+  from Spotify. `SPOTIFY_CLIENT_TOKEN` is optional.
+
+A failed Spotify lookup does not create a hit. A linked Spotify connection
+uses the connection id, not the display name.
 
 ## Toolbox
 
@@ -139,6 +215,26 @@ Modules: `github`, `gitlab`, `codeberg`, `dockerhub`, `npm`, `pypi`,
 `gravatar`, `emailrep`, `xposedornot`, `leakcheck`, `hudsonrock`, `mx`,
 `dns`, `rdap`, `crtsh`, `ip`, `ptr`, `phone`, `wallet`, `url`.
 The menu has the same list under `t`.
+
+## What v39 adds
+
+- **False hits are blocked.** Bot-wall detection, an echo rule, an 8+ char
+  WhatsMyName marker rule and two control probes per hit. A fake handle
+  returns 0 hits on the 143-site bundle and on a 300-site `--full` sample;
+  real handles still match.
+- **Discord token, one step.** `--save-token`, `--find-token` and
+  `--forget-token`; the token lives in `~/.tdox/discord_token` (mode 600)
+  and is checked before it is saved.
+- **Discord risk pass.** Public profile without a token, risk flags with a
+  score, stealer and breach checks. A shared handle is labelled as weak
+  evidence.
+- **Spotify fields.** Name, followers, following, playlists and top artists,
+  with the missing bio and country stated plainly.
+- **Cache fix.** Query parameters are part of the HTTP cache key. Before
+  this, a cached `?handle=alice` response could answer `?handle=bob`.
+- **Installer fixes.** The installer switches to the branch with code when
+  `main` is a stub, and never runs `pip --user` inside a venv. The README has
+  copy-paste blocks, so no `sh` step is needed.
 
 ## What v38 adds
 
@@ -183,9 +279,11 @@ The menu has the same list under `t`.
 ## Verification
 
 A site is a hit only when the username appears in at least one identity
-field: `<title>`, `<h1>`, `og:title` or `twitter:title`. Negative evidence
-rejects the page: login walls, "user not found", parked domains, home
-redirects, soft 404s and a URL that only echoes the username.
+field: `<title>`, `<h1>`, `og:title` or `twitter:title`, or in the JSON body
+for a JSON API. Negative evidence rejects the page: bot walls, login walls,
+"user not found", parked domains, home redirects, soft 404s and a URL that
+only echoes the username. Two made-up usernames probe the same route; if one
+is reported as a profile, the site is a catch-all and its hits are dropped.
 
 Confidence is built from the signals, not a fixed label. The rejection reason
 for every miss is stored per site and printed in the report. With `--verbose`
@@ -268,7 +366,8 @@ Precedence: command line, then environment, then the file. Environment:
 `TDOX_RETRIES`, `TDOX_CACHE_TTL`, `TDOX_PROXY`, `TDOX_USER_AGENT`,
 `TDOX_CATEGORIES`, `TDOX_INCLUDE`, `TDOX_EXCLUDE`, `TDOX_DATA_DIR`,
 `TDOX_WEBHOOK`, `TDOX_OFFLINE`, `TDOX_QUIET`, `TDOX_VERBOSE`,
-`DISCORD_USER_TOKEN`, `GITHUB_TOKEN`.
+`TDOX_STRICT`, `DISCORD_USER_TOKEN`, `SPOTIFY_TOKEN`,
+`SPOTIFY_CLIENT_TOKEN`, `GITHUB_TOKEN`.
 
 ## Batch and filters
 
@@ -331,8 +430,9 @@ shown with their source and are not proof.
 
 - Cases live in `~/.tdox/cases.db` (SQLite, WAL).
 - The tool is read-only. It does not log in, post or change anything.
-- Discord lookups need a user token in `DISCORD_USER_TOKEN`. Discord does not
-  sanction user tokens; assess that risk yourself.
+- Discord lookups work without a token in public mode, and with a saved
+  token for profiles and connections. Discord does not sanction user tokens;
+  assess that risk yourself.
 - Respect site terms, robots rules and local law. Use it on accounts you own
   or have permission to check.
 - Redirects are followed up to five hops. A block (403/429) is recorded as a
@@ -344,8 +444,9 @@ shown with their source and are not proof.
 python3 -m unittest discover -s tests -v
 ```
 
-90 tests cover signal parsing, verification, body limits, WhatsMyName
-mapping and verdicts, alias variants, clusters, evidence, alerts, config,
-filtering, cache, database round-trips, pruning, report escaping, RDAP and
-DNS parsing. They also cover the new target types, phone parsing, the tool
-registry and the installer text.
+115 tests cover signal parsing, verification, bot walls, catch-all probes,
+the cache key, token handling, Discord risk flags, Spotify parsing, body
+limits, WhatsMyName mapping and verdicts, alias variants, clusters,
+evidence, alerts, config, filtering, database round-trips, pruning, report
+escaping, RDAP and DNS parsing. They also cover the target types, phone
+parsing, the tool registry and the installer text.

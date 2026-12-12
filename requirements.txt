@@ -2,3 +2,5 @@ aiohttp>=3.9,<4
 # Optional: offline phone parsing, carrier, line type and timezones.
 # The installer adds it. Basic phone checks work without it.
 # phonenumbers>=8
+# Optional: decrypt a saved Discord token on Windows or macOS.
+# pycryptodome>=3.20

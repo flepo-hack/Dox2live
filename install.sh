@@ -1,17 +1,24 @@
 #!/usr/bin/env sh
 # TDOX installer for Termux (Android), Linux and macOS.
-# Usage:
+#
+# Copy-paste one block (no download needed):
+#
+#   pkg install -y git python && git clone https://github.com/flepo-hack/Dox2live.git ~/dox2live && cd ~/dox2live && python3 Tdox.py
+#
+# With this file:
 #   sh install.sh                 install or update
 #   sh install.sh --uninstall     remove the launcher and the venv
 #
 # The script installs git and python with the system package manager, clones
-# the repository when needed, makes a private venv and adds a `tdox` command.
+# the repository, makes a private venv and adds a `tdox` command.
 
 set -eu
 
 REPO_URL="https://github.com/flepo-hack/Dox2live.git"
 INSTALL_DIR="${TDOX_DIR:-$HOME/dox2live}"
 GIT_BRANCH="${TDOX_BRANCH:-main}"
+# main can lag behind the working branch. If it has no code, use this one.
+FALLBACK_BRANCH="${TDOX_FALLBACK_BRANCH:-freebuff/89d77560c9cd43d16a96f459}"
 
 say() { printf '  %s\n' "$*"; }
 warn() { printf '  warn: %s\n' "$*" >&2; }
@@ -46,6 +53,20 @@ launcher_path() {
     fi
 }
 
+has_code() {
+    [ -f "$INSTALL_DIR/Tdox.py" ] && [ -f "$INSTALL_DIR/requirements.txt" ] \
+        && grep -q 'TOOLKIT' "$INSTALL_DIR/Tdox.py" 2>/dev/null
+}
+
+switch_branch() {
+    branch="$1"
+    say "switching to branch $branch"
+    git -C "$INSTALL_DIR" fetch --depth 1 origin "$branch" >/dev/null 2>&1 \
+        || die "git fetch failed for $branch; check the network"
+    git -C "$INSTALL_DIR" checkout -B "$branch" FETCH_HEAD >/dev/null 2>&1 \
+        || die "git checkout failed for $branch"
+}
+
 install_system_packages() {
     if is_termux; then
         say "Termux detected"
@@ -62,7 +83,8 @@ install_system_packages() {
     if have apt-get; then
         say "apt detected"
         $SUDO apt-get update -qq >/dev/null 2>&1 || warn "apt update failed"
-        $SUDO apt-get install -y -qq python3 python3-venv python3-pip git >/dev/null
+        $SUDO apt-get install -y -qq python3 python3-venv python3-pip git \
+            >/dev/null
     elif have dnf; then
         say "dnf detected"
         $SUDO dnf install -y -q python3 python3-pip git >/dev/null
@@ -108,36 +130,56 @@ clone_or_update() {
             git -C "$INSTALL_DIR" merge --ff-only --quiet \
                 "origin/$GIT_BRANCH" 2>/dev/null || \
                 warn "not a fast-forward; keeping the local files"
+            if ! has_code; then
+                switch_branch "$FALLBACK_BRANCH"
+            fi
         fi
         return
     fi
+
+    [ -e "$INSTALL_DIR" ] && die "$INSTALL_DIR exists and is not a TDOX \
+checkout; remove it or set TDOX_DIR to another path"
+
     have git || die "git is missing; install git and run this script again"
     say "cloning into $INSTALL_DIR"
     git clone --depth 1 --branch "$GIT_BRANCH" "$REPO_URL" "$INSTALL_DIR" \
         || die "git clone failed; check the network"
+    if ! has_code && [ "$GIT_BRANCH" != "$FALLBACK_BRANCH" ]; then
+        warn "branch $GIT_BRANCH has no runnable code"
+        switch_branch "$FALLBACK_BRANCH"
+    fi
+    has_code || die "$INSTALL_DIR has no Tdox.py after clone"
 }
 
 make_venv() {
     VENV="$INSTALL_DIR/.venv"
+    PYTHON_BIN="$PY"
+    IN_VENV=0
     if [ -x "$VENV/bin/python" ]; then
         PYTHON_BIN="$VENV/bin/python"
+        IN_VENV=1
         say "reusing venv: $VENV"
-    else
-        say "creating venv: $VENV"
-        if ! "$PY" -m venv "$VENV" >/dev/null 2>&1; then
-            warn "venv failed; falling back to a user install"
-            PYTHON_BIN="$PY"
-            return
-        fi
+    elif "$PY" -m venv "$VENV" >/dev/null 2>&1; then
         PYTHON_BIN="$VENV/bin/python"
+        IN_VENV=1
+        say "created venv: $VENV"
+    else
+        warn "venv failed; installing for the current user"
     fi
-    "$PYTHON_BIN" -m pip install --quiet --upgrade pip >/dev/null 2>&1 || \
-        warn "pip upgrade skipped"
+
+    if [ "$IN_VENV" = "1" ]; then
+        "$PYTHON_BIN" -m pip install --quiet --upgrade pip >/dev/null 2>&1 || \
+            warn "pip upgrade skipped"
+    fi
     say "installing aiohttp"
-    if ! "$PYTHON_BIN" -m pip install --quiet -r "$INSTALL_DIR/requirements.txt"; then
+    if ! "$PYTHON_BIN" -m pip install --quiet -r \
+            "$INSTALL_DIR/requirements.txt"; then
         if is_termux; then
             "$PYTHON_BIN" -m pip install --quiet aiohttp || \
                 die "aiohttp install failed; run: pkg install python-aiohttp"
+        elif [ "$IN_VENV" = "1" ]; then
+            "$PYTHON_BIN" -m pip install --quiet aiohttp || \
+                die "aiohttp install failed"
         else
             "$PYTHON_BIN" -m pip install --user --quiet -r \
                 "$INSTALL_DIR/requirements.txt" || die "aiohttp install failed"
@@ -189,6 +231,7 @@ main() {
     "$PYTHON_BIN" "$INSTALL_DIR/Tdox.py" --version
     say "try: tdox octocat --top 20"
     say "menu: tdox"
+    say "discord: tdox --save-token"
     say "tools: tdox --list-tools"
     printf '\n'
 }
