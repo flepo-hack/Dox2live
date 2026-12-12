@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-TDOX v39 — universal, read-only OSINT checks.
+TDOX v40 — universal, read-only OSINT checks.
 
 Targets: username, email, discord id, phone, ip, domain, wallet and url.
 A profile counts as a hit only when the username appears in the page's own
@@ -21,6 +21,7 @@ import base64
 import contextlib
 import csv
 import hashlib
+import hmac
 import html
 import ipaddress
 import json
@@ -30,8 +31,10 @@ import re
 import secrets
 import signal
 import sqlite3
+import struct
 import sys
 import time
+from email.utils import parsedate_to_datetime
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
@@ -56,7 +59,7 @@ try:  # optional: offline phone parsing, carrier and timezone data
 except ImportError:  # pragma: no cover - optional dependency
     phonenumbers = None
 
-VERSION = "39.0"
+VERSION = "40.0"
 
 # --------------------------------------------------------------------------
 # configuration
@@ -801,6 +804,8 @@ RETRY_STATUS = {429, 500, 502, 503, 504}
 OUTDIR = Path.home() / ".tdox"
 CASE_DB = OUTDIR / "cases.db"
 TOKEN_FILE = OUTDIR / "discord_token"
+SPOTIFY_KEY_FILE = OUTDIR / "spotify_key.json"
+SPOTIFY_TOKEN_FILE = OUTDIR / "spotify_token.json"
 MAIGRET_CACHE = OUTDIR / "maigret_data.json"
 MAIGRET_CACHE_TTL = 86400
 WMN_URL = ("https://raw.githubusercontent.com/WebBreacher/WhatsMyName/"
@@ -811,7 +816,8 @@ WMN_ATTRIBUTION = "WhatsMyName by Micah Hoffman, CC BY-SA 4.0"
 
 
 def apply_data_dir() -> None:
-    global OUTDIR, CASE_DB, TOKEN_FILE, MAIGRET_CACHE, WMN_CACHE
+    global OUTDIR, CASE_DB, TOKEN_FILE, SPOTIFY_KEY_FILE, SPOTIFY_TOKEN_FILE
+    global MAIGRET_CACHE, WMN_CACHE
     global _CACHE_CONN, _CACHE_PATH
     if CFG.data_dir:
         base = Path(CFG.data_dir).expanduser()
@@ -826,6 +832,8 @@ def apply_data_dir() -> None:
     OUTDIR = base
     CASE_DB = base / "cases.db"
     TOKEN_FILE = base / "discord_token"
+    SPOTIFY_KEY_FILE = base / "spotify_key.json"
+    SPOTIFY_TOKEN_FILE = base / "spotify_token.json"
     MAIGRET_CACHE = base / "maigret_data.json"
     WMN_CACHE = base / "wmn_data.json"
     _CACHE_CONN = None
@@ -3270,6 +3278,13 @@ def spotify_initial_state(body: str, userid: str) -> dict:
     return entity if isinstance(entity, dict) else {}
 
 
+def _fmt_count(value: Any) -> str:
+    try:
+        return f"{int(value):,}"
+    except (TypeError, ValueError):
+        return str(value or "")
+
+
 def spotify_detail(info: dict) -> str:
     parts = []
     if info.get("name"):
@@ -3278,7 +3293,10 @@ def spotify_detail(info: dict) -> str:
         parts.append("verified")
     for key in ("followers", "following", "playlists"):
         if info.get(key) not in (None, ""):
-            parts.append(f"{key}={info[key]}")
+            parts.append(f"{key}={_fmt_count(info[key])}")
+    names = info.get("playlist_names") or []
+    if names:
+        parts.append("playlists: " + ", ".join(names[:3]))
     artists = info.get("artists") or []
     if artists:
         parts.append("artists: " + ", ".join(artists[:5]))
@@ -3287,86 +3305,342 @@ def spotify_detail(info: dict) -> str:
     return "  ".join(parts)
 
 
-async def spotify_spclient(session, userid: str, token: str) -> dict:
-    """Full public profile JSON. Needs a web-player bearer token."""
-    headers = {
-        "Authorization": f"Bearer {token}", "User-Agent": UA,
-        "app-platform": "WebPlayer", "Accept": "application/json",
-    }
-    client_token = _clean_token(os.environ.get("SPOTIFY_CLIENT_TOKEN"))
-    if client_token:
-        headers["client-token"] = client_token
-    url = ("https://spclient.wg.spotify.com/user-profile-view/v3/profile/"
-           f"{quote(userid, safe='')}")
+SPOTIFY_TOKEN_URL = "https://open.spotify.com/api/token"
+SPOTIFY_PROFILE_URL = ("https://spclient.wg.spotify.com/user-profile-view/v3/"
+                       "profile/")
+SPOTIFY_BUNDLE_RE = re.compile(
+    r"https://open\.spotifycdn\.com/cdn/build/web-player/"
+    r"web-player\.[a-f0-9]+\.js")
+SPOTIFY_SECRET_RE = re.compile(r'secret:"([^"]+)",version:(\d+)')
+SPOTIFY_KEY_TTL = 7 * 86400
+
+
+def _spotify_key_bytes(secret: str) -> bytes:
+    """Spotify obfuscates the TOTP secret with a rolling XOR."""
+    return "".join(str(ord(char) ^ (index % 33 + 9))
+                   for index, char in enumerate(secret)).encode("ascii")
+
+
+def _spotify_totp(key: bytes, timestamp: float, digits: int = 6,
+                  step: int = 30) -> str:
+    counter = int(timestamp) // step
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(code % (10 ** digits)).zfill(digits)
+
+
+def _read_private_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_private_json(path: Path, data: dict) -> None:
+    ensure_data_dir()
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def _spotify_cached_key():
+    data = _read_private_json(SPOTIFY_KEY_FILE)
+    secret = data.get("secret")
+    try:
+        version = int(data.get("version"))
+        fetched = float(data.get("fetched") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(secret, str) or not secret:
+        return None
+    if time.time() - fetched > SPOTIFY_KEY_TTL:
+        return None
+    return secret, version
+
+
+def _spotify_cached_token() -> Optional[str]:
+    data = _read_private_json(SPOTIFY_TOKEN_FILE)
+    token = data.get("access_token")
+    try:
+        expires = float(data.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        expires = 0.0
+    if isinstance(token, str) and token and expires > time.time() + 60:
+        return token
+    return None
+
+
+def _clear_spotify_token() -> None:
+    try:
+        SPOTIFY_TOKEN_FILE.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _spotify_fetch_sync(url: str, limit: int = 8 * 1024 * 1024,
+                        timeout: float = 40.0):
+    """Fetch with urllib. Spotify serves the desktop bundle only to a
+    non-aiohttp client, so this request cannot use the shared session."""
+    headers = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9",
+               "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
+    request = urllib.request.Request(url, headers=headers)
+    if CFG.proxy:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": CFG.proxy,
+                                         "https": CFG.proxy}))
+    else:
+        opener = urllib.request.build_opener()
+    with opener.open(request, timeout=timeout) as response:
+        raw = response.read(limit + 1)[:limit]
+        return response.status, raw, response.headers.get("Date", "")
+
+
+async def _spotify_home(session):
+    try:
+        status, raw, date = await asyncio.to_thread(
+            _spotify_fetch_sync, "https://open.spotify.com/")
+    except Exception:
+        return "", time.time()
+    if status != 200 or not raw:
+        return "", time.time()
+    try:
+        server_time = parsedate_to_datetime(date).timestamp()
+    except (TypeError, ValueError):
+        server_time = time.time()
+    return raw.decode("utf-8", "ignore"), server_time
+
+
+async def _spotify_bundle_secret(session, bundle_url: str):
+    """Read the newest TOTP secret from the web-player bundle."""
+    try:
+        status, raw, _date = await asyncio.to_thread(
+            _spotify_fetch_sync, bundle_url, 8 * 1024 * 1024, 60.0)
+    except Exception:
+        return None
+    if status != 200 or not raw:
+        return None
+    text = raw.decode("utf-8", "ignore")
+    matches = SPOTIFY_SECRET_RE.findall(text)
+    if not matches:
+        return None
+    try:
+        secret, version = max(matches, key=lambda row: int(row[1]))
+        version_int = int(version)
+    except (TypeError, ValueError):
+        return None
+    _write_private_json(SPOTIFY_KEY_FILE,
+                        {"secret": secret, "version": version_int,
+                         "fetched": time.time()})
+    return secret, version_int
+
+
+async def _spotify_token_request(session, key: bytes, version: int,
+                                 server_time: float) -> Optional[dict]:
+    code = _spotify_totp(key, server_time)
+    params = {"reason": "transport", "productType": "web-player",
+              "totp": code, "totpServer": code, "totpVer": str(version)}
+    headers = {**SPOTIFY_BROWSER_HEADERS, "Accept": "application/json",
+               "Referer": "https://open.spotify.com/",
+               "App-Platform": "WebPlayer"}
+    try:
+        async with session.get(SPOTIFY_TOKEN_URL, params=params,
+                               headers=headers, timeout=NORMAL) as r:
+            if r.status != 200:
+                return None
+            data = await r.json(content_type=None)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not data.get("accessToken"):
+        return None
+    return data
+
+
+SPOTIFY_SECRET_URL = ("https://raw.githubusercontent.com/xyloflake/"
+                      "spot-secrets-go/main/secrets/secretDict.json")
+
+
+async def _spotify_secret_table(session) -> List[Tuple[str, int]]:
+    """Community mirror of the TOTP secrets. Used when the bundle fails."""
+    page = await fetch_page(session, "GET", SPOTIFY_SECRET_URL,
+                            headers=HEADERS, timeout=CFG.timeout)
+    if page.error or page.status != 200:
+        return []
+    try:
+        data = json.loads(page.body)
+    except ValueError:
+        return []
+    out: List[Tuple[str, int]] = []
+    if not isinstance(data, dict):
+        return out
+    for version, values in data.items():
+        if not str(version).isdigit() or not isinstance(values, list):
+            continue
+        try:
+            secret = "".join(chr(int(value)) for value in values)
+        except (TypeError, ValueError):
+            continue
+        if secret:
+            out.append((secret, int(version)))
+    return sorted(out, key=lambda row: row[1], reverse=True)[:4]
+
+
+async def spotify_anonymous_token(session, force: bool = False) -> Optional[dict]:
+    """Mint the web player's anonymous token. No account is used."""
+    if not force:
+        cached = _spotify_cached_token()
+        if cached:
+            return {"accessToken": cached}
+    else:
+        _clear_spotify_token()
+    body, server_time = await _spotify_home(session)
+    if not body:
+        # The homepage can be blocked while the token endpoint still works.
+        server_time = time.time()
+    bundle = SPOTIFY_BUNDLE_RE.search(body) if body else None
+    candidates: List[Tuple[str, int]] = []
+
+    def add(item) -> None:
+        if not item:
+            return
+        secret, version = item
+        if secret and (secret, int(version)) not in candidates:
+            candidates.append((secret, int(version)))
+
+    if not force:
+        add(_spotify_cached_key())
+    if bundle:
+        add(await _spotify_bundle_secret(session, bundle.group(0)))
+
+    data = None
+    for secret, version in candidates[:3]:
+        data = await _spotify_token_request(
+            session, _spotify_key_bytes(secret), version, server_time)
+        if data is not None:
+            break
+    if data is None:
+        for secret, version in await _spotify_secret_table(session):
+            if (secret, version) in candidates:
+                continue
+            data = await _spotify_token_request(
+                session, _spotify_key_bytes(secret), version, server_time)
+            if data is not None:
+                break
+    if data is None:
+        return None
+    try:
+        expires_at = float(data["accessTokenExpirationTimestampMs"]) / 1000.0
+    except (KeyError, TypeError, ValueError):
+        expires_at = time.time() + 1800
+    _write_private_json(SPOTIFY_TOKEN_FILE,
+                        {"access_token": data["accessToken"],
+                         "expires_at": expires_at})
+    return data
+
+
+async def _spotify_profile_json(session, userid: str, token: str):
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": UA,
+               "app-platform": "WebPlayer", "Accept": "application/json"}
     params = {"playlist_limit": "10", "artist_limit": "10",
-              "episode_limit": "10", "market": "US"}
+              "episode_limit": "0", "market": "US"}
+    url = SPOTIFY_PROFILE_URL + quote(userid, safe="")
     try:
         async with session.get(url, headers=headers, params=params,
                                timeout=NORMAL) as r:
             if r.status != 200:
-                return {}
-            data = await r.json()
+                return r.status, None
+            data = await r.json(content_type=None)
     except Exception:
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    info: dict = {}
-    info["name"] = data.get("name") or data.get("display_name") or ""
-    info["verified"] = bool(data.get("is_verified"))
-    info["country"] = data.get("country") or ""
-    for key in ("followers_count", "following_count"):
-        if data.get(key) is not None:
-            info[key.split("_")[0]] = data[key]
-    info["playlists"] = (data.get("total_public_playlists_count")
-                         or data.get("playlist_count") or "")
-    if not info["playlists"]:
-        playlists = data.get("public_playlists") or data.get("playlists") or []
-        if isinstance(playlists, list):
-            info["playlists"] = len(playlists) or ""
-    artists = []
-    for row in (data.get("recently_played_artists") or []):
+        return 0, None
+    return 200, data if isinstance(data, dict) else None
+
+
+def spotify_parse_profile(data: dict) -> dict:
+    playlists = []
+    for row in (data.get("public_playlists") or [])[:10]:
         if isinstance(row, dict) and row.get("name"):
-            artists.append(str(row["name"])[:40])
-    info["artists"] = artists[:5]
-    if not info.get("name") and not info.get("followers"):
-        return {}
-    return info
+            playlists.append(str(row["name"])[:60])
+    image = str(data.get("image_url") or "")
+    if image.startswith("spotify:image:"):
+        image = "https://i.scdn.co/image/" + image.split(":")[-1]
+    elif not image.startswith("https://"):
+        image = ""
+    return {
+        "name": str(data.get("name") or "")[:80],
+        "verified": bool(data.get("is_verified")),
+        "followers": data.get("followers_count"),
+        "following": data.get("following_count"),
+        "playlists": data.get("total_public_playlists_count"),
+        "playlist_names": playlists,
+        "image": image,
+        "uri": data.get("uri") or "",
+        "account_id": data.get("account_id") or "",
+        "allows_follow": bool(data.get("allow_follows", True)),
+        "has_image": bool(data.get("has_spotify_image")),
+        "artists": [],
+        "country": "",
+    }
+
+
+def spotify_userid(value: str) -> str:
+    text = (value or "").strip()
+    if text.startswith("spotify:user:"):
+        return text.split(":", 2)[-1].strip()
+    marker = "open.spotify.com/user/"
+    if marker in text:
+        text = text.split(marker, 1)[1]
+        text = text.split("?", 1)[0].split("/", 1)[0]
+    return text.strip().strip("/")
 
 
 async def spotify_lookup(session, userid, stream):
-    """Read the public Spotify fields. No bio or country exists publicly.
+    """Read a public Spotify profile with an anonymous web-player token.
 
-    Spotify renders profiles in the browser and its API needs a token. A
-    web-player bearer in SPOTIFY_TOKEN gives name, followers, following,
-    playlist count and top artists. Without a token, only a server-rendered
-    page can be parsed. A client-rendered shell is not a profile, so no hit
-    is emitted for it.
+    Spotify keeps bio, country and email private. The profile JSON gives
+    name, image, followers, following, playlist count, playlist names and
+    verified state. An unknown id returns 404, so it is a clean miss.
     """
     hits: List[Hit] = []
-    userid = (userid or "").strip()
+    userid = spotify_userid(userid)
     if not userid:
         return hits
     url = f"https://open.spotify.com/user/{quote(userid, safe='')}"
-    info: dict = {}
-    source = ""
-
+    data = None
+    status = 0
     token = _clean_token(os.environ.get("SPOTIFY_TOKEN"))
     if token:
-        info = await spotify_spclient(session, userid, token)
-        source = "spclient"
+        status, data = await _spotify_profile_json(session, userid, token)
+    if data is None and status not in (404, 410):
+        for attempt in range(2):
+            auth = await spotify_anonymous_token(session, force=attempt == 1)
+            if not auth:
+                break
+            status, data = await _spotify_profile_json(
+                session, userid, auth["accessToken"])
+            if data is not None or status in (404, 410, 429):
+                break
 
-    if not info:
+    info: dict = {}
+    source = "web-player"
+    if data is not None:
+        info = spotify_parse_profile(data)
+    elif status not in (404, 410):
+        # Last resort: a server-rendered page, when Spotify sends one.
         try:
             async with session.get(url, headers=SPOTIFY_BROWSER_HEADERS,
                                    params={"locale": "en-US"},
                                    timeout=NORMAL) as r:
-                if r.status != 200:
-                    return hits
-                body = await r.text(errors="ignore")
+                body = (await r.text(errors="ignore")
+                        if r.status == 200 else "")
         except Exception:
-            return hits
-        entity = spotify_initial_state(body, userid)
-        counts = spotify_counts(body)
+            body = ""
+        entity = spotify_initial_state(body, userid) if body else {}
+        counts = spotify_counts(body) if body else {}
         if entity or counts:
             playlists = entity.get("publicPlaylistsV2") or {}
             info = {
@@ -3375,29 +3649,23 @@ async def spotify_lookup(session, userid, stream):
                 "following": counts.get("following", ""),
                 "playlists": (playlists.get("totalCount")
                               or counts.get("playlists", "")),
-                "artists": [],
+                "playlist_names": [], "verified": False, "image": "",
+                "artists": [], "country": "",
             }
             source = "page"
 
     if not info:
         if CFG.verbose:
             sys.stderr.write(
-                "  spotify: profile is client-rendered; set SPOTIFY_TOKEN "
-                "for name, followers, following and playlists\n")
+                "  spotify: no public profile for this id "
+                f"(status {status or 'error'})\n")
         return hits
 
     detail = spotify_detail(info)
     h = Hit("spotify-pivot", "profile:music", info.get("name") or userid,
-            detail=detail or "spotify profile", url=url,
-            confidence=95 if source == "spclient" else 75,
-            extra={"bio": "", "name": info.get("name"),
-                   "followers": info.get("followers"),
-                   "following": info.get("following"),
-                   "playlists": info.get("playlists"),
-                   "artists": info.get("artists") or [],
-                   "country": info.get("country") or "",
-                   "source": source,
-                   "note": "spotify publishes no bio or country for others"})
+            detail=detail or "spotify profile", url=url, confidence=95,
+            extra={**info, "source": source,
+                   "note": "spotify keeps bio, country and email private"})
     await stream.emit(h)
     hits.append(h)
     return hits
@@ -3673,6 +3941,9 @@ async def discord_public_lookup(session, user_id, stream) -> Tuple[dict, List[Hi
         f"bot={bool(user.get('bot'))}" if user.get("bot") else "",
         f"created={str(user.get('createdAt') or '')[:10]}"
         if user.get("createdAt") else "",
+        f"tag={user.get('tag')}" if user.get("tag") else "",
+        f"badges={', '.join(map(str, user.get('public_flags_array') or []))}"
+        if user.get("public_flags_array") else "",
     ) if part) or "public discord user"
     hit = Hit("discord-lookup", "discord", user.get("username", user_id),
               detail=detail, url=f"https://discord.com/users/{user_id}",
@@ -3682,6 +3953,8 @@ async def discord_public_lookup(session, user_id, stream) -> Tuple[dict, List[Hi
                      "bot": bool(user.get("bot")),
                      "created_at": user.get("createdAt"),
                      "flags": user.get("public_flags_array"),
+                     "tag": user.get("tag"),
+                     "clan": user.get("clan"),
                      "avatar": user.get("avatar"),
                      "public_flags": user.get("public_flags")})
     await stream.emit(hit)
@@ -5000,6 +5273,9 @@ TOOLKIT: Dict[str, dict] = {
                  "func": lambda s, t, st, l: mastodon_webfinger(s, t, st)},
     "bluesky": {"kinds": ("username",), "help": "Bluesky handle",
                 "func": lambda s, t, st, l: bluesky(s, t, st, l)},
+    "spotify": {"kinds": ("username", "url"),
+                "help": "public profile: name, followers, playlists",
+                "func": lambda s, t, st, l: spotify_lookup(s, t, st)},
     "youtube": {"kinds": ("username",), "help": "YouTube about page",
                 "func": lambda s, t, st, l: youtube_about(s, t, st)},
     "wayback": {"kinds": ("username", "domain"),
@@ -5090,7 +5366,7 @@ def run_tool(name: str, target: str, target_type: str) -> int:
                 target_type=target_type,
                 created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     case.hits = sort_hits(dedupe_hits(hits))
-    if not CFG.quiet:
+    if not CFG.quiet and CFG.json_out != "-":
         render_board(case)
     if CFG.json_out is not None:
         _write_output(CFG.json_out,

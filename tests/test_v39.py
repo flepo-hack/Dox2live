@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -279,6 +280,66 @@ class SpotifyTests(unittest.TestCase):
         self.assertIn("verified", text)
         self.assertNotIn("country", text)
 
+    def test_userid_forms(self):
+        self.assertEqual(
+            Tdox.spotify_userid(
+                "https://open.spotify.com/user/alice?si=abc"), "alice")
+        self.assertEqual(Tdox.spotify_userid("spotify:user:bob"), "bob")
+        self.assertEqual(Tdox.spotify_userid("  carol/ "), "carol")
+        self.assertEqual(Tdox.spotify_userid(""), "")
+
+    def test_parse_profile(self):
+        data = {
+            "uri": "spotify:user:alice", "name": "Alice",
+            "image_url": "spotify:image:abc123",
+            "followers_count": 10, "following_count": 2,
+            "total_public_playlists_count": 3, "is_verified": True,
+            "allow_follows": True, "has_spotify_image": True,
+            "public_playlists": [{"name": "Mix"}],
+            "account_id": "ACC1",
+        }
+        info = Tdox.spotify_parse_profile(data)
+        self.assertEqual(info["name"], "Alice")
+        self.assertEqual(info["followers"], 10)
+        self.assertEqual(info["following"], 2)
+        self.assertEqual(info["playlists"], 3)
+        self.assertEqual(info["playlist_names"], ["Mix"])
+        self.assertTrue(info["verified"])
+        self.assertEqual(info["image"], "https://i.scdn.co/image/abc123")
+
+    def test_totp_rfc_vector(self):
+        code = Tdox._spotify_totp(b"12345678901234567890", 59)
+        self.assertEqual(code, "287082")
+
+    def test_totp_key_transform(self):
+        key = Tdox._spotify_key_bytes("{iOFn")
+        self.assertEqual(key.decode("ascii"), "11499687499")
+
+    def test_token_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Tdox.SPOTIFY_TOKEN_FILE
+            Tdox.SPOTIFY_TOKEN_FILE = Path(tmp) / "spotify_token.json"
+            try:
+                Tdox._write_private_json(
+                    Tdox.SPOTIFY_TOKEN_FILE,
+                    {"access_token": "abc",
+                     "expires_at": time.time() + 3600})
+                self.assertEqual(Tdox._spotify_cached_token(), "abc")
+                Tdox._write_private_json(
+                    Tdox.SPOTIFY_TOKEN_FILE,
+                    {"access_token": "abc",
+                     "expires_at": time.time() - 10})
+                self.assertIsNone(Tdox._spotify_cached_token())
+                Tdox._clear_spotify_token()
+                self.assertFalse(Tdox.SPOTIFY_TOKEN_FILE.exists())
+            finally:
+                Tdox.SPOTIFY_TOKEN_FILE = old
+
+    def test_tool_registered(self):
+        self.assertIn("spotify", Tdox.TOOLKIT)
+        self.assertIn("username", Tdox.TOOLKIT["spotify"]["kinds"])
+        self.assertIn("url", Tdox.TOOLKIT["spotify"]["kinds"])
+
 
 class InstallerTests(unittest.TestCase):
     def test_branch_fallback(self):
@@ -294,7 +355,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('if [ "$IN_VENV" = "1" ]; then', text)
 
     def test_version(self):
-        self.assertEqual(Tdox.VERSION, "39.0")
+        self.assertEqual(Tdox.VERSION, "40.0")
 
 
 if __name__ == "__main__":

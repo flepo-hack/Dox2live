@@ -1,4 +1,4 @@
-# Dox2live — TDOX 39.0
+# Dox2live — TDOX 40.0
 
 TDOX is a local, read-only OSINT tool for public data. It checks usernames
 across a bundled list, the maigret registry and the WhatsMyName registry. It
@@ -8,7 +8,7 @@ profiles are clustered, and the evidence stays in local SQLite.
 
 - 143 bundled sites, fast first run.
 - 4,869 unique sites with `--full` (4,579 without WhatsMyName).
-- 33 single-run modules with `--tool`.
+- 34 single-run modules with `--tool`.
 - 8 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
@@ -98,6 +98,8 @@ python3 Tdox.py +14155550100 --type phone
 python3 Tdox.py 0x742d35Cc6634C0532925a3b844Bc454e4438f44e --json eth.json
 python3 Tdox.py https://example.com --type url
 python3 Tdox.py alice --tool github
+python3 Tdox.py spotify --tool spotify
+python3 Tdox.py https://open.spotify.com/user/barackobama --tool spotify
 python3 Tdox.py --list-tools
 ```
 
@@ -180,21 +182,48 @@ A shared username is a lead, not proof. Those hits say `same handle, not
 proof`, use confidence 65 and add at most 16 points to the score. Bot
 accounts skip the leak pass.
 
-## Spotify
+## Spotify: no token needed
 
-Spotify renders profiles in the browser. The public page gives no bio and no
-country: Spotify has no bio field for other users and keeps country private.
-TDOX only reports what is visible:
+TDOX mints the web player's anonymous token by itself: it reads the current
+TOTP secret from the web-player bundle, calls `/api/token`, then reads the
+public profile JSON. No account, no password, no `sp_dc` cookie.
 
-- display name, image, follower count, following count, public playlist
-  count, top public playlists and recently played artists;
-- without a token: server-rendered fields when Spotify sends them; a browser
-  shell is not counted as a profile;
-- with a web-player bearer in `SPOTIFY_TOKEN`: the full public profile JSON
-  from Spotify. `SPOTIFY_CLIENT_TOKEN` is optional.
+The token is cached for about an hour in `~/.tdox/spotify_token.json`, and
+the secret for a week in `~/.tdox/spotify_key.json` (mode 600). The first run
+downloads the bundle once; later runs take under a second. If the bundle
+changes, TDOX asks the public spot-secrets mirror for the current secret.
 
-A failed Spotify lookup does not create a hit. A linked Spotify connection
-uses the connection id, not the display name.
+Real public fields: display name, verified state, image, followers,
+following, public playlist count, the top public playlists and their follower
+counts. Country? No. Spotify has no bio field for other users and keeps
+country, email and listening history private. TDOX says that instead of
+inventing them.
+
+An unknown id returns 404 and gives no hit. `SPOTIFY_TOKEN` still overrides
+the anonymous token if you have one. A linked Spotify connection uses the
+connection id, not the display name.
+
+## How it compares
+
+| | TDOX | cord.cat | fingerprint.to | openarchivex.net |
+| --- | --- | --- | --- | --- |
+| price | free | $2.50/month+ | $30/month+ | $5/week+ |
+| account | none | email + captcha | none for demo | access key |
+| Discord profile | yes | yes | no | yes |
+| Discord connections | yes | no | no | no |
+| Discord risk score | yes | yes | no | no |
+| Breach and stealer data | public APIs | paid aggregator | none | paid |
+| Username sites | up to 4,869 | Discord only | 750 | 60+ |
+| Spotify profile | yes, no login | no | no | no |
+| Exports | JSON, CSV, HTML, MD | PNG card | paid | no API |
+
+- **godaeye.eu** does not resolve (NXDOMAIN). If you meant `godseye.cat`, it
+  is a paid breach search. TDOX does not buy or include leaked corpora.
+- **openarchive.net** is a German enterprise archiving vendor, not an OSINT
+  service. The paid OSINT platform with a similar name is `openarchivex.net`.
+- TDOX cannot match a private breach index, a FiveM member index or a
+  65-module phone-name search built on paid records. It matches the public
+  parts and keeps every claim sourced.
 
 ## Toolbox
 
@@ -213,8 +242,19 @@ Modules: `github`, `gitlab`, `codeberg`, `dockerhub`, `npm`, `pypi`,
 `telegram`, `hackernews`, `reddit`, `stackoverflow`, `lichess`, `chesscom`,
 `steam`, `roblox`, `keybase`, `mastodon`, `bluesky`, `youtube`, `wayback`,
 `gravatar`, `emailrep`, `xposedornot`, `leakcheck`, `hudsonrock`, `mx`,
-`dns`, `rdap`, `crtsh`, `ip`, `ptr`, `phone`, `wallet`, `url`.
+`dns`, `rdap`, `crtsh`, `ip`, `ptr`, `phone`, `wallet`, `url`, `spotify`.
 The menu has the same list under `t`.
+
+## What v40 adds
+
+- **Spotify with no setup.** Anonymous web-player token, real followers,
+  following, playlists and top lists. Token cached one hour, secret one week.
+- **Powerful default path.** The web-player bundle is read with a stdlib
+  fetch, because Spotify serves a different page to aiohttp. A public secret
+  mirror covers a rotated bundle.
+- **0-hit fake check.** An unknown Spotify id returns 404 and no hit.
+- **Clean JSON pipe.** `--tool X --json -` no longer mixes the board into the
+  JSON output.
 
 ## What v39 adds
 
@@ -366,8 +406,7 @@ Precedence: command line, then environment, then the file. Environment:
 `TDOX_RETRIES`, `TDOX_CACHE_TTL`, `TDOX_PROXY`, `TDOX_USER_AGENT`,
 `TDOX_CATEGORIES`, `TDOX_INCLUDE`, `TDOX_EXCLUDE`, `TDOX_DATA_DIR`,
 `TDOX_WEBHOOK`, `TDOX_OFFLINE`, `TDOX_QUIET`, `TDOX_VERBOSE`,
-`TDOX_STRICT`, `DISCORD_USER_TOKEN`, `SPOTIFY_TOKEN`,
-`SPOTIFY_CLIENT_TOKEN`, `GITHUB_TOKEN`.
+`TDOX_STRICT`, `DISCORD_USER_TOKEN`, `SPOTIFY_TOKEN`, `GITHUB_TOKEN`.
 
 ## Batch and filters
 
@@ -444,9 +483,9 @@ shown with their source and are not proof.
 python3 -m unittest discover -s tests -v
 ```
 
-115 tests cover signal parsing, verification, bot walls, catch-all probes,
-the cache key, token handling, Discord risk flags, Spotify parsing, body
-limits, WhatsMyName mapping and verdicts, alias variants, clusters,
-evidence, alerts, config, filtering, database round-trips, pruning, report
-escaping, RDAP and DNS parsing. They also cover the target types, phone
-parsing, the tool registry and the installer text.
+121 tests cover signal parsing, verification, bot walls, catch-all probes,
+the cache key, token handling, Discord risk flags, Spotify TOTP and profile
+parsing, body limits, WhatsMyName mapping and verdicts, alias variants,
+clusters, evidence, alerts, config, filtering, database round-trips,
+pruning, report escaping, RDAP and DNS parsing. They also cover the target
+types, phone parsing, the tool registry and the installer text.
