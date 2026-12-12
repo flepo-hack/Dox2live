@@ -1,1 +1,4 @@
 aiohttp>=3.9,<4
+# Optional: offline phone parsing, carrier, line type and timezones.
+# The installer adds it. Basic phone checks work without it.
+# phonenumbers>=8

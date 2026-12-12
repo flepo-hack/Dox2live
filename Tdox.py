@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-TDOX v37 — structural signal verification.
+TDOX v38 — universal, read-only OSINT checks.
 
+Targets: username, email, discord id, phone, ip, domain, wallet and url.
 A profile counts as a hit only when the username appears in the page's own
 identity fields (title, h1, og:title, twitter:title), and no negative signal
-contradicts it. Every miss is stored with a reason. The tool is read-only:
-it sends HTTP probes, keeps cases in local SQLite and exports JSON or CSV.
+contradicts it. Every miss is stored with a reason. The tool sends HTTP
+probes, keeps cases in local SQLite and exports JSON, CSV, Markdown or HTML.
 
 Registries: bundled list, maigret, and WhatsMyName (CC BY-SA 4.0).
+Single modules run with --tool NAME; list them with --list-tools.
 """
 
 from __future__ import annotations
@@ -44,7 +46,16 @@ try:
 except ImportError:  # pragma: no cover - import guard
     sys.exit("pip install aiohttp")
 
-VERSION = "37.0"
+try:  # optional: offline phone parsing, carrier and timezone data
+    import phonenumbers
+    from phonenumbers import carrier as _pn_carrier
+    from phonenumbers import timezone as _pn_timezone
+    from phonenumbers import number_type as _pn_type
+    from phonenumbers import PhoneNumberFormat as _PN_FORMAT
+except ImportError:  # pragma: no cover - optional dependency
+    phonenumbers = None
+
+VERSION = "38.0"
 
 # --------------------------------------------------------------------------
 # configuration
@@ -81,6 +92,8 @@ _CONFIG_FIELDS = {
     "webhook": str,
     "audit": int,
     "no_wmn": bool,
+    "tool": str,
+    "phone_region": str,
     "proxy": str,
     "user_agent": str,
     "categories": list,
@@ -106,6 +119,7 @@ _ENV_FIELDS = {
     "TDOX_OFFLINE": ("offline", bool),
     "TDOX_VERBOSE": ("verbose", bool),
     "TDOX_WEBHOOK": ("webhook", str),
+    "TDOX_PHONE_REGION": ("phone_region", str),
 }
 
 
@@ -153,6 +167,9 @@ class Config:
     webhook: Optional[str] = None
     audit: int = 0
     no_wmn: bool = False
+    tool: Optional[str] = None
+    list_tools: bool = False
+    phone_region: Optional[str] = None
     config_path: str = ""
 
 
@@ -207,6 +224,7 @@ def _split_values(values: Iterable[str]) -> List[str]:
 
 def _defaults() -> Dict[str, Any]:
     return {
+        "target_type": None,
         "top": 0, "full": False, "no_bundle": False, "token": None,
         "json_out": None, "csv_out": None, "html_out": None, "md_out": None,
         "concurrency": 16, "per_host": 4, "rate": 4.0, "timeout": 12.0,
@@ -218,7 +236,8 @@ def _defaults() -> Dict[str, Any]:
         "refresh": False, "data_dir": None, "offline": False,
         "verbose": False, "list_sites": False, "keep_cases": 20,
         "fail_on_change": False, "variants": 0, "webhook": None,
-        "audit": 0, "no_wmn": False, "config_path": "",
+        "audit": 0, "no_wmn": False, "tool": None, "list_tools": False,
+        "phone_region": None, "config_path": "",
     }
 
 
@@ -235,15 +254,29 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
             "  tdox --input targets.txt --json - --fail-on-hit\n"
             "  tdox example.com --type domain --csv out.csv\n"
             "  tdox alice --only-failed --top 30\n"
+            "  tdox +14155550100 --type phone\n"
+            "  tdox bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh\n"
+            "  tdox alice --tool github\n"
+            "  tdox --list-tools\n"
             "\nconfiguration precedence: command line > environment > "
             "~/.tdox/config.json\n"
         ),
     )
     parser.add_argument("target", nargs="?",
-                        help="username, email, discord id, ip or domain")
+                        help="username, email, discord id, phone, ip, domain, "
+                             "wallet or url")
     parser.add_argument("--type", dest="target_type",
-                        choices=("username", "email", "discord_id", "ip", "domain"),
+                        choices=("username", "email", "discord_id", "phone",
+                                 "ip", "domain", "wallet", "url"),
                         help="force the target type")
+    parser.add_argument("--phone-region", dest="phone_region", metavar="XX",
+                        default=None,
+                        help="ISO region for local phone numbers (default US)")
+    parser.add_argument("--tool", metavar="NAME", default=None,
+                        help="run one module only; see --list-tools")
+    parser.add_argument("--list-tools", dest="list_tools",
+                        action="store_true", default=None,
+                        help="print the module toolbox and exit")
     parser.add_argument("--top", type=int, default=None, metavar="N",
                         help="check only the first N sites")
     parser.add_argument("--full", action="store_true", default=None,
@@ -394,6 +427,10 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
         parser.error("--variants must be between 0 and 6")
     if not 0 <= values["audit"] <= 200:
         parser.error("--audit must be between 1 and 200")
+    if values["phone_region"]:
+        values["phone_region"] = str(values["phone_region"]).upper()
+        if not re.fullmatch(r"[A-Z]{2}", values["phone_region"]):
+            parser.error("--phone-region must be a two-letter region code")
 
     return Config(target=ns.target, **values)
 
@@ -467,6 +504,32 @@ def ensure_data_dir() -> None:
 SNOWFLAKE_RE = re.compile(r"^\d{17,20}$")
 EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,24}")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+PHONE_RE = re.compile(r"^\+?[0-9][0-9\s().-]{5,20}$")
+BTC_RE = re.compile(
+    r"^(?:bc1[02-9ac-hj-np-z]{11,71}|[13][1-9A-HJ-NP-Za-km-z]{25,34})$", re.I)
+ETH_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
+URL_RE = re.compile(r"^https?://[^\s]{4,2040}$", re.I)
+PHONE_TYPES = {
+    0: "fixed-line", 1: "mobile", 2: "fixed-line or mobile", 3: "toll-free",
+    4: "premium", 5: "shared-cost", 6: "voip", 7: "personal number",
+    8: "pager", 9: "uan", 10: "voicemail", 27: "unknown",
+}
+# Dialling prefixes for a readable fallback when phonenumbers is missing.
+DIAL_CODES = {
+    "1": "US/CA", "7": "RU/KZ", "20": "EG", "27": "ZA", "30": "GR",
+    "31": "NL", "32": "BE", "33": "FR", "34": "ES", "36": "HU",
+    "39": "IT", "40": "RO", "41": "CH", "43": "AT", "44": "GB",
+    "45": "DK", "46": "SE", "47": "NO", "48": "PL", "49": "DE",
+    "51": "PE", "52": "MX", "54": "AR", "55": "BR", "56": "CL",
+    "57": "CO", "60": "MY", "61": "AU", "62": "ID", "63": "PH",
+    "64": "NZ", "65": "SG", "66": "TH", "81": "JP", "82": "KR",
+    "84": "VN", "86": "CN", "90": "TR", "91": "IN", "92": "PK",
+    "95": "MM", "98": "IR", "212": "MA", "213": "DZ", "216": "TN",
+    "218": "LY", "234": "NG", "254": "KE", "256": "UG", "351": "PT",
+    "353": "IE", "358": "FI", "370": "LT", "371": "LV", "372": "EE",
+    "380": "UA", "381": "RS", "385": "HR", "420": "CZ", "421": "SK",
+    "972": "IL", "971": "AE", "966": "SA", "880": "BD", "886": "TW",
+}
 DISCORD_INVITE_RE = re.compile(
     r"discord(?:app)?\.(?:gg|com/invite)/([a-zA-Z0-9-]{2,32})", re.I)
 USERNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62})$")
@@ -658,10 +721,17 @@ def _retry_delay(attempt: int, retry_after: str) -> float:
 
 def detect_target_type(value: str) -> str:
     v = (value or "").strip()
+    if URL_RE.fullmatch(v):
+        return "url"
     if SNOWFLAKE_RE.fullmatch(v):
         return "discord_id"
     if EMAIL_RE.fullmatch(v):
         return "email"
+    if ETH_RE.fullmatch(v) or BTC_RE.fullmatch(v):
+        return "wallet"
+    # A bare number only counts as a phone with an explicit plus sign.
+    if v.startswith("+") and PHONE_RE.fullmatch(v):
+        return "phone"
     try:
         ipaddress.ip_address(v)
         return "ip"
@@ -670,6 +740,50 @@ def detect_target_type(value: str) -> str:
     if DOMAIN_RE.fullmatch(v):
         return "domain"
     return "username"
+
+
+def normalize_phone(value: str, region: Optional[str] = None) -> dict:
+    """Parse a phone number offline. Uses phonenumbers when it is installed."""
+    raw = (value or "").strip()
+    region = (region or CFG.phone_region or "US").upper()
+    info = {"input": raw, "e164": "", "valid": False, "region": region,
+            "country": "", "carrier": "", "line_type": "",
+            "timezones": [], "note": ""}
+    if phonenumbers is not None:
+        try:
+            parsed = phonenumbers.parse(raw, region)
+        except phonenumbers.NumberParseException:
+            parsed = None
+        if parsed is not None:
+            info["valid"] = bool(phonenumbers.is_valid_number(parsed))
+            info["e164"] = phonenumbers.format_number(
+                parsed, _PN_FORMAT.E164)
+            info["country"] = phonenumbers.region_code_for_number(parsed) or ""
+            info["carrier"] = _pn_carrier.name_for_number(parsed, "en") or ""
+            info["timezones"] = list(_pn_timezone.time_zones_for_number(parsed))
+            kind = _pn_type(parsed)
+            info["line_type"] = PHONE_TYPES.get(int(kind), "") if kind else ""
+            if parsed.country_code:
+                info["region"] = info["country"] or region
+            if not info["valid"]:
+                info["note"] = "number fails the libphonenumber validity rules"
+            return info
+    digits = re.sub(r"[^0-9+]", "", raw)
+    if digits.startswith("+"):
+        e164 = "+" + digits[1:]
+    else:
+        e164 = "+" + digits
+    info["e164"] = e164
+    core = re.sub(r"\D", "", e164)
+    info["valid"] = 7 <= len(core) <= 15
+    for size in (3, 2, 1):
+        code = core[:size]
+        if code in DIAL_CODES:
+            info["country"] = DIAL_CODES[code]
+            break
+    info["note"] = ("install phonenumbers for carrier, line type and "
+                    "timezone data")
+    return info
 
 
 def validate_target(value: str, target_type: str) -> str:
@@ -695,6 +809,17 @@ def validate_target(value: str, target_type: str) -> str:
     elif target_type == "domain":
         if not DOMAIN_RE.fullmatch(v):
             raise ValueError("invalid domain name")
+    elif target_type == "phone":
+        info = normalize_phone(v)
+        if not info["valid"]:
+            raise ValueError("invalid phone number; use +country code digits")
+        v = info["e164"]
+    elif target_type == "wallet":
+        if not (ETH_RE.fullmatch(v) or BTC_RE.fullmatch(v)):
+            raise ValueError("wallet must be a BTC or ETH address")
+    elif target_type == "url":
+        if not URL_RE.fullmatch(v) or not _is_http_url(v):
+            raise ValueError("url must start with http:// or https://")
     else:
         raise ValueError(f"unknown target type: {target_type}")
     return v
@@ -3559,6 +3684,7 @@ async def ip_full(session, ip, stream, limiter=None):
                              "hostnames": data.get("hostnames")})
             await stream.emit(hit)
             hits.append(hit)
+    hits.extend(await reverse_dns(session, ip, stream, limiter))
     return hits
 
 
@@ -3605,6 +3731,474 @@ async def auto_pivot(session, hits, stream, limiter=None):
         pivot_hits.extend(await ip_full(session, ip, stream, limiter))
 
     return pivot_hits
+
+
+# --------------------------------------------------------------------------
+# universal modules: phone, wallet, url, extra profiles
+# --------------------------------------------------------------------------
+
+
+async def phone_full(session, phone, stream, limiter=None):
+    info = normalize_phone(phone)
+    parts = []
+    if info["e164"]:
+        parts.append(f"e164={info['e164']}")
+    if info["country"]:
+        parts.append(f"country={info['country']}")
+    if info["carrier"]:
+        parts.append(f"carrier={info['carrier']}")
+    if info["line_type"]:
+        parts.append(f"line={info['line_type']}")
+    if info["timezones"]:
+        parts.append(f"tz={', '.join(info['timezones'][:3])}")
+    confidence = 85 if info["valid"] and phonenumbers is not None else 55
+    hit = Hit("phone", "number", info["e164"] or phone,
+              detail="  ".join(parts) or "number parsed", confidence=confidence,
+              extra={**info, "engine": ("phonenumbers" if phonenumbers
+                                        else "builtin")})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def _btc_address(session, address, stream, limiter=None):
+    data = await _json_page(
+        session, f"https://mempool.space/api/address/{quote(address, safe='')}",
+        limiter=limiter)
+    if not isinstance(data, dict):
+        return []
+    stats = data.get("chain_stats") or {}
+    mempool = data.get("mempool_stats") or {}
+    funded = int(stats.get("funded_txo_sum") or 0)
+    spent = int(stats.get("spent_txo_sum") or 0)
+    txs = int(stats.get("tx_count") or 0) + int(mempool.get("tx_count") or 0)
+    balance = (funded - spent) / 100000000
+    hit = Hit("bitcoin", "wallet", address[:24] + "…",
+              detail=f"balance={balance:.8f} BTC  txs={txs}  "
+                     f"received={funded / 100000000:.8f} BTC",
+              url=f"https://mempool.space/address/{address}",
+              confidence=92,
+              extra={"chain": "btc", "balance": balance, "tx_count": txs,
+                     "funded_sat": funded, "spent_sat": spent})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def _eth_address(session, address, stream, limiter=None):
+    data = await _json_page(
+        session,
+        f"https://eth.blockscout.com/api/v2/addresses/{quote(address, safe='')}",
+        limiter=limiter)
+    if isinstance(data, dict) and (data.get("hash") or data.get("coin_balance")):
+        raw = int(data.get("coin_balance") or 0)
+        counters = await _json_page(
+            session,
+            "https://eth.blockscout.com/api/v2/addresses/"
+            f"{quote(address, safe='')}/counters",
+            limiter=limiter)
+        txs = int((counters or {}).get("transactions_count")
+                  or data.get("transaction_count") or 0)
+        balance = raw / 10 ** 18
+        extra = {"chain": "eth", "balance": balance, "tx_count": txs,
+                 "is_contract": data.get("is_contract"),
+                 "ens": data.get("ens_domain_name")}
+        detail = f"balance={balance:,.6f} ETH  txs={txs}"
+        if data.get("exchange_rate"):
+            try:
+                usd = balance * float(data["exchange_rate"])
+                detail += f"  ~${usd:,.0f}"
+                extra["usd"] = round(usd, 2)
+            except (TypeError, ValueError):
+                pass
+        if data.get("ens_domain_name"):
+            detail += f"  ens={data['ens_domain_name']}"
+        if data.get("is_contract"):
+            detail += "  contract"
+        hit = Hit("ethereum", "wallet", address[:10] + "…" + address[-6:],
+                  detail=detail, url=f"https://eth.blockscout.com/address/{address}",
+                  confidence=92, extra=extra)
+        await stream.emit(hit)
+        return [hit]
+    fallback = await _json_page(
+        session,
+        f"https://api.ethplorer.io/getAddressInfo/{quote(address, safe='')}",
+        params={"apiKey": "freekey"}, limiter=limiter)
+    if not isinstance(fallback, dict):
+        return []
+    eth = fallback.get("ETH") or {}
+    balance = float(eth.get("balance") or 0.0)
+    txs = int(fallback.get("countTxs") or 0)
+    tokens = [t.get("tokenInfo", {}).get("symbol") for t in
+              (fallback.get("tokens") or [])[:5] if isinstance(t, dict)]
+    hit = Hit("ethereum", "wallet", address[:10] + "…" + address[-6:],
+              detail=f"balance={balance:.6f} ETH  txs={txs}  "
+                     f"tokens={', '.join(x for x in tokens if x) or 'none'}",
+              url=f"https://etherscan.io/address/{address}", confidence=85,
+              extra={"chain": "eth", "balance": balance, "tx_count": txs,
+                     "tokens": tokens})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def wallet_full(session, address, stream, limiter=None):
+    if ETH_RE.fullmatch(address):
+        return await _eth_address(session, address, stream, limiter)
+    return await _btc_address(session, address, stream, limiter)
+
+
+async def url_full(session, url, stream, limiter=None):
+    """Read one public page and report its own signals and contacts."""
+    hits: List[Hit] = []
+    page = await fetch_page(session, "GET", url, limiter=limiter)
+    if page.error:
+        return []
+    if not 200 <= page.status < 400:
+        hit = Hit("web", "url", url[:70],
+                  detail=f"status={page.status} error page",
+                  confidence=40)
+        await stream.emit(hit)
+        return [hit]
+    signals = parse_signals(page.body)
+    title = signals.title or signals.meta.get("og:title", "")
+    parts = [f"status={page.status}"]
+    if title:
+        parts.append(f"title={title[:60]}")
+    if signals.h1:
+        parts.append(f"h1={signals.h1[:40]}")
+    generator = signals.meta.get("generator", "")
+    if generator:
+        parts.append(f"generator={generator[:30]}")
+    hit = Hit("web", "url", title or url[:60],
+              detail="  ".join(parts), url=page.final_url or url,
+              confidence=88,
+              extra={"status": page.status, "final_url": page.final_url,
+                     "title": title, "h1": signals.h1,
+                     "meta": {k: signals.meta[k] for k in
+                              ("description", "og:site_name", "generator")
+                              if signals.meta.get(k)}})
+    await stream.emit(hit)
+    hits.append(hit)
+
+    text = " ".join((page.body or "", signals.visible))
+    for email in extract_emails(text)[:5]:
+        contact = Hit("contacts", "email", email, url=url, confidence=70)
+        await stream.emit(contact)
+        hits.append(contact)
+    for ip in extract_ips(text)[:3]:
+        ip_hit = Hit("page-ip", "ip", ip,
+                     detail="IP literal found in page text",
+                     url=url, confidence=55)
+        await stream.emit(ip_hit)
+        hits.append(ip_hit)
+
+    base = page.final_url or url
+    parsed = urlparse(base)
+    root = f"{parsed.scheme}://{parsed.netloc}"
+    for name, path in (("robots.txt", "/robots.txt"),
+                       ("sitemap.xml", "/sitemap.xml")):
+        probe = await fetch_page(session, "GET", root + path, limiter=limiter)
+        if probe.error or probe.status != 200:
+            continue
+        lines = probe.body.count("\n") + 1
+        extra = {"lines": lines}
+        if name == "sitemap.xml":
+            extra["locs"] = min(500, probe.body.count("<loc>"))
+        meta = Hit("web", "file", name, detail=f"found · {lines} lines",
+                   url=root + path, confidence=60, extra=extra)
+        await stream.emit(meta)
+        hits.append(meta)
+    return hits
+
+
+async def emailrep_check(session, email, stream, limiter=None):
+    data = await _json_page(
+        session, f"https://emailrep.io/{quote(email, safe='')}",
+        headers={**HEADERS, "Accept": "application/json"}, limiter=limiter)
+    if not isinstance(data, dict) or data.get("status") == "fail":
+        return []
+    details = data.get("details") or {}
+    parts = [f"reputation={data.get('reputation', '?')}",
+             f"suspicious={data.get('suspicious', '?')}"]
+    for label, key in (("profiles", "profiles"),
+                       ("breach", "data_breach"),
+                       ("domain_exists", "domain_exists"),
+                       ("disposable", "disposable"),
+                       ("profiles", "profiles")):
+        value = details.get(key)
+        if value not in (None, [], ""):
+            parts.append(f"{label}={value if not isinstance(value, list) else ','.join(map(str, value[:4]))}")
+    confidence = 80 if data.get("reputation") in ("high", "medium", "low") else 60
+    hit = Hit("emailrep", "reputation", email, detail="  ".join(parts),
+              url=f"https://emailrep.io/{email}", confidence=confidence,
+              extra={"reputation": data.get("reputation"),
+                     "suspicious": data.get("suspicious"),
+                     "references": data.get("references"),
+                     "details": details})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def dockerhub_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session, f"https://hub.docker.com/v2/users/{quote(username, safe='')}/",
+        limiter=limiter)
+    if not isinstance(data, dict) or not data.get("username"):
+        return []
+    parts = []
+    for label, key in (("name", "full_name"), ("company", "company"),
+                       ("location", "location"), ("joined", "date_joined")):
+        if data.get(key):
+            parts.append(f"{label}={str(data[key])[:40]}")
+    hit = Hit("dockerhub", "profile:code", data["username"],
+              detail="  ".join(parts) or "profile",
+              url=f"https://hub.docker.com/u/{username}", confidence=90,
+              extra={"name": data.get("full_name"),
+                     "company": data.get("company"),
+                     "location": data.get("location"),
+                     "joined": data.get("date_joined")})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def npm_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session, "https://registry.npmjs.org/-/v1/search",
+        params={"text": f"maintainer:{username}", "size": 10},
+        limiter=limiter)
+    if not isinstance(data, dict):
+        return []
+    packages = []
+    for item in data.get("objects") or []:
+        package = item.get("package") if isinstance(item, dict) else None
+        if not isinstance(package, dict) or not package.get("name"):
+            continue
+        maintainers = [m.get("username") for m in
+                       (package.get("maintainers") or [])
+                       if isinstance(m, dict)]
+        if username.lower() not in [str(m).lower() for m in maintainers]:
+            continue
+        packages.append(package["name"])
+    if not packages:
+        return []
+    hit = Hit("npm", "profile:code", username,
+              detail=f"packages={len(packages)}  {', '.join(packages[:4])}"[:160],
+              url=f"https://www.npmjs.com/~{username}", confidence=90,
+              extra={"packages": packages[:20], "count": len(packages)})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def telegram_full(session, username, stream, limiter=None):
+    page = await fetch_page(
+        session, "GET", f"https://t.me/{quote(username, safe='')}",
+        limiter=limiter, timeout=15)
+    if page.error or page.status != 200 or "tgme_page_title" not in page.body:
+        return []
+    signals = parse_signals(page.body)
+    title = signals.meta.get("og:title", "") or signals.title
+    detail = signals.meta.get("og:description", "")[:90]
+    if "tgme_page_extra" in page.body:
+        extra_match = re.search(
+            r'class="tgme_page_extra">([^<]{1,60})<', page.body)
+        if extra_match:
+            detail = (detail + "  " + extra_match.group(1)).strip()
+    hit = Hit("telegram", "profile:chat", title or username,
+              detail=detail or "public channel or profile",
+              url=f"https://t.me/{username}", confidence=88,
+              extra={"title": title, "bio": detail})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def pypi_full(session, username, stream, limiter=None):
+    page = await fetch_page(
+        session, "GET", f"https://pypi.org/user/{quote(username, safe='')}/",
+        limiter=limiter, timeout=15)
+    if page.error or page.status != 200:
+        return []
+    signals = parse_signals(page.body)
+    if not _name_in(username, signals.title + " " + signals.h1):
+        return []
+    hit = Hit("pypi", "profile:code", signals.title or username,
+              detail=signals.meta.get("description", "")[:100] or "profile",
+              url=f"https://pypi.org/user/{username}/", confidence=85)
+    await stream.emit(hit)
+    return [hit]
+
+
+async def reverse_dns(session, ip, stream, limiter=None):
+    reverse = ".".join(reversed(ip.split("."))) + ".in-addr.arpa"
+    names = await doh_query(session, reverse, "PTR", limiter)
+    if not names:
+        return []
+    hit = Hit("dns", "ptr", ip, detail=f"ptr={', '.join(names[:3])}",
+              confidence=80, extra={"ptr": names})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def wayback_domain(session, domain, stream, limiter=None):
+    page = await fetch_page(
+        session, "GET", "https://web.archive.org/cdx/search/cdx",
+        params={"url": domain, "output": "json", "limit": "1",
+                "fl": "timestamp,original", "filter": "statuscode:200"},
+        limiter=limiter, timeout=30)
+    if page.error or page.status != 200:
+        return []
+    try:
+        data = json.loads(page.body)
+    except Exception:
+        return []
+    if not isinstance(data, list) or len(data) < 2:
+        return []
+    ts = str(data[1][0]) if isinstance(data[1], list) else ""
+    if not re.fullmatch(r"\d{14}", ts):
+        return []
+    first = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}"
+    hit = Hit("wayback", "archive", domain,
+              detail=f"first snapshot {first}",
+              url=f"https://web.archive.org/web/{ts}/http://{domain}",
+              confidence=70, extra={"first_seen": first, "timestamp": ts})
+    await stream.emit(hit)
+    return [hit]
+
+
+TOOLKIT: Dict[str, dict] = {
+    "github": {"kinds": ("username",), "help": "GitHub profile fields",
+               "func": lambda s, t, st, l: github_full(s, t, st, l)},
+    "gitlab": {"kinds": ("username",), "help": "GitLab profile fields",
+               "func": lambda s, t, st, l: gitlab_full(s, t, st, l)},
+    "codeberg": {"kinds": ("username",), "help": "Codeberg profile fields",
+                 "func": lambda s, t, st, l: codeberg_full(s, t, st, l)},
+    "dockerhub": {"kinds": ("username",), "help": "Docker Hub profile",
+                  "func": lambda s, t, st, l: dockerhub_full(s, t, st, l)},
+    "npm": {"kinds": ("username",), "help": "npm packages by maintainer",
+            "func": lambda s, t, st, l: npm_full(s, t, st, l)},
+    "pypi": {"kinds": ("username",), "help": "PyPI user page",
+             "func": lambda s, t, st, l: pypi_full(s, t, st, l)},
+    "telegram": {"kinds": ("username",), "help": "public Telegram profile",
+                 "func": lambda s, t, st, l: telegram_full(s, t, st, l)},
+    "hackernews": {"kinds": ("username",), "help": "Hacker News profile",
+                   "func": lambda s, t, st, l: hackernews_full(s, t, st, l)},
+    "reddit": {"kinds": ("username",), "help": "Reddit about.json",
+               "func": lambda s, t, st, l: reddit_full(s, t, st, l)},
+    "stackoverflow": {"kinds": ("username",), "help": "Stack Exchange data",
+                      "func": lambda s, t, st, l: stackexchange_full(s, t, st, l)},
+    "lichess": {"kinds": ("username",), "help": "Lichess profile",
+                "func": lambda s, t, st, l: lichess_full(s, t, st, l)},
+    "chesscom": {"kinds": ("username",), "help": "Chess.com profile",
+                 "func": lambda s, t, st, l: chesscom_full(s, t, st, l)},
+    "steam": {"kinds": ("username",), "help": "Steam vanity and id64",
+              "func": lambda s, t, st, l: steam_vanity(s, t, st, l)},
+    "roblox": {"kinds": ("username",), "help": "Roblox user id and profile",
+               "func": lambda s, t, st, l: roblox_username(s, t, st, l)},
+    "keybase": {"kinds": ("username",), "help": "Keybase proofs",
+                "func": lambda s, t, st, l: keybase_proofs(s, t, st)},
+    "mastodon": {"kinds": ("username",), "help": "Mastodon webfinger",
+                 "func": lambda s, t, st, l: mastodon_webfinger(s, t, st)},
+    "bluesky": {"kinds": ("username",), "help": "Bluesky handle",
+                "func": lambda s, t, st, l: bluesky(s, t, st, l)},
+    "youtube": {"kinds": ("username",), "help": "YouTube about page",
+                "func": lambda s, t, st, l: youtube_about(s, t, st)},
+    "wayback": {"kinds": ("username", "domain"),
+                "help": "Wayback Machine matches",
+                "func": lambda s, t, st, l: (wayback_username(s, t, st)
+                                             if not DOMAIN_RE.fullmatch(t)
+                                             else wayback_domain(s, t, st, l))},
+    "gravatar": {"kinds": ("email",), "help": "Gravatar avatar lookup",
+                 "func": lambda s, t, st, l: gravatar_check(s, t, st, l)},
+    "emailrep": {"kinds": ("email",), "help": "Email reputation and profiles",
+                 "func": lambda s, t, st, l: emailrep_check(s, t, st, l)},
+    "xposedornot": {"kinds": ("email",), "help": "Breach analytics",
+                    "func": lambda s, t, st, l: xposedornot(s, t, st)},
+    "leakcheck": {"kinds": ("email",), "help": "Leakcheck public sources",
+                  "func": lambda s, t, st, l: leakcheck(s, t, st)},
+    "hudsonrock": {"kinds": ("email",), "help": "Infostealer exposure",
+                   "func": lambda s, t, st, l: hudson_rock(s, t, st)},
+    "mx": {"kinds": ("email",), "help": "Mail exchanger records",
+           "func": lambda s, t, st, l: email_full(s, t, st, l)},
+    "dns": {"kinds": ("domain",), "help": "A, AAAA, MX, NS and TXT",
+            "func": lambda s, t, st, l: dns_full(s, t, st, l)},
+    "rdap": {"kinds": ("domain",), "help": "Registration data",
+             "func": lambda s, t, st, l: rdap_lookup(s, t, st, l)},
+    "crtsh": {"kinds": ("domain",), "help": "Certificate transparency names",
+              "func": lambda s, t, st, l: domain_full(s, t, st, l)},
+    "ip": {"kinds": ("ip",), "help": "Geo, ISP, ports and vulns",
+           "func": lambda s, t, st, l: ip_full(s, t, st, l)},
+    "ptr": {"kinds": ("ip",), "help": "Reverse DNS name",
+            "func": lambda s, t, st, l: reverse_dns(s, t, st, l)},
+    "phone": {"kinds": ("phone",), "help": "Offline number analysis",
+              "func": lambda s, t, st, l: phone_full(s, t, st, l)},
+    "wallet": {"kinds": ("wallet",), "help": "BTC or ETH balance and volume",
+               "func": lambda s, t, st, l: wallet_full(s, t, st, l)},
+    "url": {"kinds": ("url",), "help": "One page: signals and contacts",
+            "func": lambda s, t, st, l: url_full(s, t, st, l)},
+}
+
+
+def list_tools_command() -> int:
+    if CFG.json_out is not None:
+        payload = [{"name": name, "kinds": list(spec["kinds"]),
+                    "help": spec["help"]}
+                   for name, spec in sorted(TOOLKIT.items())]
+        _write_output(CFG.json_out, json.dumps(payload, indent=2) + "\n")
+        return 0
+    print(f"{len(TOOLKIT)} modules — run one with: tdox TARGET --tool NAME\n")
+    for name, spec in sorted(TOOLKIT.items()):
+        print(f"  {name:<14} {', '.join(spec['kinds']):<20} {spec['help']}")
+    print("\n  types: username, email, discord_id, phone, ip, domain, "
+          "wallet, url")
+    return 0
+
+
+def run_tool(name: str, target: str, target_type: str) -> int:
+    spec = TOOLKIT.get(name.lower())
+    if spec is None:
+        sys.stderr.write(f"  unknown tool: {name}\n"
+                         f"  run 'tdox --list-tools'\n")
+        return 2
+    if target_type not in spec["kinds"]:
+        sys.stderr.write(f"  {name} does not take a {target_type} target; "
+                         f"it takes {', '.join(spec['kinds'])}\n")
+        return 2
+    if CFG.offline:
+        sys.stderr.write("  --tool needs network access; drop --offline\n")
+        return 2
+
+    async def probe():
+        stream = Stream()
+        limiter = HostLimiter(CFG.per_host, CFG.rate)
+        timeout = aiohttp.ClientTimeout(total=max(30.0, CFG.timeout * 3))
+        async with aiohttp.ClientSession(headers=HEADERS,
+                                         timeout=timeout) as session:
+            return await spec["func"](session, target, stream, limiter)
+
+    if not CFG.quiet:
+        print(f"\n  tool {name} · target {target} ({target_type})",
+              file=sys.stderr)
+    try:
+        hits = asyncio.run(probe())
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        sys.stderr.write(f"  error: {exc}\n")
+        return 1
+    hits = [hit for hit in hits if isinstance(hit, Hit)]
+    case = Case(case_id=secrets.token_hex(5), target=target,
+                target_type=target_type,
+                created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    case.hits = sort_hits(dedupe_hits(hits))
+    if not CFG.quiet:
+        render_board(case)
+    if CFG.json_out is not None:
+        _write_output(CFG.json_out,
+                      json.dumps(case_payload(case), indent=2,
+                                 default=str) + "\n")
+    if CFG.csv_out is not None:
+        export_csv(case.hits, Path(CFG.csv_out), case.target)
+    if CFG.fail_on_hit and case.hits:
+        return 3
+    return 0
+
 
 async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                    conn=None, previous=None):
@@ -3656,6 +4250,10 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                         stackexchange_full(session, target, stream, limiter),
                         lichess_full(session, target, stream, limiter),
                         chesscom_full(session, target, stream, limiter),
+                        dockerhub_full(session, target, stream, limiter),
+                        npm_full(session, target, stream, limiter),
+                        pypi_full(session, target, stream, limiter),
+                        telegram_full(session, target, stream, limiter),
                         steam_vanity(session, target, stream, limiter),
                         roblox_username(session, target, stream, limiter),
                         reddit_full(session, target, stream, limiter),
@@ -3707,6 +4305,7 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                         xposedornot(session, target, stream),
                         leakcheck(session, target, stream),
                         hudson_rock(session, target, stream),
+                        emailrep_check(session, target, stream, limiter),
                         email_full(session, target, stream, limiter),
                         return_exceptions=True)
                     for result in results:
@@ -3719,6 +4318,23 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                     hits.extend(await discord_id_full(
                         session, target, stream))
 
+            elif target_type == "phone":
+                stream.phase = "phone"
+                hits.extend(await phone_full(
+                    session, target, stream, limiter))
+
+            elif target_type == "wallet":
+                if not CFG.offline:
+                    stream.phase = "wallet"
+                    hits.extend(await wallet_full(
+                        session, target, stream, limiter))
+
+            elif target_type == "url":
+                if not CFG.offline:
+                    stream.phase = "url"
+                    hits.extend(await url_full(
+                        session, target, stream, limiter))
+
             elif target_type == "ip":
                 if not CFG.offline:
                     stream.phase = "ip"
@@ -3728,8 +4344,13 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
             elif target_type == "domain":
                 if not CFG.offline:
                     stream.phase = "domain"
-                    hits.extend(await domain_full(
-                        session, target, stream, limiter))
+                    results = await asyncio.gather(
+                        domain_full(session, target, stream, limiter),
+                        wayback_domain(session, target, stream, limiter),
+                        return_exceptions=True)
+                    for result in results:
+                        if isinstance(result, list):
+                            hits.extend(result)
 
     finally:
         await stream.stop()
@@ -4547,7 +5168,8 @@ def summary_line(case: Case, stream: Optional[Stream] = None) -> str:
 
 
 TARGET_TYPES = {"1": "username", "2": "email", "3": "discord_id",
-                "4": "ip", "5": "domain"}
+                "4": "phone", "5": "ip", "6": "domain", "7": "wallet",
+                "8": "url"}
 
 
 def _pause(text: str = "\n  press enter…") -> None:
@@ -4699,7 +5321,8 @@ def _case_actions(conn, case: Case, pin: bool = True) -> None:
 
 def _new_investigation(conn) -> None:
     _screen("new investigation")
-    print("  1 username    2 email    3 discord id    4 ip    5 domain")
+    print("  1 username   2 email   3 discord   4 phone")
+    print("  5 ip         6 domain  7 wallet    8 url")
     choice = _ask("  type [enter=auto] › ") or ""
     target = _ask("  target › ")
     if not target:
@@ -4777,7 +5400,8 @@ def _batch_run(conn) -> None:
 
 def _monitor(conn) -> None:
     _screen("monitor a target")
-    print("  1 username  2 email  3 discord id  4 ip  5 domain")
+    print("  1 username   2 email   3 discord   4 phone")
+    print("  5 ip         6 domain  7 wallet    8 url")
     choice = _ask("  type [enter=auto] › ") or ""
     target = _ask("  target › ")
     if not target:
@@ -4944,6 +5568,46 @@ def _site_audit() -> None:
     _pause()
 
 
+def _toolbox() -> None:
+    while True:
+        _screen(f"toolbox · {len(TOOLKIT)} modules")
+        for name, spec in sorted(TOOLKIT.items()):
+            print(f"  {name:<13} {', '.join(spec['kinds'])[:24]:<24} "
+                  f"{spec['help']}")
+        name = _ask("\n  tool name (enter=back) › ")
+        if not name:
+            return
+        spec = TOOLKIT.get(name.lower())
+        if spec is None:
+            print("  unknown tool")
+            _pause()
+            continue
+        target = _ask(f"  target for {name} ({'/'.join(spec['kinds'])}) › ")
+        if not target:
+            return
+        target_type = CFG.target_type or detect_target_type(target)
+        if target_type not in spec["kinds"]:
+            if len(spec["kinds"]) == 1:
+                target_type = spec["kinds"][0]
+            else:
+                print(f"  this tool takes {', '.join(spec['kinds'])}")
+                _pause()
+                continue
+        try:
+            target = validate_target(target, target_type)
+        except ValueError as exc:
+            print(f"\n  error: {exc}")
+            _pause()
+            continue
+        try:
+            run_tool(name.lower(), target, target_type)
+        except KeyboardInterrupt:
+            return
+        except Exception as exc:
+            print(f"  error: {exc}")
+        _pause()
+
+
 def _settings() -> None:
     while True:
         _screen("settings · session only")
@@ -5007,14 +5671,23 @@ def _help_screen() -> None:
     print("    tdox alice --watch 3600 --webhook https://example/hook")
     print("    tdox --input targets.txt --json batch.json")
     print("    tdox --audit 20 --json audit.json")
+    print("    tdox +14155550100 --type phone")
+    print("    tdox 0x... --type wallet --json wallet.json")
+    print("    tdox https://example.com --type url")
+    print("    tdox alice --tool github")
+    print("    tdox --list-tools")
     print("\n  Menu keys")
     print("    1 scan · 2 batch · 3 monitor · 4 cases · 5 search")
-    print("    6 site health · 7 registry · 8 canary audit · 9 settings")
+    print("    6 site health · 7 registry · 8 canary audit")
+    print("    9 settings · t toolbox · h help · a about")
     print("\n  Exit codes")
     print("    0 ok · 1 runtime · 2 usage · 3 hit · 4 change · 130 interrupt")
     print("\n  Verification")
     print("    A hit needs the username in title, h1, og:title or twitter:title.")
     print("    Login walls, soft 404s and URL echoes are rejected with a reason.")
+    print("\n  Targets")
+    print("    username · email · discord id · phone · ip · domain")
+    print("    wallet (BTC or ETH) · url")
     print("\n  Registries")
     print(f"    bundle {len(BUNDLED)} · maigret · WhatsMyName (CC BY-SA 4.0)")
     print("    WhatsMyName entries use their published status + string contract.")
@@ -5025,9 +5698,10 @@ def _help_screen() -> None:
 
 def _about_screen() -> None:
     _screen("about")
-    print(f"  TDOX {VERSION} · local, read-only identity checks")
+    print(f"  TDOX {VERSION} · local, read-only OSINT checks")
     print(f"  data dir   {OUTDIR}")
     print(f"  database   {CASE_DB}")
+    print(f"  modules    {len(TOOLKIT)} single-run tools, {len(BUNDLED)} bundled sites")
     print("  registries bundled list, maigret (MIT) and WhatsMyName")
     print("             (CC BY-SA 4.0, Micah Hoffman)")
     print("  output     JSON, CSV, Markdown, standalone HTML")
@@ -5062,9 +5736,9 @@ def menu(conn) -> None:
             print("  3  monitor a target")
             print("  REGISTRY                   SYSTEM")
             print("  6  site health              9  settings")
-            print("  7  browse registry          h  help")
-            print("  8  canary audit             a  about")
-            print("                              q  quit")
+            print("  7  browse registry          t  toolbox")
+            print("  8  canary audit             h  help")
+            print("                              a  about · q quit")
             choice = _ask("\n  select › ")
             if choice is None or choice.lower() in ("q", "quit", "0", "exit"):
                 return
@@ -5088,6 +5762,8 @@ def menu(conn) -> None:
                 _site_audit()
             elif choice in ("9", "settings"):
                 _settings()
+            elif choice in ("t", "tool", "tools", "toolbox"):
+                _toolbox()
             elif choice in ("h", "help", "?"):
                 _help_screen()
             elif choice in ("a", "about"):
@@ -5298,6 +5974,16 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             return 2
         return asyncio.run(audit_wmn(CFG.audit))
 
+    if CFG.list_tools:
+        if CFG.target:
+            sys.stderr.write("\n  error: --list-tools does not take a target\n")
+            return 2
+        if CFG.csv_out or CFG.html_out or CFG.md_out:
+            sys.stderr.write("\n  error: --list-tools supports only --json "
+                             "or plain text\n")
+            return 2
+        return list_tools_command()
+
     if CFG.list_sites:
         if CFG.csv_out or CFG.html_out or CFG.md_out:
             sys.stderr.write("\n  error: --list-sites supports only --json "
@@ -5353,6 +6039,9 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         except ValueError as exc:
             sys.stderr.write(f"\n  error: {exc}\n")
             return 2
+
+        if CFG.tool:
+            return run_tool(CFG.tool, target, target_type)
 
         if CFG.watch:
             if not CFG.no_banner:
