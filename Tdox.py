@@ -1,85 +1,482 @@
 #!/usr/bin/env python3
 """
-TDOX v34 — structural signal verification.
-username in title/h1/og:title = hit. anything else = miss.
+TDOX v37 — structural signal verification.
+
+A profile counts as a hit only when the username appears in the page's own
+identity fields (title, h1, og:title, twitter:title), and no negative signal
+contradicts it. Every miss is stored with a reason. The tool is read-only:
+it sends HTTP probes, keeps cases in local SQLite and exports JSON or CSV.
+
+Registries: bundled list, maigret, and WhatsMyName (CC BY-SA 4.0).
 """
 
+from __future__ import annotations
+
+import argparse
 import asyncio
 import base64
+import contextlib
+import csv
 import hashlib
+import html
+import ipaddress
 import json
 import os
+import random
 import re
+import secrets
+import signal
 import sqlite3
 import sys
 import time
-from dataclasses import dataclass, field, asdict
-from datetime import datetime
+import urllib.error
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlparse
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import quote, urlparse
 
 try:
     import aiohttp
-except ImportError:
+except ImportError:  # pragma: no cover - import guard
     sys.exit("pip install aiohttp")
 
-def parse_args():
-    token = None
-    target = None
-    top = 0
-    full = False
-    no_bundle = False
-    i = 1
-    while i < len(sys.argv):
-        a = sys.argv[i]
-        if a.startswith("--token="):
-            token = a.split("=", 1)[1].strip("'\"")
-        elif a == "--token" and i + 1 < len(sys.argv):
-            token = sys.argv[i + 1].strip("'\"")
-            i += 1
-        elif a.startswith("--top="):
-            try: top = int(a.split("=", 1)[1])
-            except ValueError: pass
-        elif a == "--top" and i + 1 < len(sys.argv):
-            try: top = int(sys.argv[i + 1])
-            except ValueError: pass
-            i += 1
-        elif a == "--full":
-            full = True
-        elif a == "--no-bundle":
-            no_bundle = True
-        elif not a.startswith("--") and target is None:
-            target = a
-        i += 1
-    return token, target, top, full, no_bundle
+VERSION = "37.0"
 
-_cli_token, _cli_target, _cli_top, _cli_full, _cli_no_bundle = parse_args()
-DISCORD_USER_TOKEN = _cli_token or os.environ.get("DISCORD_USER_TOKEN")
+# --------------------------------------------------------------------------
+# configuration
+# --------------------------------------------------------------------------
 
-try:
-    import phonenumbers
-    HAVE_PHONENUMBERS = True
-except ImportError:
-    HAVE_PHONENUMBERS = False
+
+CONFIG_PATH = Path.home() / ".tdox" / "config.json"
+
+_CONFIG_FIELDS = {
+    "top": int,
+    "full": bool,
+    "no_bundle": bool,
+    "concurrency": int,
+    "per_host": int,
+    "rate": float,
+    "timeout": float,
+    "retries": int,
+    "cache_ttl": float,
+    "quiet": bool,
+    "no_color": bool,
+    "fast": bool,
+    "no_banner": bool,
+    "only_failed": bool,
+    "diff": bool,
+    "fail_on_hit": bool,
+    "refresh": bool,
+    "watch": float,
+    "data_dir": str,
+    "offline": bool,
+    "verbose": bool,
+    "keep_cases": int,
+    "fail_on_change": bool,
+    "variants": int,
+    "webhook": str,
+    "audit": int,
+    "no_wmn": bool,
+    "proxy": str,
+    "user_agent": str,
+    "categories": list,
+    "include": list,
+    "exclude": list,
+}
+
+_ENV_FIELDS = {
+    "TDOX_CONCURRENCY": ("concurrency", int),
+    "TDOX_PER_HOST": ("per_host", int),
+    "TDOX_RATE": ("rate", float),
+    "TDOX_TIMEOUT": ("timeout", float),
+    "TDOX_RETRIES": ("retries", int),
+    "TDOX_CACHE_TTL": ("cache_ttl", float),
+    "TDOX_PROXY": ("proxy", str),
+    "TDOX_USER_AGENT": ("user_agent", str),
+    "TDOX_CATEGORIES": ("categories", list),
+    "TDOX_INCLUDE": ("include", list),
+    "TDOX_EXCLUDE": ("exclude", list),
+    "TDOX_QUIET": ("quiet", bool),
+    "TDOX_FAST": ("fast", bool),
+    "TDOX_DATA_DIR": ("data_dir", str),
+    "TDOX_OFFLINE": ("offline", bool),
+    "TDOX_VERBOSE": ("verbose", bool),
+    "TDOX_WEBHOOK": ("webhook", str),
+}
+
+
+@dataclass
+class Config:
+    target: Optional[str] = None
+    target_type: Optional[str] = None
+    top: int = 0
+    full: bool = False
+    no_bundle: bool = False
+    token: Optional[str] = None
+    json_out: Optional[str] = None
+    csv_out: Optional[str] = None
+    html_out: Optional[str] = None
+    md_out: Optional[str] = None
+    concurrency: int = 16
+    per_host: int = 4
+    rate: float = 4.0
+    timeout: float = 12.0
+    retries: int = 2
+    cache_ttl: float = 900.0
+    no_color: bool = False
+    quiet: bool = False
+    fast: bool = False
+    no_banner: bool = False
+    proxy: Optional[str] = None
+    user_agent: Optional[str] = None
+    categories: List[str] = field(default_factory=list)
+    include: List[str] = field(default_factory=list)
+    exclude: List[str] = field(default_factory=list)
+    sites_file: Optional[str] = None
+    input_file: Optional[str] = None
+    only_failed: bool = False
+    diff: bool = False
+    watch: Optional[float] = None
+    fail_on_hit: bool = False
+    refresh: bool = False
+    data_dir: Optional[str] = None
+    offline: bool = False
+    verbose: bool = False
+    list_sites: bool = False
+    keep_cases: int = 20
+    fail_on_change: bool = False
+    variants: int = 0
+    webhook: Optional[str] = None
+    audit: int = 0
+    no_wmn: bool = False
+    config_path: str = ""
+
+
+CFG = Config()
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _coerce(value: Any, kind: type) -> Any:
+    if kind is bool:
+        return _as_bool(value)
+    if kind is list:
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        if isinstance(value, (list, tuple)):
+            return [str(item) for item in value if str(item).strip()]
+        return []
+    if kind is int:
+        return int(value)
+    if kind is float:
+        return float(value)
+    return str(value)
+
+
+def _read_config(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        sys.stderr.write(f"  config ignored: {exc}\n")
+        return {}
+    if not isinstance(data, dict):
+        sys.stderr.write("  config ignored: root must be an object\n")
+        return {}
+    return data
+
+
+def _split_values(values: Iterable[str]) -> List[str]:
+    out: List[str] = []
+    for value in values or []:
+        for item in str(value).split(","):
+            item = item.strip()
+            if item and item not in out:
+                out.append(item)
+    return out
+
+
+def _defaults() -> Dict[str, Any]:
+    return {
+        "top": 0, "full": False, "no_bundle": False, "token": None,
+        "json_out": None, "csv_out": None, "html_out": None, "md_out": None,
+        "concurrency": 16, "per_host": 4, "rate": 4.0, "timeout": 12.0,
+        "retries": 2, "cache_ttl": 900.0, "no_color": False, "quiet": False,
+        "fast": False, "no_banner": False, "proxy": None, "user_agent": None,
+        "categories": [], "include": [], "exclude": [],
+        "sites_file": None, "input_file": None, "only_failed": False,
+        "diff": False, "watch": None, "fail_on_hit": False,
+        "refresh": False, "data_dir": None, "offline": False,
+        "verbose": False, "list_sites": False, "keep_cases": 20,
+        "fail_on_change": False, "variants": 0, "webhook": None,
+        "audit": 0, "no_wmn": False, "config_path": "",
+    }
+
+
+def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
+    parser = argparse.ArgumentParser(
+        prog="tdox",
+        description=f"TDOX {VERSION} — structural username and identity checks.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  tdox alice\n"
+            "  tdox alice --top 40 --html report.html\n"
+            "  tdox alice --diff --watch 3600\n"
+            "  tdox --input targets.txt --json - --fail-on-hit\n"
+            "  tdox example.com --type domain --csv out.csv\n"
+            "  tdox alice --only-failed --top 30\n"
+            "\nconfiguration precedence: command line > environment > "
+            "~/.tdox/config.json\n"
+        ),
+    )
+    parser.add_argument("target", nargs="?",
+                        help="username, email, discord id, ip or domain")
+    parser.add_argument("--type", dest="target_type",
+                        choices=("username", "email", "discord_id", "ip", "domain"),
+                        help="force the target type")
+    parser.add_argument("--top", type=int, default=None, metavar="N",
+                        help="check only the first N sites")
+    parser.add_argument("--full", action="store_true", default=None,
+                        help="merge the full maigret site registry")
+    parser.add_argument("--no-bundle", action="store_true", default=None,
+                        help="use only sites loaded from the registries")
+    parser.add_argument("--no-wmn", dest="no_wmn", action="store_true",
+                        default=None,
+                        help="skip the WhatsMyName registry on --full runs")
+    parser.add_argument("--variants", type=int, default=None, metavar="N",
+                        help="also scan N username variants (0-6, default 0)")
+    parser.add_argument("--token", metavar="TOKEN", default=None,
+                        help="discord user token; prefer DISCORD_USER_TOKEN")
+    parser.add_argument("--json", dest="json_out", nargs="?", const="-",
+                        metavar="PATH", help="write JSON to PATH or stdout")
+    parser.add_argument("--csv", dest="csv_out", nargs="?", const="-",
+                        metavar="PATH", help="write CSV to PATH or stdout")
+    parser.add_argument("--html", dest="html_out", nargs="?", const="-",
+                        metavar="PATH", help="write a standalone HTML report")
+    parser.add_argument("--md", dest="md_out", nargs="?", const="-",
+                        metavar="PATH", help="write a Markdown report")
+    parser.add_argument("--concurrency", type=int, default=None, metavar="N",
+                        help="total parallel requests (default 16)")
+    parser.add_argument("--per-host", type=int, default=None, metavar="N",
+                        help="parallel requests per host (default 4)")
+    parser.add_argument("--rate", type=float, default=None, metavar="RPS",
+                        help="max requests per second per host (default 4)")
+    parser.add_argument("--timeout", type=float, default=None, metavar="SEC",
+                        help="request timeout in seconds (default 12)")
+    parser.add_argument("--retries", type=int, default=None, metavar="N",
+                        help="retries for transient failures (default 2)")
+    parser.add_argument("--cache-ttl", type=float, default=None, metavar="SEC",
+                        help="HTTP cache lifetime (default 900, 0 disables)")
+    parser.add_argument("--refresh", action="store_true", default=None,
+                        help="ignore cached responses for this run")
+    parser.add_argument("--proxy", metavar="URL", default=None,
+                        help="HTTP proxy, e.g. http://127.0.0.1:8080")
+    parser.add_argument("--user-agent", metavar="STR", default=None,
+                        help="override the User-Agent header")
+    parser.add_argument("--category", "--categories", dest="category",
+                        action="append", metavar="LIST",
+                        help="only scan these categories (repeatable)")
+    parser.add_argument("--include", action="append", metavar="TEXT",
+                        help="only sites whose name contains TEXT")
+    parser.add_argument("--exclude", action="append", metavar="TEXT",
+                        help="skip sites whose name contains TEXT")
+    parser.add_argument("--sites", dest="sites_file", metavar="PATH",
+                        default=None, help="extra site registry in JSON format")
+    parser.add_argument("--input", dest="input_file", metavar="PATH",
+                        default=None, help="batch file with one target per line")
+    parser.add_argument("--only-failed", action="store_true", default=None,
+                        help="recheck only sites that missed last time")
+    parser.add_argument("--diff", action="store_true", default=None,
+                        help="compare the result with the previous case")
+    parser.add_argument("--watch", type=float, default=None, metavar="SEC",
+                        help="repeat the scan every SEC seconds")
+    parser.add_argument("--webhook", metavar="URL", default=None,
+                        help="POST a JSON alert to URL when hits change")
+    parser.add_argument("--audit", type=int, default=None, metavar="N",
+                        help="audit N WhatsMyName entries with their canaries")
+    parser.add_argument("--fail-on-hit", action="store_true", default=None,
+                        help="exit with code 3 when a hit is found")
+    parser.add_argument("--fast", action="store_true", default=None,
+                        help="site grid only; skip enrichment and pivots")
+    parser.add_argument("--no-color", action="store_true", default=None,
+                        help="disable ANSI color")
+    parser.add_argument("--no-banner", action="store_true", default=None,
+                        help="skip the banner and screen clear")
+    parser.add_argument("--quiet", "-q", action="store_true", default=None,
+                        help="suppress progress output")
+    parser.add_argument("--data-dir", dest="data_dir", metavar="PATH",
+                        default=None,
+                        help="data directory (default ~/.tdox)")
+    parser.add_argument("--offline", action="store_true", default=None,
+                        help="use only cached responses; no network calls")
+    parser.add_argument("--verbose", action="store_true", default=None,
+                        help="log every request with status and timing")
+    parser.add_argument("--list-sites", dest="list_sites", action="store_true",
+                        default=None, help="print the active site registry and exit")
+    parser.add_argument("--keep-cases", dest="keep_cases", type=int,
+                        default=None, metavar="N",
+                        help="keep N cases per target (default 20, 0 keeps all)")
+    parser.add_argument("--fail-on-change", dest="fail_on_change",
+                        action="store_true", default=None,
+                        help="exit with code 4 when hits or fields change")
+    parser.add_argument("--config", metavar="PATH", default=None,
+                        help="config file (default ~/.tdox/config.json)")
+    parser.add_argument("--version", action="version", version=f"tdox {VERSION}")
+
+    ns = parser.parse_args(list(argv) if argv is not None else None)
+    config_path = ns.config or os.environ.get("TDOX_CONFIG") or CONFIG_PATH
+    values = _defaults()
+    raw = _read_config(Path(config_path))
+    for key, kind in _CONFIG_FIELDS.items():
+        if key in raw:
+            try:
+                values[key] = _coerce(raw[key], kind)
+            except (TypeError, ValueError):
+                pass
+    for env, (key, kind) in _ENV_FIELDS.items():
+        raw_value = os.environ.get(env)
+        if raw_value:
+            try:
+                values[key] = _coerce(raw_value, kind)
+            except (TypeError, ValueError):
+                pass
+    for key in list(values):
+        if hasattr(ns, key):
+            value = getattr(ns, key)
+            if value is not None:
+                values[key] = value
+    if getattr(ns, "category", None):
+        values["categories"] = _split_values(ns.category)
+    values["categories"] = _split_values(values.get("categories") or [])
+    values["include"] = _split_values(values.get("include") or [])
+    values["exclude"] = _split_values(values.get("exclude") or [])
+    values["config_path"] = str(config_path)
+
+    if values["concurrency"] < 1:
+        parser.error("--concurrency must be at least 1")
+    if values["per_host"] < 1:
+        parser.error("--per-host must be at least 1")
+    if values["rate"] <= 0:
+        parser.error("--rate must be greater than 0")
+    if values["top"] < 0:
+        parser.error("--top must be 0 or more")
+    if not 1.0 <= values["timeout"] <= 120.0:
+        parser.error("--timeout must be between 1 and 120 seconds")
+    if not 0 <= values["retries"] <= 5:
+        parser.error("--retries must be between 0 and 5")
+    if values["cache_ttl"] < 0:
+        parser.error("--cache-ttl must be 0 or more")
+    if values["watch"] is not None and values["watch"] < 10:
+        parser.error("--watch must be 10 seconds or more")
+    out_streams = [values[k] for k in ("json_out", "csv_out", "html_out",
+                                       "md_out") if values[k] == "-"]
+    if len(out_streams) > 1:
+        parser.error("only one of --json, --csv, --html, --md can use stdout")
+    if values["keep_cases"] < 0:
+        parser.error("--keep-cases must be 0 or more")
+    if values["offline"] and values["refresh"]:
+        parser.error("--offline cannot be combined with --refresh")
+    if values["proxy"] and not _is_http_url(values["proxy"]):
+        parser.error("--proxy must be an http or https URL")
+    if values["webhook"] and not _is_http_url(values["webhook"]):
+        parser.error("--webhook must be an http or https URL")
+    if not 0 <= values["variants"] <= 6:
+        parser.error("--variants must be between 0 and 6")
+    if not 0 <= values["audit"] <= 200:
+        parser.error("--audit must be between 1 and 200")
+
+    return Config(target=ns.target, **values)
+
+
+def discord_token() -> Optional[str]:
+    return CFG.token or os.environ.get("DISCORD_USER_TOKEN")
+
+# --------------------------------------------------------------------------
+# constants
+# --------------------------------------------------------------------------
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 HEADERS = {
     "User-Agent": UA, "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9",
     "Cookie": "CONSENT=YES+cb; SOCS=CAI",
 }
+
+
+def apply_runtime_headers() -> None:
+    HEADERS["User-Agent"] = CFG.user_agent or UA
+
+# Legacy timeouts used by the per-service lookups.
 FAST = aiohttp.ClientTimeout(total=10)
 GRID_TIMEOUT = aiohttp.ClientTimeout(total=12)
 NORMAL = aiohttp.ClientTimeout(total=20)
 SLOW = aiohttp.ClientTimeout(total=40)
 MAIGRET_TIMEOUT = aiohttp.ClientTimeout(total=180)
+
+MAX_BODY = 512 * 1024
+RETRY_STATUS = {429, 500, 502, 503, 504}
+
 OUTDIR = Path.home() / ".tdox"
 CASE_DB = OUTDIR / "cases.db"
 MAIGRET_CACHE = OUTDIR / "maigret_data.json"
 MAIGRET_CACHE_TTL = 86400
+WMN_URL = ("https://raw.githubusercontent.com/WebBreacher/WhatsMyName/"
+           "main/wmn-data.json")
+WMN_CACHE = OUTDIR / "wmn_data.json"
+WMN_CACHE_TTL = 7 * 86400
+WMN_ATTRIBUTION = "WhatsMyName by Micah Hoffman, CC BY-SA 4.0"
+
+
+def apply_data_dir() -> None:
+    global OUTDIR, CASE_DB, MAIGRET_CACHE, WMN_CACHE
+    global _CACHE_CONN, _CACHE_PATH
+    if CFG.data_dir:
+        base = Path(CFG.data_dir).expanduser()
+    else:
+        base = Path.home() / ".tdox"
+    existing = globals().get("_CACHE_CONN")
+    if existing is not None:
+        try:
+            existing.close()
+        except Exception:
+            pass
+    OUTDIR = base
+    CASE_DB = base / "cases.db"
+    MAIGRET_CACHE = base / "maigret_data.json"
+    WMN_CACHE = base / "wmn_data.json"
+    _CACHE_CONN = None
+    _CACHE_PATH = None
+
+
+def ensure_data_dir() -> None:
+    OUTDIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(OUTDIR, 0o700)
+    except OSError:
+        pass
+
 SNOWFLAKE_RE = re.compile(r"^\d{17,20}$")
-EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
-IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-DISCORD_INVITE_RE = re.compile(r'discord(?:app)?\.(?:gg|com/invite)/([a-zA-Z0-9-]{2,32})', re.I)
+EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,24}")
+IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+DISCORD_INVITE_RE = re.compile(
+    r"discord(?:app)?\.(?:gg|com/invite)/([a-zA-Z0-9-]{2,32})", re.I)
+USERNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62})$")
+DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)(?!-)(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}$")
+FILE_TLDS = {
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "avif",
+    "css", "js", "json", "map", "woff", "woff2", "ttf", "eot", "mp4",
+    "mp3", "webm", "pdf", "xml", "txt",
+}
 
 MAIGRET_URLS = [
     "https://raw.githubusercontent.com/soxoj/maigret/main/maigret/resources/data.json",
@@ -97,138 +494,133 @@ TRUST_404_ONLY = {
     "reddit",
 }
 
-SOFT_404 = [
-    "user not found", "profile not found", "page not found",
-    "doesn't exist", "does not exist", "no such user", "404 not found",
-    "account not found", "this page could not be found",
-    "couldn't find that", "could not be found",
+# Phrases only trusted in the page identity fields. Body-wide matching
+# produced false negatives on pages that mention "unavailable" or "oops".
+SOFT_404_TITLE = (
+    "user not found", "profile not found", "account not found", "no such user",
     "this user doesn't exist", "this user does not exist",
-    "we couldn't find", "page doesn't exist", "user doesn't exist",
-    "this content is not available",
-    "content you requested couldn't be found",
-    "the profile you are looking for", "no profile found",
-    "hmm, we couldn't find", "the page you're looking for",
-    "this account is not available", "user unknown",
-    "sorry, we can't find", "nothing was found",
-    "the specified profile could not be found",
-    "channel not found", "this page isn't available",
-    "this page is not available",
-    "the page you requested could not be found",
-    "sorry. unless you've got a time machine",
-    "content is no longer available",
-    "no longer available", "unavailable",
-    "page unavailable", "content unavailable",
-    "not available",
-    "couldn't find that page",
-    "we looked everywhere",
-    "there's nothing here",
-    "nothing to see here",
-    "whoops", "oops",
-    "the requested url was not found",
-    "requested page not found",
-    "this profile is not available",
-    "this account doesn't exist",
-    "profile does not exist",
-    "profile unavailable",
-    "no account found",
-    "user unavailable",
-    "doesn't have an account",
-    "we can't find that page",
-    "this channel is unavailable",
-    "page does not exist", "page not exist",
-    "could not find page", "can't find page",
-    "no longer exists",
-    "no longer active",
-    "deleted user", "deleted account",
-]
+    "this account doesn't exist", "this account does not exist",
+    "profile does not exist", "no profile found", "user unknown",
+    "this page could not be found", "this page isn't available",
+    "this page is not available", "page you requested could not be found",
+    "content is no longer available", "this content is not available",
+    "couldn't find that user", "could not find that user",
+    "we couldn't find that page", "the page you're looking for",
+)
+SOFT_404_WEAK = (
+    "not available", "unavailable", "no longer available", "nothing here",
+    "no longer exists", "doesn't have an account", "does not have an account",
+)
 
-LOGIN_MARKERS = [
-    "please sign in", "please log in", "log in to continue", "sign in to continue",
-    "must be logged in", "requires login", "login required", "sign in required",
-]
+LOGIN_MARKERS = (
+    "sign in to continue", "log in to continue", "sign in to view",
+    "log in to view", "login required", "sign in required",
+    "must be logged in", "please sign in", "please log in",
+)
 
-NEG_PHRASES = [
-    "not found", "doesn't exist", "does not exist", "no such",
-    "cannot find", "can't find", "couldn't find",
-    "no results", "no matches", "no items", "nothing found",
-    "does not have", "no longer", "0 results", "zero results",
-    "hasn't been found", "user not", "profile not", "account not",
-    "page not", "not available", "unavailable", "doesn't have",
-    "removed", "deleted", "suspended", "banned",
-]
+NEG_TITLE = (
+    "not found", "doesn't exist", "does not exist", "no such user",
+    "page not found", "profile not found", "account not found", "404",
+)
+
+COLOR = False
 
 
-def is_soft_404(body):
+def c(code: str, text: str) -> str:
+    if not COLOR:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def init_color() -> None:
+    global COLOR
+    out_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+    err_tty = bool(getattr(sys.stderr, "isatty", lambda: False)())
+    COLOR = (out_tty and err_tty and not CFG.no_color
+             and not os.environ.get("NO_COLOR"))
+
+
+def _stdio_setup() -> None:
+    if hasattr(signal, "SIGPIPE"):
+        try:
+            signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        except (ValueError, OSError):
+            pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+# --------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _expand_url(tpl: str, url_main: str, username: str) -> str:
+    if not tpl:
+        return ""
+    u = tpl
+    if "{urlMain}" in u:
+        u = u.replace("{urlMain}", (url_main or "").rstrip("/"))
+    if not u.startswith("http") and url_main:
+        u = (url_main or "").rstrip("/") + "/" + u.lstrip("/")
+    safe = quote(username, safe="")
+    return u.replace("{username}", safe).replace("{u}", safe)
+
+
+def _is_http_url(url: str) -> bool:
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return False
+    return p.scheme in ("http", "https") and bool(p.netloc)
+
+
+def _host_key(netloc: str) -> str:
+    host = (netloc or "").split("@")[-1].split(":")[0].lower().rstrip(".")
+    return host[4:] if host.startswith("www.") else host
+
+
+def _url_key(url: str) -> str:
+    p = urlparse(url or "")
+    return f"{_host_key(p.netloc)}{p.path.rstrip('/') or '/'}"
+
+
+@lru_cache(maxsize=512)
+def _username_re(username: str) -> "re.Pattern[str]":
+    return re.compile(
+        rf"(?<![0-9A-Za-z]){re.escape(username)}(?![0-9A-Za-z])", re.I)
+
+
+def _name_in(username: str, text: str) -> bool:
+    if not username or not text:
+        return False
+    return bool(_username_re(username).search(text))
+
+
+def _contains_any(text: str, needles: Iterable[str]) -> bool:
+    low = (text or "").lower()
+    return any(n in low for n in needles if n)
+
+
+def _json_error(body: str) -> bool:
     if not body:
         return False
-    low = body.lower()
-    return any(m in low for m in SOFT_404)
-
-
-def _get_title(body):
-    if not body:
-        return ""
-    m = re.search(r"<title[^>]*>(.*?)</title>", body, re.S | re.I)
-    if not m:
-        return ""
-    return re.sub(r"\s+", " ", m.group(1)).strip()
-
-
-def _get_h1(body):
-    if not body:
-        return ""
-    m = re.search(r"<h1[^>]*>(.*?)</h1>", body, re.S | re.I)
-    if not m:
-        return ""
-    return re.sub(r"<[^>]+>", "", m.group(1)).strip()
-
-
-def _get_meta(body, prop):
-    if not body:
-        return ""
-    for pat in (
-        rf'<meta[^>]*property="{prop}"[^>]*content="([^"]*)"',
-        rf'<meta[^>]*name="{prop}"[^>]*content="([^"]*)"',
-        rf'<meta[^>]*content="([^"]*)"[^>]*property="{prop}"',
-        rf'<meta[^>]*content="([^"]*)"[^>]*name="{prop}"',
-    ):
-        m = re.search(pat, body, re.I)
-        if m:
-            return m.group(1).strip()
-    return ""
-
-
-def _has_negative_in_text(text):
-    if not text:
-        return False
-    low = text.lower()
-    return any(neg in low for neg in NEG_PHRASES)
-
-
-def _looks_like_login(body, username):
-    if not body:
-        return False
-    low = body.lower()
-    for marker in LOGIN_MARKERS:
-        if marker in low:
-            if username.lower() not in _get_title(body).lower():
-                return True
-    title = _get_title(body).lower()
-    if title:
-        if any(m in title for m in ("login", "sign in", "signin", "sign up", "signup")):
-            if username.lower() not in title:
-                return True
-    return False
-
-
-def _json_error(body):
-    if not body:
-        return False
-    body_stripped = body.strip()
-    if not body_stripped or body_stripped[0] not in "{[":
+    stripped = body.strip()
+    if not stripped or stripped[0] not in "{[":
         return False
     try:
-        data = json.loads(body_stripped)
+        data = json.loads(stripped)
     except Exception:
         return False
     if isinstance(data, list):
@@ -244,8 +636,7 @@ def _json_error(body):
             return True
         s = str(v).lower()
         if any(m in s for m in ("not found", "not exist", "no such user",
-                                 "unknown user", "doesn't exist",
-                                 "does not exist", "no user")):
+                                 "unknown user", "no user")):
             return True
     for key in ("data", "results", "items", "users", "matches", "nodes"):
         v = data.get(key)
@@ -256,119 +647,294 @@ def _json_error(body):
     return False
 
 
-def _strip_url_echo(body, username):
-    if not body:
-        return body
-    u = re.escape(username)
-    body = re.sub(r'<link[^>]*rel="canonical"[^>]*>', '', body, flags=re.I)
-    body = re.sub(r'<link[^>]*rel="shortlink"[^>]*>', '', body, flags=re.I)
-    body = re.sub(r'<meta[^>]*property="og:url"[^>]*>', '', body, flags=re.I)
-    body = re.sub(rf'https?://[^\s"\'<>]*{u}[^\s"\'<>]*', '', body, flags=re.I)
-    body = re.sub(rf'(?<![a-z0-9])/{u}(?![a-z0-9])', '', body, flags=re.I)
-    body = re.sub(rf'content="[^"]*/{u}[^"]*"', '', body, flags=re.I)
-    body = re.sub(rf'"url"\s*:\s*"[^"]*{u}[^"]*"', '', body, flags=re.I)
-    return body
+def _retry_delay(attempt: int, retry_after: str) -> float:
+    try:
+        ra = float(retry_after)
+    except (TypeError, ValueError):
+        ra = 0.0
+    base = min(4.0, 0.4 * (2 ** attempt)) + random.uniform(0.0, 0.25)
+    return min(8.0, ra) if ra > 0 else base
 
 
-def extract_bio(body):
-    if not body:
-        return ""
-    for pat in (
-        r'<meta\s+property="og:description"\s+content="([^"]{2,300})"',
-        r'<meta\s+name="description"\s+content="([^"]{2,300})"',
-    ):
-        m = re.search(pat, body, re.I)
-        if m:
-            return m.group(1)[:200]
+def detect_target_type(value: str) -> str:
+    v = (value or "").strip()
+    if SNOWFLAKE_RE.fullmatch(v):
+        return "discord_id"
+    if EMAIL_RE.fullmatch(v):
+        return "email"
+    try:
+        ipaddress.ip_address(v)
+        return "ip"
+    except ValueError:
+        pass
+    if DOMAIN_RE.fullmatch(v):
+        return "domain"
+    return "username"
+
+
+def validate_target(value: str, target_type: str) -> str:
+    v = (value or "").strip()
+    if target_type == "username":
+        if not USERNAME_RE.fullmatch(v):
+            raise ValueError(
+                "username must be 1-64 characters of A-Z, a-z, 0-9, "
+                "dot, dash or underscore")
+    elif target_type == "email":
+        if not EMAIL_RE.fullmatch(v):
+            raise ValueError("invalid email address")
+    elif target_type == "discord_id":
+        if not SNOWFLAKE_RE.fullmatch(v):
+            raise ValueError("discord id must be a 17-20 digit snowflake")
+    elif target_type == "ip":
+        try:
+            ip = ipaddress.ip_address(v)
+        except ValueError as exc:
+            raise ValueError("invalid IP address") from exc
+        if not ip.is_global:
+            raise ValueError("IP is private, reserved or loopback")
+    elif target_type == "domain":
+        if not DOMAIN_RE.fullmatch(v):
+            raise ValueError("invalid domain name")
+    else:
+        raise ValueError(f"unknown target type: {target_type}")
+    return v
+
+
+def extract_emails(text: str) -> List[str]:
+    out: List[str] = []
+    for match in EMAIL_RE.finditer(text or ""):
+        addr = match.group(0).strip(".").lower()
+        local, _, domain = addr.partition("@")
+        tld = domain.rsplit(".", 1)[-1]
+        if not local or tld in FILE_TLDS:
+            continue
+        if any(x in addr for x in ("noreply", "no-reply", "donotreply",
+                                   "@example.", "example.com", "sentry.io")):
+            continue
+        if addr not in out:
+            out.append(addr)
+    return out
+
+
+def extract_ips(text: str) -> List[str]:
+    out: List[str] = []
+    for match in IPV4_RE.finditer(text or ""):
+        try:
+            ip = ipaddress.ip_address(match.group(0))
+        except ValueError:
+            continue
+        if ip.is_global and str(ip) not in out:
+            out.append(str(ip))
+    return out
+
+
+# --------------------------------------------------------------------------
+# html signals
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class PageSignals:
+    title: str = ""
+    h1: str = ""
+    meta: Dict[str, str] = field(default_factory=dict)
+    visible: str = ""
+    has_password: bool = False
+
+
+class _SignalParser(HTMLParser):
+    _SKIP = {"script", "style", "noscript", "template", "svg"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.title_parts: List[str] = []
+        self.h1_parts: List[str] = []
+        self.meta: Dict[str, str] = {}
+        self.text_parts: List[str] = []
+        self._skip_depth = 0
+        self._title_depth = 0
+        self._h1_depth = 0
+        self.has_password = False
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        tag = tag.lower()
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag in self._SKIP:
+            self._skip_depth += 1
+        elif tag == "title":
+            self._title_depth += 1
+        elif tag == "h1":
+            self._h1_depth += 1
+        elif tag == "meta":
+            key = (a.get("property") or a.get("name") or "").lower()
+            content = a.get("content", "")
+            if key and content and key not in self.meta:
+                self.meta[key] = content
+        elif tag == "link" and a.get("rel", "").lower() == "canonical":
+            self.meta.setdefault("canonical", a.get("href", ""))
+        elif tag == "input" and a.get("type", "").lower() == "password":
+            self.has_password = True
+
+    def handle_startendtag(self, tag: str,
+                           attrs: List[Tuple[str, Optional[str]]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag.lower() in self._SKIP:
+            self._skip_depth = max(0, self._skip_depth - 1)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in self._SKIP:
+            self._skip_depth = max(0, self._skip_depth - 1)
+        elif tag == "title":
+            self._title_depth = max(0, self._title_depth - 1)
+        elif tag == "h1":
+            self._h1_depth = max(0, self._h1_depth - 1)
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth:
+            return
+        if self._title_depth:
+            self.title_parts.append(data)
+        elif self._h1_depth:
+            self.h1_parts.append(data)
+        else:
+            self.text_parts.append(data)
+
+
+def _clean_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def parse_signals(body: str) -> PageSignals:
+    parser = _SignalParser()
+    try:
+        parser.feed(body or "")
+        parser.close()
+    except Exception:
+        pass
+    meta = {k: _clean_text(v) for k, v in parser.meta.items()}
+    return PageSignals(
+        title=_clean_text("".join(parser.title_parts)),
+        h1=_clean_text("".join(parser.h1_parts)),
+        meta=meta,
+        visible=_clean_text(" ".join(parser.text_parts))[:20000],
+        has_password=parser.has_password,
+    )
+
+
+def _get_title(body: str) -> str:
+    return parse_signals(body).title
+
+
+def _get_h1(body: str) -> str:
+    return parse_signals(body).h1
+
+
+def _get_meta(body: str, prop: str) -> str:
+    return parse_signals(body).meta.get(prop.lower(), "")
+
+
+def extract_bio(body: str) -> str:
+    signals = parse_signals(body)
+    for key in ("og:description", "description"):
+        value = signals.meta.get(key, "")
+        if value:
+            return value[:300]
     return ""
 
 
-def _expand_url(tpl, url_main, username):
-    if not tpl:
-        return ""
-    u = tpl
-    if "{urlMain}" in u:
-        u = u.replace("{urlMain}", (url_main or "").rstrip("/"))
-    if not u.startswith("http") and url_main:
-        u = (url_main or "").rstrip("/") + "/" + u.lstrip("/")
-    return u.replace("{username}", username).replace("{u}", username)
+# --------------------------------------------------------------------------
+# verification
+# --------------------------------------------------------------------------
 
 
-def _verify_strict(body, username, target_url, final_url, name, content_type):
-    """Return (verified: bool, reason: str)."""
-    ulow = username.lower()
+def _is_home_redirect(target: Any, final: Any) -> bool:
+    tpath = target.path.rstrip("/") or "/"
+    fpath = final.path.rstrip("/") or "/"
+    if tpath == fpath:
+        return False
+    homes = {"", "/", "/home", "/index", "/login", "/signin", "/signup",
+             "/register", "/account/login", "/account/signin"}
+    return fpath in homes
 
+
+def verify_profile(body: str, username: str, target_url: str,
+                   final_url: str, name: str,
+                   content_type: str) -> Tuple[bool, str, int]:
+    """Return (verified, reason, confidence)."""
     if not body:
-        return False, "empty"
-    if len(body) < 800:
-        return False, "small"
+        return False, "empty-body", 0
 
-    if is_soft_404(body):
-        return False, "soft404"
+    signals = parse_signals(body)
+    identity = " ".join((
+        signals.title, signals.h1,
+        signals.meta.get("og:title", ""),
+        signals.meta.get("twitter:title", ""),
+    ))
+    identity_low = identity.lower()
 
-    tp = urlparse(target_url)
-    fp = urlparse(final_url)
-    tpath = tp.path.rstrip("/")
-    fpath = fp.path.rstrip("/")
+    if _contains_any(identity_low, SOFT_404_TITLE):
+        return False, "soft-404", 0
 
-    if tp.netloc and fp.netloc and tp.netloc != fp.netloc:
-        return False, "redirect-domain"
+    target = urlparse(target_url)
+    final = urlparse(final_url or target_url)
+    if target.netloc and final.netloc \
+            and _host_key(target.netloc) != _host_key(final.netloc):
+        return False, "redirect-domain", 0
+    if _is_home_redirect(target, final):
+        return False, "redirect-home", 0
 
-    if tpath and fpath != tpath:
-        home_paths = ("", "/", "/home", "/index", "/login", "/signin",
-                      "/signup", "/register", "/account/login", "/account/signin")
-        if fpath in home_paths:
-            return False, "redirect-home"
+    if _contains_any(identity_low, LOGIN_MARKERS) \
+            and not _name_in(username, identity):
+        return False, "login-wall", 0
 
-    if _looks_like_login(body, username):
-        return False, "login-wall"
+    if "json" in (content_type or "") and _json_error(body):
+        return False, "json-error", 0
 
-    if "json" in content_type and _json_error(body):
-        return False, "json-error"
-
+    # These platforms answer 404 for unknown users, so a 200 is meaningful.
     if name in TRUST_404_ONLY:
-        return True, "trust-404"
+        return True, "trust-404", 88
 
-    title = _get_title(body)
-    h1 = _get_h1(body)
-    og_title = _get_meta(body, "og:title")
-    tw_title = _get_meta(body, "twitter:title")
-
-    title_ok = (ulow in title.lower() and not _has_negative_in_text(title))
-    h1_ok = (ulow in h1.lower() and not _has_negative_in_text(h1))
-    og_ok = (ulow in og_title.lower() and not _has_negative_in_text(og_title))
-    tw_ok = (ulow in tw_title.lower() and not _has_negative_in_text(tw_title))
+    title_ok = _name_in(username, signals.title)
+    h1_ok = _name_in(username, signals.h1)
+    og_ok = _name_in(username, signals.meta.get("og:title", ""))
+    tw_ok = _name_in(username, signals.meta.get("twitter:title", ""))
 
     if not (title_ok or h1_ok or og_ok or tw_ok):
-        return False, "no-signal"
+        if not identity_low and len(signals.visible) < 200:
+            return False, "no-identity", 0
+        return False, "no-identity-signal", 0
 
-    clean = _strip_url_echo(body, username)
-    clean_low = clean.lower()
-    positions = []
-    idx = 0
-    while True:
-        i = clean_low.find(ulow, idx)
-        if i == -1:
-            break
-        positions.append(i)
-        idx = i + len(ulow)
+    if title_ok and _contains_any(signals.title, NEG_TITLE):
+        title_ok = False
+    if h1_ok and _contains_any(signals.h1, NEG_TITLE):
+        h1_ok = False
+    if og_ok and _contains_any(signals.meta.get("og:title", ""), NEG_TITLE):
+        og_ok = False
+    if tw_ok and _contains_any(signals.meta.get("twitter:title", ""), NEG_TITLE):
+        tw_ok = False
 
-    if not positions:
-        return False, "url-echo-only"
+    if not (title_ok or h1_ok or og_ok or tw_ok):
+        return False, "negative-title", 0
 
-    positive = 0
-    for pos in positions:
-        s = max(0, pos - 120)
-        e = min(len(clean_low), pos + len(ulow) + 120)
-        ctx = clean_low[s:e]
-        if not any(neg in ctx for neg in NEG_PHRASES):
-            positive += 1
+    if len(signals.visible) < 600 and _contains_any(signals.visible, SOFT_404_WEAK):
+        return False, "soft-404", 0
 
-    if positive == 0:
-        return False, "neg-context"
-
-    return True, "ok"
-
+    confidence = 45
+    confidence += 25 if title_ok else 0
+    confidence += 12 if h1_ok else 0
+    confidence += 10 if og_ok else 0
+    confidence += 6 if tw_ok else 0
+    if _name_in(username, target.path):
+        confidence += 6
+    description = signals.meta.get("description", "") + " " + \
+        signals.meta.get("og:description", "")
+    if _name_in(username, signals.visible) or _name_in(username, description):
+        confidence += 8
+    if len(body) < 1200:
+        confidence -= 10
+    confidence = max(35, min(99, confidence))
+    return True, "ok", confidence
 
 BUNDLED_SITES = """github|https://github.com/{u}|code
 gitlab|https://gitlab.com/{u}|code
@@ -545,12 +1111,14 @@ class Hit:
     confidence: int = 0
     extra: dict = field(default_factory=dict)
 
+
 @dataclass
 class Entity:
     type: str
     value: str
     first_seen: str = ""
     sources: list = field(default_factory=list)
+
 
 @dataclass
 class Case:
@@ -563,17 +1131,40 @@ class Case:
     entities: dict = field(default_factory=dict)
     graph: dict = field(default_factory=dict)
     hits: list = field(default_factory=list)
+    site_results: dict = field(default_factory=dict)
+    clusters: list = field(default_factory=list)
 
 
-def db_init():
-    OUTDIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(CASE_DB))
+def db_init(path: Optional[Path] = None):
+    db_path = Path(path) if path else CASE_DB
+    db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        os.chmod(db_path, 0o600)
+    except OSError:
+        pass
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("""CREATE TABLE IF NOT EXISTS cases (
         case_id TEXT PRIMARY KEY, target TEXT, target_type TEXT,
         created TEXT, notes TEXT, pins TEXT, entities TEXT, graph TEXT)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS hits (
         case_id TEXT, source TEXT, kind TEXT, title TEXT,
         detail TEXT, url TEXT, confidence INTEGER, extra TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS site_results (
+        case_id TEXT, name TEXT, ok INTEGER, reason TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS site_stats (
+        name TEXT PRIMARY KEY, checked INTEGER DEFAULT 0,
+        hits INTEGER DEFAULT 0, last_reason TEXT, last_checked TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS http_cache (
+        key TEXT PRIMARY KEY, status INTEGER, body TEXT,
+        final_url TEXT, content_type TEXT, fetched_at REAL)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_hits_case_id ON hits(case_id)")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_site_results_case
+        ON site_results(case_id)""")
+    case_cols = [row[1] for row in conn.execute("PRAGMA table_info(cases)")]
+    if "clusters" not in case_cols:
+        conn.execute("ALTER TABLE cases ADD COLUMN clusters TEXT")
     conn.commit()
     return conn
 
@@ -609,34 +1200,40 @@ def _safe_extra(extra):
 
 
 def save_case(conn, case):
-    case_cols = _cols(conn, "cases")
-    if not case_cols:
-        return
-    row = {
-        "case_id": case.case_id, "target": case.target,
-        "target_type": case.target_type, "created": case.created,
-        "notes": case.notes, "pins": json.dumps(case.pins),
-        "entities": json.dumps({k: asdict(v) for k, v in case.entities.items()}),
-        "graph": json.dumps(case.graph),
-    }
-    ph = ",".join("?" * len(case_cols))
-    conn.execute(f"INSERT OR REPLACE INTO cases VALUES ({ph})",
-                 tuple(row.get(c, "") for c in case_cols))
-    conn.execute("DELETE FROM hits WHERE case_id=?", (case.case_id,))
-    hit_cols = _cols(conn, "hits")
-    if not hit_cols:
-        return
-    hph = ",".join("?" * len(hit_cols))
-    for h in case.hits:
-        hd = {
-            "case_id": case.case_id, "source": h.source, "kind": h.kind,
-            "title": h.title, "detail": h.detail, "url": h.url,
-            "confidence": h.confidence, "entities": "[]",
-            "extra": json.dumps(_safe_extra(h.extra)),
+    with conn:
+        case_cols = _cols(conn, "cases")
+        hit_cols = _cols(conn, "hits")
+        if not case_cols or not hit_cols:
+            return
+        row = {
+            "case_id": case.case_id, "target": case.target,
+            "target_type": case.target_type, "created": case.created,
+            "notes": case.notes, "pins": json.dumps(case.pins),
+            "entities": json.dumps({k: asdict(v) for k, v in case.entities.items()}),
+            "graph": json.dumps(case.graph),
+            "clusters": json.dumps(case.clusters, default=str),
         }
-        conn.execute(f"INSERT INTO hits VALUES ({hph})",
-                     tuple(hd.get(c, "") for c in hit_cols))
-    conn.commit()
+        ph = ",".join("?" * len(case_cols))
+        conn.execute(f"INSERT OR REPLACE INTO cases VALUES ({ph})",
+                     tuple(row.get(c, "") for c in case_cols))
+        conn.execute("DELETE FROM hits WHERE case_id=?", (case.case_id,))
+        hph = ",".join("?" * len(hit_cols))
+        for h in case.hits:
+            hd = {
+                "case_id": case.case_id, "source": h.source, "kind": h.kind,
+                "title": h.title, "detail": h.detail, "url": h.url,
+                "confidence": h.confidence,
+                "extra": json.dumps(_safe_extra(h.extra)),
+            }
+            conn.execute(f"INSERT INTO hits VALUES ({hph})",
+                         tuple(hd.get(c, "") for c in hit_cols))
+        conn.execute("DELETE FROM site_results WHERE case_id=?",
+                     (case.case_id,))
+        for name, reason in (case.site_results or {}).items():
+            conn.execute(
+                "INSERT INTO site_results (case_id, name, ok, reason) "
+                "VALUES (?,?,?,?)",
+                (case.case_id, name, 1 if reason == "ok" else 0, reason))
 
 
 def load_cases(conn):
@@ -657,7 +1254,7 @@ def load_cases(conn):
                 ents[k] = Entity(**v)
             except Exception:
                 pass
-        c = Case(
+        case = Case(
             case_id=d.get("case_id", "") or "",
             target=d.get("target", "") or "",
             target_type=d.get("target_type", "") or "",
@@ -666,10 +1263,12 @@ def load_cases(conn):
             pins=_j(d.get("pins"), []),
             entities=ents,
             graph=_j(d.get("graph"), {}),
+            clusters=_j(d.get("clusters"), []),
         )
-        for hrow in conn.execute("SELECT * FROM hits WHERE case_id=?", (c.case_id,)):
+        for hrow in conn.execute("SELECT * FROM hits WHERE case_id=?",
+                                 (case.case_id,)):
             hd = dict(zip(hit_cols, hrow))
-            c.hits.append(Hit(
+            case.hits.append(Hit(
                 source=hd.get("source", "") or "",
                 kind=hd.get("kind", "") or "",
                 title=hd.get("title", "") or "",
@@ -678,16 +1277,316 @@ def load_cases(conn):
                 confidence=int(hd.get("confidence", 0) or 0),
                 extra=_j(hd.get("extra"), {}),
             ))
-        cases.append(c)
+        try:
+            result_rows = conn.execute(
+                "SELECT name, reason FROM site_results WHERE case_id=?",
+                (case.case_id,))
+            case.site_results = {name: reason for name, reason in result_rows}
+        except sqlite3.Error:
+            pass
+        cases.append(case)
     return cases
+
+_CACHE_CONN = None
+_CACHE_PATH: Optional[str] = None
+
+
+def _cache_conn():
+    global _CACHE_CONN, _CACHE_PATH
+    if _CACHE_CONN is None or _CACHE_PATH != str(CASE_DB):
+        if _CACHE_CONN is not None:
+            try:
+                _CACHE_CONN.close()
+            except Exception:
+                pass
+        _CACHE_CONN = sqlite3.connect(str(CASE_DB))
+        _CACHE_CONN.execute("PRAGMA busy_timeout=5000")
+        _CACHE_CONN.execute("""CREATE TABLE IF NOT EXISTS http_cache (
+            key TEXT PRIMARY KEY, status INTEGER, body TEXT,
+            final_url TEXT, content_type TEXT, fetched_at REAL)""")
+        _CACHE_PATH = str(CASE_DB)
+    return _CACHE_CONN
+
+
+def cache_get(key: str, ttl: float):
+    if ttl <= 0 or CFG.refresh:
+        return None
+    try:
+        conn = _cache_conn()
+        row = conn.execute(
+            "SELECT status, body, final_url, content_type, fetched_at "
+            "FROM http_cache WHERE key=?", (key,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row or time.time() - float(row[4]) > ttl:
+        return None
+    return Page(int(row[0]), row[1], row[2] or "", row[3] or "",
+                "", 0.0, True)
+
+
+def cache_put(key: str, page: Page) -> None:
+    if not key or page.status not in (200, 404, 410):
+        return
+    if page.status == 200 and not page.body:
+        return
+    if len(page.body) > MAX_BODY:
+        return
+    try:
+        conn = _cache_conn()
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO http_cache "
+                "(key, status, body, final_url, content_type, fetched_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (key, page.status, page.body, page.final_url,
+                 page.content_type, time.time()))
+    except sqlite3.Error:
+        pass
+
+
+def load_site_stats(conn) -> Dict[str, dict]:
+    stats: Dict[str, dict] = {}
+    try:
+        rows = conn.execute(
+            "SELECT name, checked, hits, last_reason, last_checked "
+            "FROM site_stats")
+    except sqlite3.Error:
+        return stats
+    for name, checked, hits, reason, checked_at in rows:
+        stats[name] = {"checked": int(checked or 0),
+                       "hits": int(hits or 0),
+                       "last_reason": reason or "",
+                       "last_checked": checked_at or ""}
+    return stats
+
+
+def record_site_stats(conn, case) -> None:
+    if not case.site_results:
+        return
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with conn:
+        for name, reason in case.site_results.items():
+            ok = 1 if reason == "ok" else 0
+            conn.execute(
+                "INSERT INTO site_stats (name, checked, hits, last_reason, "
+                "last_checked) VALUES (?, 1, ?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET "
+                "checked = checked + 1, hits = hits + excluded.hits, "
+                "last_reason = excluded.last_reason, "
+                "last_checked = excluded.last_checked",
+                (name, ok, reason, now))
+
+
+def persist_case(conn, case, stream) -> None:
+    case.site_results = dict(stream.site_results)
+    save_case(conn, case)
+    record_site_stats(conn, case)
+    prune_cases(conn, CFG.keep_cases)
+    prune_cache()
+
+
+def load_last_case(conn, target: str):
+    try:
+        cases = load_cases(conn)
+    except sqlite3.Error:
+        return None
+    for case in cases:
+        if case.target == target:
+            return case
+    return None
+
+
+def load_failed_sites(conn, target: str) -> Optional[set]:
+    case = load_last_case(conn, target)
+    if case is None:
+        return None
+    if not case.site_results:
+        return None
+    return {name for name, reason in case.site_results.items()
+            if reason != "ok"}
+
+
+BLOCKED_REASONS = {"http-401", "http-403", "http-429", "blocked",
+                   "forbidden", "wmn-inconclusive"}
+
+
+def order_sites(sites: List[dict], stats: Dict[str, dict]) -> List[dict]:
+    def score(item):
+        index, site = item
+        stat = stats.get(site.get("name", ""))
+        if not stat:
+            return (0.0, index)
+        checked = max(1, int(stat.get("checked", 0)))
+        hits = int(stat.get("hits", 0))
+        if checked < 3:
+            return (0.0, index)
+        rate = hits / checked
+        if stat.get("last_reason") in BLOCKED_REASONS:
+            rate -= 0.25
+        return (-rate, index)
+    return [site for _, site in sorted(enumerate(sites), key=score)]
+
+
+def dedupe_sites(sites: Iterable[dict]) -> List[dict]:
+    seen = set()
+    out = []
+    for site in sites:
+        key = (site.get("url_tpl") or "").lower()
+        key = key.replace("{username}", "{u}")
+        if key and key in seen:
+            continue
+        seen.add(key)
+        out.append(site)
+    return out
+
+
+def filter_sites(sites: Iterable[dict]) -> List[dict]:
+    categories = {c.lower() for c in CFG.categories}
+    include = [x.lower() for x in CFG.include]
+    exclude = [x.lower() for x in CFG.exclude]
+    out = []
+    for site in sites:
+        name = (site.get("name") or "").lower()
+        if categories and (site.get("category") or "").lower() not in categories:
+            continue
+        if include and not any(text in name for text in include):
+            continue
+        if exclude and any(text in name for text in exclude):
+            continue
+        out.append(site)
+    return out
+
+
+def load_custom_sites(path: str) -> List[dict]:
+    try:
+        data = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except Exception as exc:
+        sys.stderr.write(f"  sites file ignored: {exc}\n")
+        return []
+    if isinstance(data, dict):
+        data = data.get("sites", [])
+    if not isinstance(data, list):
+        return []
+    out = []
+    for item in data:
+        if not isinstance(item, dict) or not item.get("name") or not item.get("url_tpl"):
+            continue
+        tpl = str(item["url_tpl"])
+        if "{username}" not in tpl and "{u}" not in tpl:
+            continue
+        out.append({
+            "name": str(item["name"]),
+            "url_tpl": tpl,
+            "url_main": str(item.get("url_main", "")),
+            "probe_tpl": str(item.get("probe_tpl", "")),
+            "check": str(item.get("check", "status")),
+            "presence": list(item.get("presence") or []),
+            "absence": list(item.get("absence") or []),
+            "category": str(item.get("category", "other")),
+            "method": str(item.get("method", "GET")).upper(),
+            "headers": dict(item.get("headers") or {}),
+            "payload": dict(item.get("payload") or {}),
+        })
+    return out
+
+
+def diff_hits(previous: Iterable[Hit], current: Iterable[Hit]) -> Tuple[List[Hit], List[Hit]]:
+    def key(hit: Hit):
+        return (hit.source, hit.kind, hit.title, hit.url)
+    old = {key(hit) for hit in previous}
+    new = {key(hit) for hit in current}
+    added = [hit for hit in current if key(hit) not in old]
+    gone = [hit for hit in previous if key(hit) not in new]
+    return added, gone
+
+
+def load_target_file(path: str) -> List[str]:
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8")
+    except OSError as exc:
+        sys.stderr.write(f"  input file error: {exc}\n")
+        return []
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line not in out:
+            out.append(line)
+    return out
+
+
+DIFF_FIELDS = (
+    "name", "display_name", "full_name", "bio", "followers", "follows",
+    "posts", "public_repos", "repos", "karma", "reputation", "location",
+    "company", "organization", "blog", "website", "email", "created",
+    "created_at", "joined", "country", "avatar_hash", "verified",
+)
+
+
+def _flat_value(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, sort_keys=True, default=str)
+    return str(value)
+
+
+def field_changes(previous: Iterable[Hit],
+                  current: Iterable[Hit]) -> List[dict]:
+    before = {(h.source, h.kind, h.title): h for h in previous}
+    out: List[dict] = []
+    for hit in current:
+        old = before.get((hit.source, hit.kind, hit.title))
+        if old is None:
+            continue
+        for key_name in DIFF_FIELDS:
+            was = (old.extra or {}).get(key_name)
+            now = (hit.extra or {}).get(key_name)
+            if was is None and now is None:
+                continue
+            if _flat_value(was) == _flat_value(now):
+                continue
+            out.append({"source": hit.source, "title": hit.title,
+                        "field": key_name, "before": was, "after": now})
+    return out
+
+
+def prune_cases(conn, keep: int) -> int:
+    if keep <= 0:
+        return 0
+    try:
+        targets = [row[0] for row in
+                   conn.execute("SELECT DISTINCT target FROM cases")]
+    except sqlite3.Error:
+        return 0
+    removed = 0
+    with conn:
+        for target in targets:
+            ids = [row[0] for row in conn.execute(
+                "SELECT case_id FROM cases WHERE target=? "
+                "ORDER BY created DESC, rowid DESC", (target,))]
+            for case_id in ids[keep:]:
+                conn.execute("DELETE FROM hits WHERE case_id=?", (case_id,))
+                conn.execute("DELETE FROM site_results WHERE case_id=?",
+                             (case_id,))
+                conn.execute("DELETE FROM cases WHERE case_id=?", (case_id,))
+                removed += 1
+    return removed
+
+
+def prune_cache(days: int = 7) -> None:
+    try:
+        conn = _cache_conn()
+        cutoff = time.time() - days * 86400
+        with conn:
+            conn.execute("DELETE FROM http_cache WHERE fetched_at < ?",
+                         (cutoff,))
+    except sqlite3.Error:
+        pass
 
 
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-
-
-def c(code, text):
-    return f"\033[{code}m{text}\033[0m" if sys.stdout.isatty() else text
-
 
 BANNER = [
     "   ████████╗██████╗  ██████╗ ██╗  ██╗",
@@ -696,100 +1595,163 @@ BANNER = [
     "      ██║   ██║  ██║██║   ██║ ██╔██╗ ",
     "      ██║   ██████╔╝╚██████╔╝██╔╝ ██╗",
     "      ╚═╝   ╚═════╝  ╚═════╝ ╚═╝  ╚═╝",
-    "       investigation engine v34",
+    "       investigation engine v37",
 ]
 
 
-def boot():
-    os.system("clear" if os.name != "nt" else "cls")
+def clear_screen(force: bool = False) -> None:
+    if CFG.quiet or (CFG.no_banner and not force):
+        return
+    if not getattr(sys.stderr, "isatty", lambda: False)():
+        return
+    if os.name == "nt" and not os.environ.get("WT_SESSION"):
+        os.system("cls")
+        return
+    sys.stderr.write("\033[2J\033[H")
+    sys.stderr.flush()
+
+
+def boot() -> None:
+    if CFG.quiet or CFG.no_banner:
+        return
+    clear_screen()
     for line in BANNER:
-        print(c("36", line))
-        time.sleep(0.03)
-    print()
-    mode = "full (maigret)" if _cli_full else f"bundle ({len(BUNDLED)})"
+        print(c("36", line), file=sys.stderr)
+    print(file=sys.stderr)
+    mode = ("full (maigret + wmn)" if CFG.full
+            else f"bundle ({len(BUNDLED)})")
+    if CFG.no_bundle:
+        mode = "registries only"
     subs = [
-        ("case database", "dict-based"),
+        ("case database", "sqlite (wal)"),
         ("site registry", mode),
-        ("verification", "title/h1/og:title only"),
-        ("discord", "cli/env" if DISCORD_USER_TOKEN else "not set"),
-        ("discord pivots", "github·steam·roblox·spotify"),
-        ("youtube", "6 patterns + regex"),
-        ("breach", "xposedornot + leakcheck"),
-        ("infostealer", "hudsonrock"),
+        ("verification", "title/h1/og + negative evidence"),
+        ("discord", "token" if discord_token() else "not set"),
+        ("retries", f"{CFG.retries} · {CFG.timeout:g}s timeout"),
+        ("parallelism", f"{CFG.concurrency} total · {CFG.per_host} per host"),
     ]
     for name, note in subs:
-        for i in range(6):
-            sys.stdout.write(f"\r  {c('33', SPIN[i % len(SPIN)])}  {name:<18} {c('90', note)}")
-            sys.stdout.flush()
-            time.sleep(0.02)
-        print(f"\r  {c('32', '✓')}  {name:<18} {c('90', note)}")
-    print("\n  " + c("36", "armed. strict structural verify.") + "\n")
+        print(f"  {c('32', '✓')}  {name:<18} {c('90', note)}", file=sys.stderr)
+    print("\n  " + c("36", "armed. strict structural verify.") + "\n",
+          file=sys.stderr)
 
 
 class Stream:
-    def __init__(self):
+    """Progress display and per-reason statistics. All UI goes to stderr."""
+
+    def __init__(self) -> None:
         self.n = 0
         self.checked = 0
+        self.scanned = 0
         self.total = 0
         self.phase = "boot"
-        self.hits = []
-        self.reject_reasons = {}
-        self._t = time.monotonic()
+        self.hits: list = []
+        self.reject_reasons: Dict[str, int] = {}
+        self.failures: Dict[str, str] = {}
+        self.site_results: Dict[str, str] = {}
+        self.diff_new: List[Hit] = []
+        self.diff_gone: List[Hit] = []
+        self.previous_target = ""
+        self.changes: List[dict] = []
+        self.started = time.monotonic()
+        self.duration = 0.0
         self._stop = asyncio.Event()
+        self._lock = asyncio.Lock()
+        self._last_ui = 0.0
 
-    async def emit(self, h):
-        self.n += 1
-        self.hits.append(h)
-        sys.stdout.write("\r" + " " * 100 + "\r")
-        d = (h.detail or "")[:70]
-        line = f"{c('36', 'Found')} [{self.n}] {c('1', h.source.upper())} — {h.title[:45]}"
-        if d:
-            line += f"  {c('90', '— ' + d)}"
-        print(line)
-        self._prog()
+    def _write(self, text: str) -> None:
+        if CFG.quiet:
+            return
+        try:
+            sys.stderr.write(text)
+            sys.stderr.flush()
+        except Exception:
+            pass
 
-    async def site_done(self, reason="ok"):
+    def _clear_line(self) -> None:
+        self._write("\r" + " " * 110 + "\r")
+
+    async def emit(self, h) -> None:
+        async with self._lock:
+            self.n += 1
+            self.hits.append(h)
+            self._clear_line()
+            if not CFG.quiet:
+                detail = (h.detail or "")[:70]
+                line = (f"  {c('36', 'FOUND')} [{self.n}] "
+                        f"{c('1', h.source.upper())} — {h.title[:50]}")
+                if detail:
+                    line += f"  {c('90', '— ' + detail)}"
+                print(line, file=sys.stderr)
+            self._prog(force=True)
+
+    async def site_done(self, name: str, reason: str = "ok",
+                        elapsed: float = 0.0) -> None:
         self.checked += 1
+        self.scanned += 1
+        if reason == "ok" or name not in self.site_results:
+            self.site_results[name] = reason
         if reason != "ok":
             self.reject_reasons[reason] = self.reject_reasons.get(reason, 0) + 1
-        self._prog()
-
-    def _prog(self):
-        i = int((time.monotonic() - self._t) * 10) % len(SPIN)
-        if self.phase == "grid" and self.total:
-            msg = f"{SPIN[i]} [{self.checked}/{self.total}] hits={self.n}"
+            self.failures[name] = reason
         else:
-            msg = f"{SPIN[i]} {self.phase}  hits={self.n}"
-        sys.stdout.write(f"\r  {c('90', msg)}" + " " * 40)
-        sys.stdout.flush()
+            self.failures.pop(name, None)
+        self._prog(force=True)
 
-    async def spin(self):
+    def _prog(self, force: bool = False) -> None:
+        if CFG.quiet:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_ui < 0.08:
+            return
+        self._last_ui = now
+        i = int((now - self.started) * 10) % len(SPIN)
+        if self.phase == "grid" and self.total:
+            pct = 100 * self.checked // self.total
+            msg = (f"{SPIN[i]} [{self.checked}/{self.total} {pct:>3}%] "
+                   f"hits={self.n} {now - self.started:.0f}s")
+        else:
+            msg = f"{SPIN[i]} {self.phase}  hits={self.n} {now - self.started:.0f}s"
+        self._write(f"\r  {c('90', msg)}" + " " * 40)
+
+    async def spin(self) -> None:
         while not self._stop.is_set():
             self._prog()
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=0.15)
             except asyncio.TimeoutError:
                 pass
-        sys.stdout.write("\r" + " " * 100 + "\r")
+        self._clear_line()
 
-    def start(self):
+    def start(self) -> "asyncio.Task":
         return asyncio.create_task(self.spin())
 
-    async def stop(self):
+    async def stop(self) -> None:
         self._stop.set()
 
-
 async def fetch_maigret_data(session, stream):
-    if MAIGRET_CACHE.exists():
+    if MAIGRET_CACHE.exists() and not CFG.refresh:
         age = time.time() - MAIGRET_CACHE.stat().st_mtime
         if age < MAIGRET_CACHE_TTL:
             try:
-                data = json.loads(MAIGRET_CACHE.read_text())
+                data = json.loads(MAIGRET_CACHE.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and "sites" in data:
-                    print(f"  {c('32', '✓')} maigret cache hit")
+                    print(f"  {c('32', '✓')} maigret cache hit", file=sys.stderr)
                     return data
             except Exception:
                 pass
+
+    if CFG.offline:
+        if MAIGRET_CACHE.exists():
+            try:
+                data = json.loads(MAIGRET_CACHE.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and "sites" in data:
+                    return data
+            except Exception:
+                pass
+        if CFG.verbose:
+            sys.stderr.write("  registry: offline, no cached copy\n")
+        return None
 
     for url in MAIGRET_URLS:
         try:
@@ -797,30 +1759,148 @@ async def fetch_maigret_data(session, stream):
                                    timeout=MAIGRET_TIMEOUT) as r:
                 if r.status != 200:
                     continue
-                chunks = []
-                async for chunk in r.content.iter_chunked(65536):
-                    chunks.append(chunk)
-                raw = b"".join(chunks).decode("utf-8", errors="ignore")
+                raw = await _read_capped(r.content, 8 * 1024 * 1024)
+                text = raw.decode("utf-8", errors="ignore")
 
                 if "api.github.com" in url:
                     try:
-                        obj = json.loads(raw)
+                        obj = json.loads(text)
                         if isinstance(obj, dict) and "content" in obj:
-                            raw = base64.b64decode(obj["content"]).decode("utf-8", errors="ignore")
+                            text = base64.b64decode(obj["content"]).decode(
+                                "utf-8", errors="ignore")
                     except Exception:
                         continue
 
-                data = json.loads(raw)
+                data = json.loads(text)
                 if not isinstance(data, dict) or "sites" not in data:
                     continue
                 try:
-                    MAIGRET_CACHE.write_text(raw)
-                except Exception:
+                    _atomic_write_text(MAIGRET_CACHE, text)
+                except OSError:
                     pass
                 return data
-        except Exception:
+        except Exception as exc:
+            if CFG.verbose:
+                sys.stderr.write(f"  registry fetch failed: "
+                                 f"{type(exc).__name__}: {exc}\n")
             continue
     return None
+
+
+WMN_CATEGORY_MAP = {
+    "coding": "code", "tech": "code", "social": "social",
+    "gaming": "gaming", "art": "art", "music": "music",
+    "video": "video", "blog": "blog", "news": "blog",
+    "images": "art", "business": "other", "finance": "other",
+    "shopping": "other", "health": "other", "hobby": "other",
+    "misc": "other", "political": "other", "search": "other",
+    "archived": "other", "dating": "other", "xx NSFW xx": "other",
+}
+
+
+def _int_or(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def wmn_sites_from_data(data: Any) -> List[dict]:
+    """Map the WhatsMyName schema onto the internal site dict."""
+    if not isinstance(data, dict):
+        return []
+    entries = data.get("sites")
+    if not isinstance(entries, list):
+        return []
+    out: List[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("valid") is False:
+            continue
+        name = str(entry.get("name") or "").strip()
+        check_tpl = str(entry.get("uri_check") or "").strip()
+        if not name or not check_tpl:
+            continue
+        pretty = str(entry.get("uri_pretty") or "").strip()
+        url_tpl = pretty or check_tpl
+        url_tpl = url_tpl.replace("{account}", "{u}")
+        check_tpl = check_tpl.replace("{account}", "{u}")
+        body_tpl = str(entry.get("post_body") or "")
+        headers = entry.get("headers")
+        headers = headers if isinstance(headers, dict) else {}
+        known = entry.get("known")
+        known = [str(x) for x in known] if isinstance(known, list) else []
+        protection = entry.get("protection")
+        protection = ([str(x) for x in protection]
+                      if isinstance(protection, list) else [])
+        category = str(entry.get("cat") or "other").lower()
+        out.append({
+            "name": name,
+            "url_tpl": url_tpl,
+            "url_main": "",
+            "probe_tpl": check_tpl,
+            "check": "wmn",
+            "presence": [],
+            "absence": [],
+            "category": WMN_CATEGORY_MAP.get(category, "other"),
+            "method": "POST" if body_tpl else "GET",
+            "headers": headers,
+            "payload": {},
+            "body_tpl": body_tpl,
+            "e_code": _int_or(entry.get("e_code")),
+            "e_string": str(entry.get("e_string") or ""),
+            "m_code": _int_or(entry.get("m_code")),
+            "m_string": str(entry.get("m_string") or ""),
+            "strip_bad_char": str(entry.get("strip_bad_char") or ""),
+            "known": known,
+            "protection": protection,
+            "registry": "wmn",
+        })
+    return out
+
+
+def _read_json_cache(path: Path) -> Optional[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def fetch_wmn_data(session, stream):
+    """Return the WhatsMyName registry, cached for seven days."""
+    if WMN_CACHE.exists() and not CFG.refresh:
+        age = time.time() - WMN_CACHE.stat().st_mtime
+        if age < WMN_CACHE_TTL:
+            data = _read_json_cache(WMN_CACHE)
+            if data and isinstance(data.get("sites"), list):
+                if CFG.verbose:
+                    sys.stderr.write("  wmn: cache hit\n")
+                return data
+    if CFG.offline:
+        data = _read_json_cache(WMN_CACHE) if WMN_CACHE.exists() else None
+        if data is None and CFG.verbose:
+            sys.stderr.write("  wmn: offline, no cached copy\n")
+        return data
+    if session is None:
+        return _read_json_cache(WMN_CACHE) if WMN_CACHE.exists() else None
+    try:
+        async with session.get(WMN_URL, headers=HEADERS,
+                               timeout=MAIGRET_TIMEOUT) as response:
+            if response.status == 200:
+                raw = await _read_capped(response.content, 8 * 1024 * 1024)
+                text = raw.decode("utf-8", errors="ignore")
+                data = json.loads(text)
+                if isinstance(data, dict) and isinstance(data.get("sites"), list):
+                    try:
+                        _atomic_write_text(WMN_CACHE, text)
+                    except OSError:
+                        pass
+                    return data
+    except Exception as exc:
+        if CFG.verbose:
+            sys.stderr.write(f"  wmn fetch failed: "
+                             f"{type(exc).__name__}: {exc}\n")
+    return _read_json_cache(WMN_CACHE) if WMN_CACHE.exists() else None
 
 
 async def load_sites(session, stream, full=False, no_bundle=False):
@@ -882,135 +1962,419 @@ async def load_sites(session, stream, full=False, no_bundle=False):
                     })
                     seen.add(name)
                     added += 1
-                print(f"  {c('32', '✓')} maigret: +{added}")
+                if not CFG.quiet:
+                    print(f"  {c('32', '✓')} maigret: +{added}",
+                          file=sys.stderr)
+    if (full or no_bundle) and not CFG.no_wmn:
+        data = await fetch_wmn_data(session, stream)
+        if data:
+            added = 0
+            for site in wmn_sites_from_data(data):
+                if site["name"] in seen:
+                    continue
+                sites.append(site)
+                seen.add(site["name"])
+                added += 1
+            if not CFG.quiet:
+                print(f"  {c('32', '✓')} wmn: +{added}", file=sys.stderr)
     stream.total = len(sites)
     return sites
 
 
-async def tryhackme_check(session, username):
-    try:
-        async with session.get(
-            f"https://tryhackme.com/api/v2/users/@{username}",
-            headers=HEADERS, timeout=FAST) as r:
-            if r.status != 200:
-                return None
-            data = await r.json()
-            if not isinstance(data, dict) or not data or data.get("error"):
-                return None
-            bio = data.get("bio", "") or ""
-            return Hit("tryhackme", "profile:other", username,
-                       detail=bio or "profile exists",
-                       url=f"https://tryhackme.com/p/{username}",
-                       confidence=85, extra={"bio": bio})
-    except Exception:
+@dataclass
+class Page:
+    status: int = 0
+    body: str = ""
+    final_url: str = ""
+    content_type: str = ""
+    error: str = ""
+    elapsed: float = 0.0
+    cached: bool = False
+
+
+class _NullAsync:
+    async def __aenter__(self):
         return None
 
+    async def __aexit__(self, *exc):
+        return False
 
-async def check_site(session, site, username, sem, stream):
+
+class HostLimiter:
+    """Per-host parallelism plus a minimum interval between requests."""
+
+    def __init__(self, per_host: int = 4, rate: float = 0.0) -> None:
+        self.per_host = max(1, per_host)
+        self.interval = 1.0 / rate if rate > 0 else 0.0
+        self._sems: Dict[str, asyncio.Semaphore] = {}
+        self._next: Dict[str, float] = {}
+        self._pace = asyncio.Lock()
+
+    def slot(self, url: str):
+        host = (urlparse(url).netloc or "-").lower()
+        sem = self._sems.get(host)
+        if sem is None:
+            sem = asyncio.Semaphore(self.per_host)
+            self._sems[host] = sem
+        return sem
+
+    async def wait(self, url: str) -> None:
+        if self.interval <= 0:
+            return
+        host = (urlparse(url).netloc or "-").lower()
+        async with self._pace:
+            now = time.monotonic()
+            ready = self._next.get(host, 0.0)
+            delay = ready - now
+            self._next[host] = max(now, ready) + self.interval
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+
+async def _read_capped(content, limit: int) -> bytes:
+    chunks = []
+    total = 0
+    async for chunk in content.iter_chunked(65536):
+        remaining = limit - total
+        if remaining <= 0:
+            break
+        if len(chunk) > remaining:
+            chunks.append(chunk[:remaining])
+            total = limit
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def _request_log(method: str, url: str, page: Page) -> None:
+    if not CFG.verbose:
+        return
+    status = page.status if page.status else page.error or "failed"
+    cached = " cached" if page.cached else ""
+    sys.stderr.write(f"  {method:<5} {url} -> {status} "
+                     f"{page.elapsed * 1000:.0f}ms{cached}\n")
+    sys.stderr.flush()
+
+
+async def fetch_page(session, method: str, url: str, *,
+                     headers: Optional[dict] = None,
+                     data: Any = None,
+                     params: Optional[dict] = None,
+                     json_body: Optional[dict] = None,
+                     limiter: Optional[HostLimiter] = None,
+                     retries: Optional[int] = None,
+                     timeout: Optional[float] = None,
+                     use_cache: bool = True) -> Page:
+    retries = CFG.retries if retries is None else retries
+    timeout_cfg = aiohttp.ClientTimeout(total=timeout or CFG.timeout)
+    method = method.upper()
+    if method != "GET":
+        retries = 0
+    cache_key = f"GET {url}" if method == "GET" and use_cache else ""
+    if cache_key and CFG.cache_ttl > 0 and not CFG.refresh:
+        cached = cache_get(cache_key, CFG.cache_ttl)
+        if cached is not None:
+            _request_log(method, url, cached)
+            return cached
+
+    if CFG.offline:
+        page = Page(error="offline-miss", elapsed=0.0)
+        _request_log(method, url, page)
+        return page
+
+    started = time.monotonic()
+    attempt = 0
+    last_error = ""
+
+    while attempt <= retries:
+        retry_after = ""
+        try:
+            slot = limiter.slot(url) if limiter is not None else _NullAsync()
+            async with slot:
+                if limiter is not None:
+                    await limiter.wait(url)
+                async with session.request(
+                        method, url,
+                        headers=headers or HEADERS, data=data, params=params,
+                        json=json_body, timeout=timeout_cfg,
+                        allow_redirects=True, max_redirects=5,
+                        proxy=CFG.proxy) as r:
+                    status = r.status
+                    final_url = str(r.url)
+                    ctype = (r.headers.get("Content-Type") or "").lower()
+                    retry_after = r.headers.get("Retry-After", "")
+                    raw = await _read_capped(r.content, MAX_BODY)
+                    charset = r.charset or "utf-8"
+                    try:
+                        body = raw.decode(charset, errors="replace")
+                    except LookupError:
+                        body = raw.decode("utf-8", errors="replace")
+            page = Page(status, body, final_url, ctype, "",
+                        time.monotonic() - started)
+            if status not in RETRY_STATUS:
+                if cache_key and status in (200, 404, 410):
+                    cache_put(cache_key, page)
+                _request_log(method, url, page)
+                return page
+            last_error = f"http-{status}"
+            if attempt >= retries:
+                _request_log(method, url, page)
+                return page
+        except asyncio.CancelledError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            last_error = type(exc).__name__
+            if attempt >= retries:
+                return Page(error=last_error,
+                            elapsed=time.monotonic() - started)
+        await asyncio.sleep(_retry_delay(attempt, retry_after))
+        attempt += 1
+
+    return Page(error=last_error or "request-failed",
+                elapsed=time.monotonic() - started)
+
+
+async def fetch_image_hash(session, url: str,
+                           limiter: Optional[HostLimiter] = None):
+    """Return (sha256, size) for a small https image, or (\"\", 0)."""
+    if CFG.offline:
+        return "", 0
+    if not _is_http_url(url) or not url.startswith("https://"):
+        return "", 0
+    try:
+        slot = limiter.slot(url) if limiter is not None else _NullAsync()
+        async with slot:
+            if limiter is not None:
+                await limiter.wait(url)
+            async with session.get(url, headers=HEADERS, timeout=FAST,
+                                   allow_redirects=True, max_redirects=3,
+                                   proxy=CFG.proxy) as r:
+                if r.status != 200:
+                    return "", 0
+                ctype = (r.headers.get("Content-Type") or "").lower()
+                if not ctype.startswith("image/"):
+                    return "", 0
+                raw = await _read_capped(r.content, 2 * 1024 * 1024)
+    except Exception:
+        return "", 0
+    if not raw or len(raw) < 256:
+        return "", 0
+    return hashlib.sha256(raw).hexdigest(), len(raw)
+
+
+async def tryhackme_check(session, username: str,
+                          limiter: Optional[HostLimiter] = None):
+    page = await fetch_page(
+        session, "GET", f"https://tryhackme.com/api/v2/users/@{quote(username, safe='')}",
+        limiter=limiter, timeout=10)
+    if page.error or page.status != 200:
+        return None
+    try:
+        data = json.loads(page.body)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not data or data.get("error"):
+        return None
+    bio = data.get("bio", "") or ""
+    return Hit("tryhackme", "profile:other", username,
+               detail=bio or "profile exists",
+               url=f"https://tryhackme.com/p/{username}",
+               confidence=85, extra={"bio": bio})
+
+
+def evidence_of(page: Page, reason: str) -> dict:
+    body = page.body or ""
+    raw = body.encode("utf-8", "ignore")
+    return {
+        "status": page.status,
+        "final_url": page.final_url or "",
+        "sha256": hashlib.sha256(raw).hexdigest()[:16],
+        "bytes": len(raw),
+        "retrieved_at": datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"),
+        "cached": bool(page.cached),
+        "verify": reason,
+    }
+
+
+def wmn_verdict(page: Page, site: dict) -> Tuple[bool, str, int]:
+    """Apply the WhatsMyName contract: status plus string, never status alone."""
+    body = page.body or ""
+    e_code = _int_or(site.get("e_code"))
+    m_code = _int_or(site.get("m_code"))
+    e_string = str(site.get("e_string") or "")
+    m_string = str(site.get("m_string") or "")
+    if e_code and page.status == e_code:
+        if not e_string or e_string in body:
+            confidence = 80 if e_string else 55
+            if site.get("protection"):
+                confidence -= 8
+            return True, "wmn-match", max(40, confidence)
+    if m_code and page.status == m_code:
+        if not m_string or m_string in body:
+            return False, "wmn-absent", 0
+    return False, "wmn-inconclusive", 0
+
+
+async def check_site(session, site: dict, username: str, sem,
+                     stream, limiter: Optional[HostLimiter] = None):
     name = site["name"]
+    probe_user = username
+    strip_chars = site.get("strip_bad_char") or ""
+    if strip_chars:
+        probe_user = username.translate(
+            {ord(ch): None for ch in str(strip_chars)})
 
     if name == "tryhackme":
-        hit = await tryhackme_check(session, username)
-        await stream.site_done()
+        async with sem:
+            hit = await tryhackme_check(session, username, limiter)
+        await stream.site_done(name, "ok" if hit else "miss")
         if hit:
             await stream.emit(hit)
         return hit
 
-    target_url = _expand_url(site["url_tpl"], site["url_main"], username)
-    probe_url = _expand_url(site["probe_tpl"], site["url_main"], username) if site["probe_tpl"] else ""
+    target_url = _expand_url(site["url_tpl"], site.get("url_main", ""),
+                             probe_user)
+    probe_url = ""
+    if site.get("probe_tpl"):
+        probe_url = _expand_url(site["probe_tpl"], site.get("url_main", ""),
+                                probe_user)
     request_url = probe_url or target_url
-    if not request_url.startswith("http"):
-        await stream.site_done("bad-url")
+    if not _is_http_url(request_url):
+        await stream.site_done(name, "bad-url")
         return None
 
-    req_headers = {**HEADERS, **site["headers"]}
-    method = site["method"].upper()
-
-    status = 0
-    body = ""
-    content_type = ""
-    final_url = ""
-
-    try:
-        async with sem:
-            if method == "POST" and site["payload"]:
-                payload = {k: (str(v).replace("{username}", username) if isinstance(v, str) else v)
-                           for k, v in site["payload"].items()}
-                async with session.post(request_url, data=payload,
-                                       headers=req_headers, timeout=GRID_TIMEOUT,
-                                       allow_redirects=True) as r:
-                    status = r.status
-                    content_type = (r.headers.get("Content-Type") or "").lower()
-                    final_url = str(r.url)
-                    if 200 <= status < 300:
-                        try:
-                            body = await r.text(errors="ignore")
-                        except Exception:
-                            body = ""
+    req_headers = {**HEADERS, **(site.get("headers") or {})}
+    method = (site.get("method") or "GET").upper()
+    payload: Any = None
+    if method == "POST" and site.get("body_tpl"):
+        payload = (str(site["body_tpl"])
+                   .replace("{account}", probe_user)
+                   .replace("{username}", probe_user)
+                   .replace("{u}", probe_user))
+    elif method == "POST" and site.get("payload"):
+        payload = {}
+        for key, value in site["payload"].items():
+            if isinstance(value, str):
+                payload[key] = (value.replace("{username}", probe_user)
+                                .replace("{u}", probe_user))
             else:
-                async with session.get(request_url, headers=req_headers,
-                                       timeout=GRID_TIMEOUT,
-                                       allow_redirects=True) as r:
-                    status = r.status
-                    content_type = (r.headers.get("Content-Type") or "").lower()
-                    final_url = str(r.url)
-                    if 200 <= status < 300:
-                        try:
-                            body = await r.text(errors="ignore")
-                        except Exception:
-                            body = ""
-    except Exception:
-        await stream.site_done("fetch-error")
+                payload[key] = value
+
+    async with sem:
+        page = await fetch_page(session, method, request_url,
+                                headers=req_headers, data=payload,
+                                limiter=limiter)
+
+    if page.error:
+        await stream.site_done(name, page.error)
         return None
-
-    if status < 200 or status >= 300:
-        await stream.site_done("bad-status")
-        return None
-
-    ct = site["check"]
-
-    if ct == "response_url":
-        if final_url.rstrip("/") != target_url.rstrip("/"):
-            await stream.site_done("redirect")
+    if site.get("check") == "wmn":
+        found, reason, confidence = wmn_verdict(page, site)
+        await stream.site_done(name, "ok" if found else reason)
+        if not found:
             return None
+        bio = extract_bio(page.body)
+        hit = Hit(name, f"profile:{site.get('category', 'other')}",
+                  username, detail=bio or "profile exists",
+                  url=target_url, confidence=confidence,
+                  extra={"bio": bio, "verify": reason, "registry": "wmn",
+                         "evidence": evidence_of(page, reason)})
+        await stream.emit(hit)
+        return hit
 
-    if ct == "message":
-        if site["presence"]:
-            if not any(p.lower() in body.lower() for p in site["presence"] if p):
-                await stream.site_done("no-presence")
-                return None
-        if site["absence"]:
-            if any(a.lower() in body.lower() for a in site["absence"] if a):
-                await stream.site_done("has-absence")
-                return None
-
-    verified, reason = _verify_strict(body, username, target_url, final_url,
-                                       name, content_type)
-    if not verified:
-        await stream.site_done(reason)
+    if page.status == 404 or page.status == 410:
+        await stream.site_done(name, "not-found")
+        return None
+    if page.status in (401, 403):
+        await stream.site_done(name, f"http-{page.status}")
+        return None
+    if not 200 <= page.status < 300:
+        await stream.site_done(name, f"http-{page.status}")
         return None
 
-    await stream.site_done("ok")
-    bio = extract_bio(body)
-    hit = Hit(name, f"profile:{site['category']}", username,
+    check = site.get("check") or "status"
+    if check == "response_url" and _url_key(page.final_url) != _url_key(target_url):
+        await stream.site_done(name, "redirect")
+        return None
+
+    if check == "message":
+        body_low = page.body.lower()
+        presence = [p for p in (site.get("presence") or []) if p]
+        absence = [a for a in (site.get("absence") or []) if a]
+        if presence or absence:
+            if absence and any(a.lower() in body_low for a in absence):
+                await stream.site_done(name, "absence-match")
+                return None
+            if presence and not any(p.lower() in body_low for p in presence):
+                await stream.site_done(name, "no-presence")
+                return None
+            await stream.site_done(name, "ok")
+            bio = extract_bio(page.body)
+            hit = Hit(name, f"profile:{site.get('category', 'other')}",
+                      username, detail=bio or "presence match",
+                      url=target_url, confidence=72,
+                      extra={"bio": bio, "verify": "message",
+                             "evidence": evidence_of(page, "message")})
+            await stream.emit(hit)
+            return hit
+        # A message check with no rule strings falls back to signal checks.
+
+    ok, reason, confidence = verify_profile(
+        page.body, username, target_url, page.final_url,
+        name, page.content_type)
+    if not ok:
+        await stream.site_done(name, reason)
+        return None
+
+    await stream.site_done(name, "ok")
+    bio = extract_bio(page.body)
+    hit = Hit(name, f"profile:{site.get('category', 'other')}", username,
               detail=bio or "profile exists", url=target_url,
-              confidence=85 if name in TRUST_404_ONLY else 80,
-              extra={"bio": bio})
+              confidence=confidence,
+              extra={"bio": bio, "verify": reason,
+                     "evidence": evidence_of(page, reason)})
     await stream.emit(hit)
     return hit
 
 
-async def username_grid(session, username, sem, stream, full=False,
-                        no_bundle=False, top=0):
+async def username_grid(session, username: str, sem, stream,
+                        limiter: Optional[HostLimiter] = None,
+                        full: bool = False, no_bundle: bool = False,
+                        top: int = 0, stats: Optional[Dict[str, dict]] = None,
+                        only: Optional[set] = None):
     stream.phase = "grid"
     sites = await load_sites(session, stream, full=full, no_bundle=no_bundle)
+    if CFG.sites_file:
+        known = {site["name"] for site in sites}
+        for site in load_custom_sites(CFG.sites_file):
+            if site["name"] not in known:
+                sites.append(site)
+                known.add(site["name"])
+    sites = dedupe_sites(filter_sites(sites))
+    if only is not None:
+        sites = [site for site in sites if site["name"] in only]
+    sites = order_sites(sites, stats or {})
     if top and len(sites) > top:
         sites = sites[:top]
-        stream.total = len(sites)
+    stream.total = len(sites)
     stream.checked = 0
-    coros = [check_site(session, s, username, sem, stream) for s in sites]
+    if not sites:
+        return []
+    coros = [check_site(session, site, username, sem, stream, limiter)
+             for site in sites]
     results = await asyncio.gather(*coros, return_exceptions=True)
-    return [r for r in results if isinstance(r, Hit)]
+    hits = []
+    for result in results:
+        if isinstance(result, Hit):
+            hits.append(result)
+        elif isinstance(result, BaseException):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            stream.reject_reasons["internal-error"] = \
+                stream.reject_reasons.get("internal-error", 0) + 1
+    return hits
 
 
 def _find_key(obj, key):
@@ -1285,14 +2649,16 @@ async def _lookup_connection(session, ctype, name, cid, stream):
 
 
 async def discord_profile_full(session, user_id, stream):
-    if not DISCORD_USER_TOKEN:
+    token = discord_token()
+    if not token:
         return []
     hits = []
-    headers = {"Authorization": DISCORD_USER_TOKEN, "User-Agent": UA}
+    headers = {"Authorization": token, "User-Agent": UA}
 
     try:
         ts = (int(user_id) >> 22) + 1420070400000
-        created = datetime.utcfromtimestamp(ts / 1000).strftime("%Y-%m-%d %H:%M:%S UTC")
+        created = datetime.fromtimestamp(
+            ts / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         hits.append(Hit("snowflake", "discord", "account created",
                         detail=created, confidence=100))
     except Exception:
@@ -1307,8 +2673,11 @@ async def discord_profile_full(session, user_id, stream):
                     profile = await r.json()
                     break
                 if r.status == 401:
-                    print(f"\n  {c('33', '!')} discord token invalid")
+                    print(f"\n  {c('33', '!')} discord token invalid",
+                          file=sys.stderr)
                     return hits
+                if r.status == 429:
+                    await asyncio.sleep(2)
         except Exception:
             continue
     if not profile:
@@ -1318,26 +2687,26 @@ async def discord_profile_full(session, user_id, stream):
     uname = user.get("username", user_id)
     gname = user.get("global_name", "")
     bio = (profile.get("user_profile") or {}).get("bio", "") or ""
-    h = Hit("discord-profile", "discord", uname,
-            detail=f"global_name={gname}  bio={bio[:60]}",
-            url=f"https://discord.com/users/{user_id}",
-            confidence=95,
-            extra={"id": user_id, "global_name": gname, "bio": bio})
-    await stream.emit(h)
-    hits.append(h)
+    hit = Hit("discord-profile", "discord", uname,
+              detail=f"global_name={gname}  bio={bio[:60]}",
+              url=f"https://discord.com/users/{user_id}",
+              confidence=95,
+              extra={"id": user_id, "global_name": gname, "bio": bio})
+    await stream.emit(hit)
+    hits.append(hit)
 
     connections = profile.get("connected_accounts", []) or []
     for conn in connections:
         ctype = conn.get("type", "?")
         name = conn.get("name", "?")
         verified = conn.get("verified", False)
-        h2 = Hit("discord-connection", "connection", f"{ctype}: {name}",
-                 detail=f"verified={verified}  id={conn.get('id','?')}",
-                 confidence=95 if verified else 85,
-                 extra={"type": ctype, "name": name,
-                        "id": conn.get("id"), "verified": verified})
-        await stream.emit(h2)
-        hits.append(h2)
+        hit2 = Hit("discord-connection", "connection", f"{ctype}: {name}",
+                   detail=f"verified={verified}  id={conn.get('id', '?')}",
+                   confidence=95 if verified else 85,
+                   extra={"type": ctype, "name": name,
+                          "id": conn.get("id"), "verified": verified})
+        await stream.emit(hit2)
+        hits.append(hit2)
 
     for conn in connections:
         try:
@@ -1349,19 +2718,20 @@ async def discord_profile_full(session, user_id, stream):
 
     seen = set()
     out = []
-    for h in hits:
-        k = (h.source, h.title)
-        if k in seen:
+    for hit in hits:
+        key = (hit.source, hit.title)
+        if key in seen:
             continue
-        seen.add(k)
-        out.append(h)
+        seen.add(key)
+        out.append(hit)
     return out
 
 
 async def discord_username_search(session, username, stream):
-    if not DISCORD_USER_TOKEN:
+    token = discord_token()
+    if not token:
         return []
-    headers = {"Authorization": DISCORD_USER_TOKEN, "User-Agent": UA}
+    headers = {"Authorization": token, "User-Agent": UA}
     try:
         async with session.get("https://discord.com/api/v10/users/@me/guilds",
                                headers=headers, timeout=NORMAL) as r:
@@ -1370,26 +2740,30 @@ async def discord_username_search(session, username, stream):
             guilds = await r.json()
     except Exception:
         return []
-    for g in guilds:
+    if not isinstance(guilds, list):
+        return []
+    for guild in guilds[:50]:
         try:
             async with session.get(
-                f"https://discord.com/api/v10/guilds/{g['id']}/members/search",
-                params={"query": username, "limit": 5},
-                headers=headers, timeout=FAST) as r:
+                    f"https://discord.com/api/v10/guilds/{guild['id']}/members/search",
+                    params={"query": username, "limit": 10},
+                    headers=headers, timeout=FAST) as r:
                 if r.status == 429:
-                    await asyncio.sleep(2)
+                    await asyncio.sleep(float(r.headers.get("Retry-After", 2)))
                     continue
                 if r.status != 200:
                     continue
                 members = await r.json()
         except Exception:
             continue
-        for m in members:
-            u = m.get("user", {})
-            if u.get("username", "").lower() == username.lower():
-                return await discord_profile_full(session, u.get("id"), stream)
+        if not isinstance(members, list):
+            continue
+        for member in members:
+            user = member.get("user", {})
+            if user.get("username", "").lower() == username.lower():
+                return await discord_profile_full(
+                    session, user.get("id"), stream)
     return []
-
 
 async def discord_id_full(session, user_id, stream):
     hits = await discord_profile_full(session, user_id, stream)
@@ -1412,45 +2786,78 @@ async def discord_id_full(session, user_id, stream):
     return hits
 
 
-async def github_full(session, username, stream):
-    hits = []
-    headers = {**HEADERS, "Accept": "application/vnd.github+json"}
-    try:
-        async with session.get(f"https://api.github.com/users/{username}",
-                               headers=headers, timeout=NORMAL) as r:
-            if r.status == 200:
-                d = await r.json()
-                bio = d.get("bio") or ""
-                parts = [f"{k}={d[k]}" for k in
-                         ("name", "company", "location", "blog", "email") if d.get(k)]
-                h = Hit("github", "enriched", d.get("login", username),
-                        detail="  ".join(parts) or bio,
-                        url=d.get("html_url", ""), confidence=95,
-                        extra={"bio": bio})
-                await stream.emit(h)
-                hits.append(h)
-    except Exception:
-        pass
-    return hits
+async def github_full(session, username, stream, limiter=None):
+    gh_headers = {**HEADERS, "Accept": "application/vnd.github+json"}
+    gh_token = os.environ.get("GITHUB_TOKEN")
+    if gh_token:
+        gh_headers["Authorization"] = f"Bearer {gh_token}"
+    data = await _json_page(
+        session, f"https://api.github.com/users/{quote(username, safe='')}",
+        headers=gh_headers, limiter=limiter)
+    if not isinstance(data, dict) or data.get("message"):
+        return []
+    login = data.get("login", username)
+    parts = []
+    for label, key in (("name", "name"), ("company", "company"),
+                       ("location", "location"), ("blog", "blog")):
+        if data.get(key):
+            parts.append(f"{label}={data[key]}")
+    for label, key in (("repos", "public_repos"), ("followers", "followers"),
+                       ("following", "following")):
+        if data.get(key) is not None:
+            parts.append(f"{label}={data[key]}")
+    if data.get("created_at"):
+        parts.append(f"joined={str(data['created_at'])[:10]}")
+    if data.get("email"):
+        parts.append(f"email={data['email']}")
+    extra = {k: data.get(k) for k in
+             ("id", "name", "company", "location", "blog", "email", "bio",
+              "public_repos", "followers", "following", "created_at",
+              "twitter_username", "avatar_url", "html_url")}
+    if data.get("avatar_url"):
+        extra["avatar"] = data["avatar_url"]
+    hit = Hit("github", "enriched", login,
+              detail="  ".join(parts) or "profile",
+              url=data.get("html_url", ""), confidence=95, extra=extra)
+    await stream.emit(hit)
+    return [hit]
 
 
-async def reddit_full(session, username, stream):
-    hits = []
-    try:
-        async with session.get(f"https://www.reddit.com/user/{username}/about.json",
-                               headers=HEADERS, timeout=NORMAL) as r:
-            if r.status == 200:
-                d = (await r.json()).get("data", {})
-                if d.get("name"):
-                    h = Hit("reddit", "enriched", d["name"],
-                            detail=f"karma={d.get('total_karma')}",
-                            url=f"https://reddit.com/user/{username}",
-                            confidence=90)
-                    await stream.emit(h)
-                    hits.append(h)
-    except Exception:
-        pass
-    return hits
+async def reddit_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session,
+        f"https://www.reddit.com/user/{quote(username, safe='')}/about.json",
+        limiter=limiter)
+    if not isinstance(data, dict):
+        return []
+    d = data.get("data") or {}
+    if not d.get("name"):
+        return []
+    parts = [f"karma={d.get('total_karma')}"]
+    if d.get("link_karma") is not None:
+        parts.append(f"link={d['link_karma']}")
+    if d.get("comment_karma") is not None:
+        parts.append(f"comment={d['comment_karma']}")
+    if d.get("created_utc"):
+        try:
+            joined = datetime.fromtimestamp(
+                float(d["created_utc"]), tz=timezone.utc).strftime("%Y-%m-%d")
+            parts.append(f"joined={joined}")
+        except (TypeError, ValueError, OSError):
+            pass
+    extra = {"id": d.get("id"), "karma": d.get("total_karma"),
+             "link_karma": d.get("link_karma"),
+             "comment_karma": d.get("comment_karma"),
+             "created_utc": d.get("created_utc"),
+             "icon_img": d.get("icon_img"), "subreddit": d.get("subreddit")}
+    avatar = str(d.get("icon_img") or "").split("?")[0]
+    if avatar.startswith("https://"):
+        extra["avatar"] = avatar
+    hit = Hit("reddit", "enriched", d["name"], detail="  ".join(parts),
+              url=f"https://reddit.com/user/{username}", confidence=90,
+              extra=extra)
+    await stream.emit(hit)
+    return [hit]
 
 
 async def mastodon_webfinger(session, username, stream):
@@ -1479,35 +2886,43 @@ async def mastodon_webfinger(session, username, stream):
     return hits
 
 
-async def bluesky(session, username, stream):
+async def bluesky(session, username, stream, limiter=None):
     handle = f"{username}.bsky.social"
-    try:
-        async with session.get(
-            "https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle",
-            params={"handle": handle}, headers=HEADERS, timeout=FAST) as r:
-            if r.status != 200:
-                return []
-            did = (await r.json()).get("did")
-            if not did:
-                return []
-    except Exception:
+    data = await _json_page(
+        session,
+        "https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle",
+        params={"handle": handle}, limiter=limiter, timeout=10)
+    if not isinstance(data, dict) or not data.get("did"):
         return []
-    try:
-        async with session.get(
-            "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile",
-            params={"actor": did}, headers=HEADERS, timeout=FAST) as r:
-            if r.status != 200:
-                return []
-            p = await r.json()
-    except Exception:
+    did = data["did"]
+    profile = await _json_page(
+        session,
+        "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile",
+        params={"actor": did}, limiter=limiter, timeout=10)
+    if not isinstance(profile, dict):
         return []
-    bio = p.get("description", "") or ""
-    h = Hit("bluesky", "profile:social", handle,
-            detail=bio or f"did={did}",
-            url=f"https://bsky.app/profile/{handle}",
-            confidence=95, extra={"bio": bio})
-    await stream.emit(h)
-    return [h]
+    bio = profile.get("description", "") or ""
+    parts = [f"bio={bio[:80]}"] if bio else []
+    for label, key in (("followers", "followersCount"),
+                       ("follows", "followsCount"), ("posts", "postsCount")):
+        if profile.get(key) is not None:
+            parts.append(f"{label}={profile[key]}")
+    if profile.get("createdAt"):
+        parts.append(f"joined={str(profile['createdAt'])[:10]}")
+    extra = {"did": did, "display_name": profile.get("displayName"),
+             "followers": profile.get("followersCount"),
+             "follows": profile.get("followsCount"),
+             "posts": profile.get("postsCount"),
+             "created_at": profile.get("createdAt"), "bio": bio}
+    avatar = profile.get("avatar")
+    if isinstance(avatar, str) and avatar.startswith("https://"):
+        extra["avatar"] = avatar
+    hit = Hit("bluesky", "profile:social", handle,
+              detail="  ".join(parts) or f"did={did}",
+              url=f"https://bsky.app/profile/{handle}",
+              confidence=95, extra=extra)
+    await stream.emit(hit)
+    return [hit]
 
 
 async def keybase_proofs(session, username, stream):
@@ -1636,196 +3051,960 @@ async def hudson_rock(session, email, stream):
     return hits
 
 
-async def ip_full(session, ip, stream):
+async def _json_page(session, url, *, headers=None, limiter=None,
+                     timeout=None, params=None):
+    page = await fetch_page(session, "GET", url, headers=headers or HEADERS,
+                            limiter=limiter, timeout=timeout, params=params)
+    if page.error or page.status != 200:
+        return None
+    try:
+        return json.loads(page.body)
+    except Exception:
+        return None
+
+
+async def gitlab_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session,
+        "https://gitlab.com/api/v4/users",
+        params={"username": username}, limiter=limiter)
+    if not isinstance(data, list) or not data:
+        return []
+    user = next((item for item in data
+                 if str(item.get("username", "")).lower() == username.lower()),
+                None)
+    if not user:
+        return []
+    parts = []
+    for label, key in (("name", "name"), ("bio", "bio"),
+                       ("location", "location"), ("company", "organization")):
+        if user.get(key):
+            parts.append(f"{label}={str(user[key])[:60]}")
+    if user.get("created_at"):
+        parts.append(f"joined={str(user['created_at'])[:10]}")
+    extra = {"id": user.get("id"), "name": user.get("name"),
+             "bio": user.get("bio"), "location": user.get("location"),
+             "organization": user.get("organization"),
+             "created_at": user.get("created_at"),
+             "avatar_url": user.get("avatar_url")}
+    if user.get("avatar_url"):
+        extra["avatar"] = user["avatar_url"]
+    hit = Hit("gitlab", "enriched", user.get("username", username),
+              detail="  ".join(parts) or "profile",
+              url=user.get("web_url", ""), confidence=92, extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+async def codeberg_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session, f"https://codeberg.org/api/v1/users/{quote(username, safe='')}",
+        limiter=limiter)
+    if not isinstance(data, dict) or not data.get("login"):
+        return []
+    parts = []
+    for label, key in (("name", "full_name"), ("email", "email"),
+                       ("location", "location"), ("website", "website")):
+        if data.get(key):
+            parts.append(f"{label}={str(data[key])[:60]}")
+    if data.get("created"):
+        parts.append(f"joined={str(data['created'])[:10]}")
+    extra = {"id": data.get("id"), "full_name": data.get("full_name"),
+             "bio": data.get("description"), "location": data.get("location"),
+             "website": data.get("website"), "email": data.get("email"),
+             "avatar_url": data.get("avatar_url"),
+             "created": data.get("created")}
+    if data.get("avatar_url"):
+        extra["avatar"] = data["avatar_url"]
+    hit = Hit("codeberg", "enriched", data["login"],
+              detail="  ".join(parts) or "profile",
+              url=f"https://codeberg.org/{username}", confidence=92,
+              extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+async def hackernews_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session, f"https://hn.algolia.com/api/v1/users/{quote(username, safe='')}",
+        limiter=limiter)
+    if not isinstance(data, dict) or not data.get("username"):
+        return []
+    about = data.get("about") or ""
+    parts = [f"karma={data.get('karma', 0)}"]
+    if data.get("created_at"):
+        parts.append(f"joined={str(data['created_at'])[:10]}")
+    if data.get("submitted"):
+        parts.append(f"submitted={len(data['submitted'])}")
+    if about:
+        parts.append(f"about={about[:60]}")
+    hit = Hit("hackernews", "profile:social", data["username"],
+              detail="  ".join(parts), url=f"https://news.ycombinator.com/user?id={username}",
+              confidence=92, extra={"karma": data.get("karma"),
+                                    "created_at": data.get("created_at"),
+                                    "bio": about})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def stackexchange_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session, "https://api.stackexchange.com/2.3/users",
+        params={"inname": username, "site": "stackoverflow",
+                "pagesize": 10, "order": "desc", "sort": "reputation"},
+        limiter=limiter)
+    if not isinstance(data, dict):
+        return []
+    user = next((item for item in data.get("items") or []
+                 if str(item.get("display_name", "")).lower() == username.lower()),
+                None)
+    if not user:
+        return []
+    parts = [f"rep={user.get('reputation', 0)}"]
+    for label, key in (("badges", "badge_counts"), ("location", "location"),
+                       ("website", "website_url")):
+        if user.get(key):
+            parts.append(f"{label}={user[key]}")
+    if user.get("creation_date"):
+        try:
+            joined = datetime.fromtimestamp(
+                float(user["creation_date"]), tz=timezone.utc).strftime("%Y-%m-%d")
+            parts.append(f"joined={joined}")
+        except (TypeError, ValueError, OSError):
+            pass
+    extra = {"id": user.get("user_id"),
+             "reputation": user.get("reputation"),
+             "badges": user.get("badge_counts"),
+             "created": user.get("creation_date"),
+             "avatar_url": user.get("profile_image")}
+    if user.get("profile_image"):
+        extra["avatar"] = user["profile_image"]
+    hit = Hit("stackoverflow", "profile:code", user.get("display_name", username),
+              detail="  ".join(parts), url=user.get("link", ""),
+              confidence=90, extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+async def lichess_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session, f"https://lichess.org/api/user/{quote(username, safe='')}",
+        limiter=limiter)
+    if not isinstance(data, dict) or not data.get("username"):
+        return []
+    profile = data.get("profile") or {}
+    parts = []
+    if data.get("title"):
+        parts.append(f"title={data['title']}")
+    if data.get("createdAt"):
+        parts.append(f"joined={str(data['createdAt'])[:10]}")
+    for key in ("blitz", "rapid", "classical"):
+        perf = (data.get("perfs") or {}).get(key) or {}
+        if perf.get("rating"):
+            parts.append(f"{key}={perf['rating']}")
+    if profile.get("bio"):
+        parts.append(f"bio={str(profile['bio'])[:60]}")
+    hit = Hit("lichess", "profile:gaming", data["username"],
+              detail="  ".join(parts) or "profile",
+              url=f"https://lichess.org/@/{username}", confidence=90,
+              extra={"created": data.get("createdAt"),
+                     "seen": data.get("seenAt"),
+                     "bio": profile.get("bio"),
+                     "country": profile.get("country")})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def chesscom_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session, f"https://api.chess.com/pub/player/{quote(username.lower(), safe='')}",
+        limiter=limiter)
+    if not isinstance(data, dict) or not data.get("username"):
+        return []
+    parts = []
+    for label, key in (("name", "name"), ("followers", "followers"),
+                       ("country", "country")):
+        if data.get(key):
+            parts.append(f"{label}={data[key]}")
+    if data.get("joined"):
+        try:
+            joined = datetime.fromtimestamp(
+                float(data["joined"]), tz=timezone.utc).strftime("%Y-%m-%d")
+            parts.append(f"joined={joined}")
+        except (TypeError, ValueError, OSError):
+            pass
+    extra = {"player_id": data.get("player_id"), "name": data.get("name"),
+             "followers": data.get("followers"),
+             "country": data.get("country"), "joined": data.get("joined"),
+             "avatar_url": data.get("avatar")}
+    if data.get("avatar"):
+        extra["avatar"] = data["avatar"]
+    hit = Hit("chesscom", "profile:gaming", data["username"],
+              detail="  ".join(parts) or "profile",
+              url=data.get("url", ""), confidence=88, extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+async def steam_vanity(session, username, stream, limiter=None):
+    page = await fetch_page(
+        session, "GET",
+        f"https://steamcommunity.com/id/{quote(username, safe='')}/?xml=1",
+        limiter=limiter, timeout=15)
+    if page.error or page.status != 200:
+        return []
+    match = re.search(r"<steamID64>(\d+)</steamID64>", page.body)
+    if not match:
+        return []
+    return await steam_lookup(session, match.group(1), stream)
+
+
+async def roblox_username(session, username, stream, limiter=None):
+    page = await fetch_page(
+        session, "POST", "https://users.roblox.com/v1/usernames/users",
+        headers={**HEADERS, "Content-Type": "application/json"},
+        json_body={"usernames": [username], "excludeBannedUsers": False},
+        limiter=limiter)
+    if page.error or page.status != 200:
+        return []
+    try:
+        data = json.loads(page.body)
+    except Exception:
+        return []
+    items = data.get("data") if isinstance(data, dict) else None
+    if not items:
+        return []
+    user = items[0]
+    user_id = user.get("id")
+    if not user_id:
+        return []
+    return await roblox_lookup(session, str(user_id), stream)
+
+
+async def avatar_correlation(session, hits, stream, limiter=None):
+    candidates = []
+    seen = set()
+    for hit in hits:
+        url = (hit.extra or {}).get("avatar")
+        if isinstance(url, str) and url.startswith("https://") and url not in seen:
+            seen.add(url)
+            candidates.append((hit, url))
+    groups: Dict[str, List[str]] = {}
+    for hit, url in candidates[:6]:
+        digest, size = await fetch_image_hash(session, url, limiter)
+        if not digest:
+            continue
+        hit.extra["avatar_hash"] = digest
+        hit.extra["avatar_size"] = size
+        groups.setdefault(digest, []).append(hit.source)
+    out = []
+    for digest, sources in groups.items():
+        unique = sorted(set(sources))
+        if len(unique) < 2:
+            continue
+        hit = Hit("correlation", "avatar",
+                  f"{len(unique)} sources share an avatar",
+                  detail=", ".join(unique), confidence=92,
+                  extra={"sha256": digest, "sources": unique})
+        await stream.emit(hit)
+        out.append(hit)
+    return out
+
+
+def parse_dns(data: dict) -> Dict[str, List[str]]:
+    names = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 15: "MX", 16: "TXT",
+             28: "AAAA"}
+    out: Dict[str, List[str]] = {}
+    if not isinstance(data, dict):
+        return out
+    for answer in data.get("Answer") or []:
+        if not isinstance(answer, dict):
+            continue
+        try:
+            rtype = int(answer.get("type", 0))
+        except (TypeError, ValueError):
+            continue
+        value = str(answer.get("data", "")).strip()
+        if not value:
+            continue
+        key = names.get(rtype, str(rtype))
+        out.setdefault(key, []).append(value)
+    return out
+
+
+async def doh_query(session, name, rtype, limiter=None):
+    page = await fetch_page(
+        session, "GET", "https://cloudflare-dns.com/dns-query",
+        params={"name": name, "type": rtype},
+        headers={**HEADERS, "Accept": "application/dns-json"},
+        limiter=limiter, timeout=10)
+    if page.error or page.status != 200:
+        return []
+    try:
+        data = json.loads(page.body)
+    except Exception:
+        return []
+    return parse_dns(data).get(rtype, [])
+
+
+async def dns_full(session, domain, stream, limiter=None):
+    types = ("A", "AAAA", "MX", "NS", "TXT")
+    results = await asyncio.gather(
+        *(doh_query(session, domain, rtype, limiter) for rtype in types),
+        return_exceptions=True)
+    records = {}
+    for rtype, values in zip(types, results):
+        if isinstance(values, list) and values:
+            records[rtype] = values[:5]
+    if not records:
+        return []
+    parts = []
+    for rtype in types:
+        values = records.get(rtype)
+        if values:
+            parts.append(f"{rtype}={', '.join(values[:2])}")
+    hit = Hit("dns", "domain", domain, detail="  ".join(parts)[:160],
+              confidence=90, extra=records)
+    await stream.emit(hit)
+    return [hit]
+
+
+def parse_rdap(data: dict) -> dict:
+    out = {"registrar": "", "created": "", "expires": "", "updated": "",
+           "status": [], "nameservers": []}
+    if not isinstance(data, dict):
+        return out
+    event_keys = {"registration": "created", "expiration": "expires",
+                  "last changed": "updated",
+                  "last update of rdap database": "updated"}
+    for event in data.get("events") or []:
+        if not isinstance(event, dict):
+            continue
+        action = str(event.get("eventAction", "")).lower()
+        key = event_keys.get(action, action)
+        value = str(event.get("eventDate", ""))
+        if key in out and value:
+            out[key] = value
+    for entity in data.get("entities") or []:
+        if not isinstance(entity, dict):
+            continue
+        if "registrar" not in (entity.get("roles") or []):
+            continue
+        vcard = entity.get("vcardArray") or []
+        if isinstance(vcard, list) and len(vcard) > 1 \
+                and isinstance(vcard[1], list):
+            for item in vcard[1]:
+                if isinstance(item, list) and len(item) >= 4 and item[0] == "fn":
+                    out["registrar"] = str(item[3])
+                    break
+    out["status"] = [str(s) for s in data.get("status") or []]
+    for nameserver in data.get("nameservers") or []:
+        if isinstance(nameserver, dict) and nameserver.get("ldhName"):
+            out["nameservers"].append(str(nameserver["ldhName"]).lower())
+    return out
+
+
+async def rdap_lookup(session, domain, stream, limiter=None):
+    page = await fetch_page(
+        session, "GET", f"https://rdap.org/domain/{quote(domain, safe='')}",
+        headers={**HEADERS, "Accept": "application/rdap+json"},
+        limiter=limiter, timeout=15)
+    if page.error or page.status != 200:
+        return []
+    try:
+        data = json.loads(page.body)
+    except Exception:
+        return []
+    info = parse_rdap(data)
+    if not any((info["registrar"], info["created"], info["nameservers"])):
+        return []
+    parts = []
+    if info["registrar"]:
+        parts.append(f"registrar={info['registrar']}")
+    if info["created"]:
+        parts.append(f"created={info['created'][:10]}")
+    if info["expires"]:
+        parts.append(f"expires={info['expires'][:10]}")
+    if info["nameservers"]:
+        parts.append(f"ns={', '.join(info['nameservers'][:3])}")
+    hit = Hit("rdap", "domain", domain, detail="  ".join(parts)[:180],
+              confidence=90, extra=info)
+    await stream.emit(hit)
+    return [hit]
+
+
+async def gravatar_check(session, email, stream, limiter=None):
+    digest = hashlib.md5(email.strip().lower().encode("utf-8")).hexdigest()
+    page = await fetch_page(
+        session, "HEAD", f"https://www.gravatar.com/avatar/{digest}",
+        params={"d": "404", "s": "64"}, limiter=limiter, timeout=10,
+        use_cache=False)
+    if page.error or page.status != 200:
+        return []
+    hit = Hit("gravatar", "avatar", email, detail=f"hash={digest[:16]}",
+              url=f"https://gravatar.com/{digest}", confidence=85,
+              extra={"md5": digest})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def email_full(session, email, stream, limiter=None):
+    domain = email.rsplit("@", 1)[-1]
     hits = []
-    try:
-        async with session.get(f"http://ip-api.com/json/{ip}",
-                               params={"fields": "status,country,regionName,city,isp,org,as"},
-                               headers=HEADERS, timeout=FAST) as r:
-            if r.status == 200:
-                d = await r.json()
-                if d.get("status") == "success":
-                    h = Hit("ip-api", "ip", ip,
-                            detail=f"{d.get('city')}, {d.get('country')}  isp={d.get('isp')}",
-                            confidence=90)
-                    await stream.emit(h)
-                    hits.append(h)
-    except Exception:
-        pass
-    try:
-        async with session.get(f"https://internetdb.shodan.io/{ip}",
-                               headers=HEADERS, timeout=FAST) as r:
-            if r.status == 200:
-                d = await r.json()
-                h = Hit("shodan", "ip", ip,
-                        detail=f"ports={d.get('ports', [])}  vulns={d.get('vulns', [])}",
-                        confidence=85)
-                await stream.emit(h)
-                hits.append(h)
-    except Exception:
-        pass
+    mx = await doh_query(session, domain, "MX", limiter)
+    if mx:
+        hit = Hit("dns", "email", domain, detail=f"MX={', '.join(mx[:3])}",
+                  confidence=85, extra={"mx": mx})
+        await stream.emit(hit)
+        hits.append(hit)
+    hits.extend(await gravatar_check(session, email, stream, limiter))
     return hits
 
 
-async def auto_pivot(session, hits, stream):
-    pivot_hits = []
-    seen_emails = set()
-    seen_ips = set()
-    for h in hits:
-        text = f"{h.detail} {h.title} {(h.extra or {}).get('bio', '')}"
-        for m in EMAIL_RE.finditer(text):
-            email = m.group(0).lower()
-            if email in seen_emails or "noreply" in email:
-                continue
-            seen_emails.add(email)
-            print(f"\n  {c('33', '⟳ pivot email=' + email)}")
-            stream.phase = "pivot:email"
-            sub = await asyncio.gather(
+async def domain_full(session, domain, stream, limiter=None):
+    hits = []
+    results = await asyncio.gather(
+        dns_full(session, domain, stream, limiter),
+        rdap_lookup(session, domain, stream, limiter),
+        return_exceptions=True)
+    for result in results:
+        if isinstance(result, list):
+            hits.extend(result)
+    page = await fetch_page(
+        session, "GET",
+        f"https://crt.sh/?q=%25.{quote(domain, safe='')}&output=json",
+        limiter=limiter, timeout=40)
+    if page.status == 200:
+        try:
+            data = json.loads(page.body)
+        except Exception:
+            data = []
+        seen = set()
+        if isinstance(data, list):
+            for cert in data[:60]:
+                if not isinstance(cert, dict):
+                    continue
+                for name in (cert.get("name_value", "") or "").split("\n"):
+                    name = name.strip().lower()
+                    if not name or name in seen or "*" in name:
+                        continue
+                    seen.add(name)
+                    hit = Hit("crt.sh", "cert", name, url=f"https://{name}",
+                              confidence=80)
+                    await stream.emit(hit)
+                    hits.append(hit)
+    return hits
+
+
+async def ip_full(session, ip, stream, limiter=None):
+    hits = []
+
+    page = await fetch_page(session, "GET",
+                            f"https://ipwho.is/{quote(ip, safe='')}",
+                            limiter=limiter, timeout=10)
+    if page.status == 200:
+        try:
+            data = json.loads(page.body)
+        except Exception:
+            data = None
+        if isinstance(data, dict) and data.get("success"):
+            conn = data.get("connection") or {}
+            detail = (f"{data.get('city')}, {data.get('country')}  "
+                      f"isp={conn.get('isp') or data.get('connection', {}).get('isp', '?')}"
+                      f"  asn={conn.get('asn', '?')}")
+            hit = Hit("ipwhois", "ip", ip, detail=detail, confidence=90,
+                      extra={"country": data.get("country"),
+                             "city": data.get("city"),
+                             "isp": conn.get("isp"),
+                             "org": conn.get("org"),
+                             "asn": conn.get("asn")})
+            await stream.emit(hit)
+            hits.append(hit)
+
+    if not hits:
+        page = await fetch_page(
+            session, "GET", f"http://ip-api.com/json/{quote(ip, safe='')}",
+            limiter=limiter, timeout=10)
+        if page.status == 200:
+            try:
+                data = json.loads(page.body)
+            except Exception:
+                data = None
+            if isinstance(data, dict) and data.get("status") == "success":
+                detail = (f"{data.get('city')}, {data.get('country')}  "
+                          f"isp={data.get('isp')}")
+                hit = Hit("ip-api", "ip", ip, detail=detail, confidence=85,
+                          extra={"country": data.get("country"),
+                                 "city": data.get("city"),
+                                 "isp": data.get("isp"),
+                                 "org": data.get("org")})
+                await stream.emit(hit)
+                hits.append(hit)
+
+    page = await fetch_page(session, "GET",
+                            f"https://internetdb.shodan.io/{quote(ip, safe='')}",
+                            limiter=limiter, timeout=10)
+    if page.status == 200:
+        try:
+            data = json.loads(page.body)
+        except Exception:
+            data = None
+        if isinstance(data, dict) and (data.get("ports") or data.get("vulns")):
+            hit = Hit("shodan", "ip", ip,
+                      detail=f"ports={data.get('ports', [])}  "
+                             f"vulns={data.get('vulns', [])}",
+                      confidence=85,
+                      extra={"ports": data.get("ports"),
+                             "vulns": data.get("vulns"),
+                             "hostnames": data.get("hostnames")})
+            await stream.emit(hit)
+            hits.append(hit)
+    return hits
+
+
+async def auto_pivot(session, hits, stream, limiter=None):
+    emails: List[str] = []
+    ips: List[str] = []
+    for hit in hits:
+        text = " ".join((
+            hit.detail or "", hit.title or "",
+            str((hit.extra or {}).get("bio", "")),
+        ))
+        for email in extract_emails(text):
+            if email not in emails:
+                emails.append(email)
+        for ip in extract_ips(text):
+            if ip not in ips:
+                ips.append(ip)
+
+    if not emails and not ips:
+        return []
+
+    pivot_hits: List[Hit] = []
+    pivot_sem = asyncio.Semaphore(4)
+
+    async def email_job(email: str):
+        async with pivot_sem:
+            return await asyncio.gather(
                 xposedornot(session, email, stream),
                 leakcheck(session, email, stream),
                 hudson_rock(session, email, stream),
                 return_exceptions=True)
-            for r in sub:
-                if isinstance(r, list):
-                    pivot_hits.extend(r)
-        for m in IP_RE.finditer(text):
-            ip = m.group(0)
-            try:
-                if not all(0 <= int(p) <= 255 for p in ip.split(".")):
-                    continue
-            except ValueError:
-                continue
-            if ip in seen_ips:
-                continue
-            seen_ips.add(ip)
-            stream.phase = "pivot:ip"
-            sub = await ip_full(session, ip, stream)
-            pivot_hits.extend(sub)
+
+    for email in emails[:20]:
+        if not CFG.quiet:
+            print(f"\n  {c('33', '⟳ pivot email=' + email)}", file=sys.stderr)
+        stream.phase = "pivot:email"
+        results = await email_job(email)
+        for result in results:
+            if isinstance(result, list):
+                pivot_hits.extend(result)
+
+    for ip in ips[:20]:
+        stream.phase = "pivot:ip"
+        pivot_hits.extend(await ip_full(session, ip, stream, limiter))
+
     return pivot_hits
 
-
-async def run_case(target, target_type, top=0, full=False, no_bundle=False):
-    connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
+async def run_case(target, target_type, top=0, full=False, no_bundle=False,
+                   conn=None, previous=None):
     case = Case(
-        case_id=hashlib.md5(f"{target}{time.time()}".encode()).hexdigest()[:8],
-        target=target, target_type=target_type,
-        created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        case_id=secrets.token_hex(5),
+        target=target,
+        target_type=target_type,
+        created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    )
     stream = Stream()
+    if previous is not None:
+        stream.previous_target = previous.target
+    limiter = HostLimiter(CFG.per_host, CFG.rate)
     spin = stream.start()
-    hits = []
+    hits: List[Hit] = []
+    stats = load_site_stats(conn) if conn is not None else {}
+    only = None
+    if conn is not None and CFG.only_failed:
+        only = load_failed_sites(conn, target)
+        if only is not None and not only:
+            print("  only-failed: no failed sites in the last case",
+                  file=sys.stderr)
+
     try:
-        async with aiohttp.ClientSession(headers=HEADERS, connector=connector) as session:
-            sem = asyncio.Semaphore(20)
+        connector = aiohttp.TCPConnector(
+            limit=max(16, CFG.concurrency * 2),
+            ttl_dns_cache=300,
+            enable_cleanup_closed=True,
+        )
+        session_timeout = aiohttp.ClientTimeout(
+            total=max(30.0, CFG.timeout * 3))
+        async with aiohttp.ClientSession(
+                connector=connector, headers=HEADERS,
+                timeout=session_timeout) as session:
+            sem = asyncio.Semaphore(max(1, CFG.concurrency))
+
             if target_type == "username":
-                stream.phase = "grid"
+                stream.phase = "username"
                 tasks = [
-                    username_grid(session, target, sem, stream, full, no_bundle, top),
-                    github_full(session, target, stream),
-                    reddit_full(session, target, stream),
-                    mastodon_webfinger(session, target, stream),
-                    bluesky(session, target, stream),
-                    keybase_proofs(session, target, stream),
-                    youtube_about(session, target, stream),
-                    wayback_username(session, target, stream),
+                    username_grid(session, target, sem, stream, limiter,
+                                  full, no_bundle, top, stats, only),
                 ]
-                if DISCORD_USER_TOKEN:
-                    tasks.append(discord_username_search(session, target, stream))
+                if not CFG.fast and not CFG.offline:
+                    tasks.extend([
+                        github_full(session, target, stream, limiter),
+                        gitlab_full(session, target, stream, limiter),
+                        codeberg_full(session, target, stream, limiter),
+                        hackernews_full(session, target, stream, limiter),
+                        stackexchange_full(session, target, stream, limiter),
+                        lichess_full(session, target, stream, limiter),
+                        chesscom_full(session, target, stream, limiter),
+                        steam_vanity(session, target, stream, limiter),
+                        roblox_username(session, target, stream, limiter),
+                        reddit_full(session, target, stream, limiter),
+                        mastodon_webfinger(session, target, stream),
+                        bluesky(session, target, stream, limiter),
+                        keybase_proofs(session, target, stream),
+                        youtube_about(session, target, stream),
+                        wayback_username(session, target, stream),
+                    ])
+                    if discord_token():
+                        tasks.append(discord_username_search(
+                            session, target, stream))
                 results = await asyncio.gather(*tasks, return_exceptions=True)
-                for r in results:
-                    if isinstance(r, list):
-                        hits.extend(r)
-                pivot_hits = await auto_pivot(session, hits, stream)
-                hits.extend(pivot_hits)
+                for result in results:
+                    if isinstance(result, list):
+                        hits.extend(
+                            item for item in result if isinstance(item, Hit))
+                    elif isinstance(result, BaseException):
+                        if isinstance(result, asyncio.CancelledError):
+                            raise result
+                        stream.reject_reasons["task-error"] = \
+                            stream.reject_reasons.get("task-error", 0) + 1
+                if CFG.variants > 0:
+                    limit = min(CFG.top or 60, 200)
+                    for variant in generate_variants(target, CFG.variants):
+                        stream.phase = f"variant:{variant}"
+                        if not CFG.quiet:
+                            print(f"\n  {c('36', 'alias')} {variant} "
+                                  f"(top {limit})", file=sys.stderr)
+                        variant_hits = await username_grid(
+                            session, variant, sem, stream, limiter, full,
+                            no_bundle, limit, stats, None)
+                        for hit in variant_hits:
+                            hit.extra["variant"] = variant
+                        hits.extend(variant_hits)
+                if not CFG.fast:
+                    hits = dedupe_hits(hits)
+                    hits.extend(await avatar_correlation(
+                        session, hits, stream, limiter))
+                    if hits:
+                        stream.phase = "pivot"
+                        hits.extend(await auto_pivot(
+                            session, hits, stream, limiter))
+
             elif target_type == "email":
-                stream.phase = "breach"
-                results = await asyncio.gather(
-                    xposedornot(session, target, stream),
-                    leakcheck(session, target, stream),
-                    hudson_rock(session, target, stream),
-                    return_exceptions=True)
-                for r in results:
-                    if isinstance(r, list):
-                        hits.extend(r)
+                if not CFG.offline:
+                    stream.phase = "breach"
+                    results = await asyncio.gather(
+                        xposedornot(session, target, stream),
+                        leakcheck(session, target, stream),
+                        hudson_rock(session, target, stream),
+                        email_full(session, target, stream, limiter),
+                        return_exceptions=True)
+                    for result in results:
+                        if isinstance(result, list):
+                            hits.extend(result)
+
             elif target_type == "discord_id":
-                stream.phase = "discord"
-                hits.extend(await discord_id_full(session, target, stream))
+                if not CFG.offline:
+                    stream.phase = "discord"
+                    hits.extend(await discord_id_full(
+                        session, target, stream))
+
             elif target_type == "ip":
-                stream.phase = "ip"
-                hits.extend(await ip_full(session, target, stream))
+                if not CFG.offline:
+                    stream.phase = "ip"
+                    hits.extend(await ip_full(
+                        session, target, stream, limiter))
+
             elif target_type == "domain":
-                stream.phase = "domain"
-                try:
-                    async with session.get(
-                        f"https://crt.sh/?q=%25.{target}&output=json",
-                        headers=HEADERS, timeout=SLOW) as r:
-                        if r.status == 200:
-                            data = await r.json()
-                            seen = set()
-                            for cert in data[:40]:
-                                for name in (cert.get("name_value", "") or "").split("\n")[:2]:
-                                    name = name.strip().lower()
-                                    if not name or name in seen or "*" in name:
-                                        continue
-                                    seen.add(name)
-                                    h = Hit("crt.sh", "cert", name,
-                                            url=f"https://{name}", confidence=80)
-                                    await stream.emit(h)
-                                    hits.append(h)
-                except Exception:
-                    pass
+                if not CFG.offline:
+                    stream.phase = "domain"
+                    hits.extend(await domain_full(
+                        session, target, stream, limiter))
+
     finally:
         await stream.stop()
-        await spin
-    case.hits = hits
+        try:
+            await spin
+        except Exception:
+            pass
+
+    stream.duration = time.monotonic() - stream.started
+    case.hits = sort_hits(dedupe_hits(hits))
+    case.site_results = dict(stream.site_results)
     build_graph(case)
+    case.clusters = build_clusters(case)
+    if previous is not None:
+        stream.diff_new, stream.diff_gone = diff_hits(previous.hits, case.hits)
+        stream.changes = field_changes(previous.hits, case.hits)
     return case, stream
 
 
-def build_graph(case):
-    entities = {}
-    graph = {}
-    def add(etype, value, source):
+def dedupe_hits(hits: Iterable[Hit]) -> List[Hit]:
+    seen = set()
+    out: List[Hit] = []
+    for hit in hits:
+        key = (hit.source, hit.kind, hit.title, hit.url)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(hit)
+    return out
+
+
+def sort_hits(hits: Iterable[Hit]) -> List[Hit]:
+    return sorted(hits, key=lambda h: (-h.confidence, h.source, h.title.lower()))
+
+
+def generate_variants(username: str, limit: int = 6) -> List[str]:
+    """Bounded, predictable alias list: separators, prefixes and suffixes."""
+    base = (username or "").strip()
+    if not base or limit <= 0:
+        return []
+    parts = [part for part in re.split(r"[._-]+", base) if part]
+    candidates: List[str] = []
+    if len(parts) > 1:
+        for sep in (".", "_", "-"):
+            candidates.append(sep.join(parts))
+        candidates.append("".join(parts))
+    for sep in ("_", ".", "-"):
+        candidates.append(base + sep)
+    for prefix in ("the", "real", "its"):
+        candidates.extend((prefix + base, prefix + "_" + base))
+    for suffix in ("official", "real", "hq", "x"):
+        candidates.append(base + suffix)
+    out: List[str] = []
+    low = base.lower()
+    for candidate in candidates:
+        if candidate.lower() == low:
+            continue
+        if not USERNAME_RE.match(candidate):
+            continue
+        if candidate not in out:
+            out.append(candidate)
+    return out[:limit]
+
+
+def _cluster_tokens(text: str) -> set:
+    stop = {"the", "and", "for", "with", "from", "this", "that", "you",
+            "your", "are", "was", "have", "has", "not", "all", "but",
+            "can", "out", "get", "one", "who", "his", "her", "its",
+            "about", "into", "just", "more", "some", "their", "them"}
+    words = re.findall(r"[a-z0-9]+", (text or "").lower())
+    return {word for word in words if len(word) > 2 and word not in stop}
+
+
+def _jaccard(left: set, right: set) -> float:
+    if not left or not right:
+        return 0.0
+    return len(left & right) / len(left | right)
+
+
+def _hit_display_name(hit: Hit) -> str:
+    """A real display name from enrichment, never the queried handle."""
+    extra = hit.extra or {}
+    for key in ("display_name", "name", "full_name"):
+        value = extra.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _hit_bio(hit: Hit) -> str:
+    extra = hit.extra or {}
+    bio = extra.get("bio")
+    if isinstance(bio, str) and bio.strip():
+        return bio.strip()
+    detail = (hit.detail or "").strip()
+    if detail.lower() in ("profile exists", "presence match"):
+        return ""
+    return detail
+
+
+def _hit_emails(hit: Hit) -> set:
+    extra = hit.extra or {}
+    found = set()
+    email = extra.get("email")
+    if isinstance(email, str):
+        found.update(extract_emails(email))
+    found.update(extract_emails(_hit_bio(hit)))
+    return found
+
+
+def build_clusters(case: Case) -> List[dict]:
+    """Group hits that share a name, bio, email or avatar hash."""
+    rows = []
+    for hit in case.hits:
+        if not (hit.kind.startswith("profile") or (hit.extra or {})):
+            continue
+        name = _hit_display_name(hit)
+        if name.lower() == (case.target or "").lower():
+            name = ""
+        rows.append({
+            "hit": hit,
+            "name": " ".join(name.lower().split()),
+            "tokens": _cluster_tokens(_hit_bio(hit)),
+            "emails": _hit_emails(hit),
+            "avatar": str((hit.extra or {}).get("avatar_hash") or ""),
+        })
+    rows = rows[:600]
+    if len(rows) < 2:
+        return []
+
+    parent = list(range(len(rows)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        a, b = find(left), find(right)
+        if a != b:
+            parent[b] = a
+
+    edges: Dict[Tuple[int, int], List[str]] = {}
+    for i in range(len(rows)):
+        for j in range(i + 1, len(rows)):
+            why: List[str] = []
+            if rows[i]["avatar"] and rows[i]["avatar"] == rows[j]["avatar"]:
+                why.append("same avatar")
+            if rows[i]["emails"] & rows[j]["emails"]:
+                why.append("shared email")
+            if (rows[i]["name"] and rows[i]["name"] == rows[j]["name"]
+                    and len(rows[i]["name"]) >= 3):
+                why.append("same display name")
+            if (len(rows[i]["tokens"]) >= 4 and len(rows[j]["tokens"]) >= 4
+                    and _jaccard(rows[i]["tokens"], rows[j]["tokens"]) >= 0.6):
+                why.append("similar bio")
+            if why:
+                union(i, j)
+                edges[(i, j)] = why
+
+    groups: Dict[int, List[int]] = {}
+    for index in range(len(rows)):
+        groups.setdefault(find(index), []).append(index)
+
+    clusters: List[dict] = []
+    for indexes in groups.values():
+        if len(indexes) < 2:
+            continue
+        reasons = set()
+        for (i, j), why in edges.items():
+            if i in indexes and j in indexes:
+                reasons.update(why)
+        members = [rows[i]["hit"] for i in indexes]
+        if len({hit.source for hit in members}) < 2:
+            continue
+        members.sort(key=lambda hit: (-hit.confidence, hit.source))
+        label = next((_hit_display_name(rows[i]["hit"]) for i in indexes
+                      if _hit_display_name(rows[i]["hit"])), case.target)
+        score = min(97, 45 + 12 * len(reasons) + 5 * (len(members) - 2))
+        clusters.append({
+            "label": label,
+            "score": score,
+            "sources": sorted({hit.source for hit in members}),
+            "evidence": sorted(reasons),
+            "members": [{"source": hit.source, "title": hit.title,
+                         "url": hit.url, "confidence": hit.confidence}
+                        for hit in members],
+        })
+    clusters.sort(key=lambda item: (-item["score"], item["label"]))
+    return clusters
+
+
+def build_graph(case: Case) -> None:
+    entities: Dict[str, Entity] = {}
+    graph: Dict[str, List[str]] = {}
+    root = f"{case.target_type}:{case.target}"
+
+    def add(etype: str, value: str, source: str) -> str:
         key = f"{etype}:{value}"
-        if key not in entities:
-            entities[key] = Entity(etype, value, datetime.now().isoformat())
-        if source not in entities[key].sources:
-            entities[key].sources.append(source)
+        entity = entities.get(key)
+        if entity is None:
+            entity = Entity(etype, value, datetime.now().isoformat())
+            entities[key] = entity
+        if source and source not in entity.sources:
+            entity.sources.append(source)
         graph.setdefault(key, [])
+        return key
+
     add(case.target_type, case.target, "target")
-    for h in case.hits:
-        hkey = f"hit:{h.source}:{h.title}"
-        add("hit", f"{h.source}:{h.title}", h.source)
-        graph[f"{case.target_type}:{case.target}"].append(hkey)
-        graph.setdefault(hkey, [f"{case.target_type}:{case.target}"])
+    for hit in case.hits:
+        hkey = add("hit", f"{hit.source}:{hit.title}", hit.source)
+        if hkey not in graph[root] and hkey != root:
+            graph[root].append(hkey)
+        if root not in graph[hkey]:
+            graph[hkey].append(root)
+        text = " ".join((hit.title, hit.detail,
+                         str((hit.extra or {}).get("bio", ""))))
+        email = (hit.extra or {}).get("email")
+        found_emails = [email] if isinstance(email, str) and email else []
+        found_emails.extend(extract_emails(text))
+        for mail in found_emails[:3]:
+            ekey = add("email", mail, hit.source)
+            if ekey not in graph[hkey]:
+                graph[hkey].append(ekey)
+            if hkey not in graph[ekey]:
+                graph[ekey].append(hkey)
+        for ip in extract_ips(text)[:3]:
+            ikey = add("ip", ip, hit.source)
+            if ikey not in graph[hkey]:
+                graph[hkey].append(ikey)
+            if hkey not in graph[ikey]:
+                graph[ikey].append(hkey)
+        avatar = (hit.extra or {}).get("avatar_hash")
+        if isinstance(avatar, str) and avatar:
+            akey = add("avatar", avatar[:16], hit.source)
+            if akey not in graph[hkey]:
+                graph[hkey].append(akey)
+            if hkey not in graph[akey]:
+                graph[akey].append(hkey)
+
     case.entities = entities
     case.graph = graph
 
 
-def render_board(case):
-    os.system("clear" if os.name != "nt" else "cls")
-    for line in BANNER:
-        print(c("36", line))
+def render_board(case: Case) -> None:
+    clear_screen()
+    if not CFG.no_banner:
+        for line in BANNER:
+            print(c("36", line))
     print()
     print(f"  CASE:   {c('36', case.case_id)}")
     print(f"  TARGET: {case.target}  ({case.target_type})")
     print(f"  HITS:   {len(case.hits)}   PINS: {len(case.pins)}\n")
-    groups = {}
-    for i, h in enumerate(case.hits):
-        groups.setdefault(h.source, []).append((i, h))
-    for src in sorted(groups):
-        print(f"  {c('36', '[' + src.upper() + ']')}")
-        for idx, h in groups[src][:15]:
-            pin = c("33", "📌") if idx in case.pins else "  "
-            conf = f" {c('90', 'conf=' + str(h.confidence))}" if h.confidence else ""
-            print(f"   {pin} [{idx}] {h.kind:<14} {h.title[:55]}{conf}")
-            if h.detail:
-                print(f"        {c('90', h.detail[:100])}")
-            if h.url:
-                print(f"        {c('34', h.url)}")
+
+    ordered = sort_hits(case.hits)
+    groups: Dict[str, List[Tuple[int, Hit]]] = {}
+    index = {id(h): i for i, h in enumerate(case.hits)}
+    for hit in ordered:
+        groups.setdefault(hit.source, []).append((index[id(hit)], hit))
+
+    for source in sorted(groups, key=lambda s: -max(h.confidence for _, h in groups[s])):
+        print(f"  {c('36', '[' + source.upper() + ']')}")
+        for idx, hit in groups[source][:15]:
+            pin = c("33", "*") if idx in case.pins else " "
+            conf = f" {c('90', 'conf=' + str(hit.confidence))}" if hit.confidence else ""
+            print(f"   {pin} [{idx:>3}] {hit.kind:<14} {hit.title[:55]}{conf}")
+            if hit.detail:
+                print(f"        {c('90', hit.detail[:100])}")
+            if hit.url:
+                print(f"        {c('34', hit.url)}")
         print()
 
 
-def pin_hit(case, idx):
+def pin_hit(case: Case, idx: int) -> None:
     if 0 <= idx < len(case.hits):
         if idx in case.pins:
             case.pins.remove(idx)
@@ -1833,143 +4012,1383 @@ def pin_hit(case, idx):
             case.pins.append(idx)
 
 
-def report(case, stream):
+def report(case: Case, stream: Optional[Stream]) -> None:
     print(f"\n{c('36', '═' * 66)}")
     print(f"  {c('1;36', 'REPORT')} — {case.target}")
     print(f"{c('36', '═' * 66)}\n")
+
     high = [h for h in case.hits if h.confidence >= 85]
     mid = [h for h in case.hits if 60 <= h.confidence < 85]
     low = [h for h in case.hits if h.confidence < 60]
     print(f"  {c('32', 'high (85+)')}: {len(high)}")
     print(f"  {c('33', 'medium (60-84)')}: {len(mid)}")
-    print(f"  {c('90', 'low (<60)')}: {len(low)}\n")
+    print(f"  {c('90', 'low (<60)')}: {len(low)}")
+
+    if stream:
+        checked = stream.scanned or stream.checked
+        print(f"  {c('90', f'sites checked: {checked}')}")
+        print(f"  {c('90', f'duration: {stream.duration:.1f}s')}")
+    if case.clusters:
+        print(f"  {c('90', f'identity clusters: {len(case.clusters)}')}")
+    print()
+
+    if case.clusters:
+        print(f"  {c('36', 'IDENTITY CLUSTERS')}")
+        for cluster in case.clusters[:6]:
+            members = cluster.get("members") or []
+            print(f"    {c('1', str(cluster.get('label', '?'))[:40])} "
+                  f"score {cluster.get('score', 0)}"
+                  f" · {len(members)} profiles")
+            if cluster.get("evidence"):
+                print(f"      {c('90', ', '.join(cluster['evidence']))}")
+            for member in members[:4]:
+                print(f"      · [{member['source']}] {str(member['title'])[:50]}")
+        print()
+
     if stream and stream.reject_reasons:
         print(f"  {c('36', 'REJECTED BY REASON')}")
-        for reason, count in sorted(stream.reject_reasons.items(), key=lambda x: -x[1]):
-            print(f"    {reason:<18}: {count}")
+        for reason, count in sorted(stream.reject_reasons.items(),
+                                    key=lambda x: -x[1])[:8]:
+            print(f"    {reason:<20}: {count}")
         print()
+
     pivots = [h for h in case.hits if h.source.endswith("-pivot")]
     if pivots:
         print(f"  {c('36', 'CONNECTION PIVOTS')}")
-        for h in pivots:
-            print(f"    · [{h.source}] {h.kind}: {h.title[:55]}")
+        for hit in pivots:
+            print(f"    · [{hit.source}] {hit.kind}: {hit.title[:55]}")
         print()
+
     discord_hits = [h for h in case.hits
                     if "discord" in h.kind.lower() or "discord" in h.source.lower()]
     if discord_hits:
         print(f"  {c('36', 'DISCORD')}")
-        for h in discord_hits:
-            print(f"    · [{h.source}] {h.kind}: {h.title[:55]}")
-            if h.detail:
-                print(f"      {c('90', h.detail[:90])}")
+        for hit in discord_hits:
+            print(f"    · [{hit.source}] {hit.kind}: {hit.title[:55]}")
+            if hit.detail:
+                print(f"      {c('90', hit.detail[:90])}")
         print()
 
+    if stream and stream.changes:
+        print(f"  {c('36', 'CHANGED FIELDS')}")
+        for change in stream.changes[:12]:
+            before = str(change.get("before") or "-")[:38]
+            after = str(change.get("after") or "-")[:38]
+            print(f"    ~ [{change['source']}] {change['field']}: "
+                  f"{before} -> {after}")
+        print()
 
-def export_case(case):
-    OUTDIR.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    p = OUTDIR / f"case-{case.case_id}-{ts}.json"
-    p.write_text(json.dumps({
-        "case_id": case.case_id, "target": case.target,
-        "target_type": case.target_type, "created": case.created,
+    if stream and (stream.diff_new or stream.diff_gone):
+        print(f"  {c('36', 'CHANGES SINCE LAST RUN')}")
+        for hit in stream.diff_new[:10]:
+            print(f"    {c('32', '+')} [{hit.source}] {hit.title[:55]}")
+        for hit in stream.diff_gone[:10]:
+            print(f"    {c('31', '-')} [{hit.source}] {hit.title[:55]}")
+        print()
+
+    if not case.hits:
+        print(f"  {c('33', 'no verified hits. inspect the reject counts above.')}\n")
+
+
+def case_payload(case: Case, stream: Optional[Stream] = None) -> dict:
+    stats = {"hits": len(case.hits)}
+    if stream:
+        stats.update({
+            "sites_checked": stream.scanned or stream.checked,
+            "duration_sec": round(stream.duration, 2),
+            "reject_reasons": dict(stream.reject_reasons),
+        })
+    payload = {
+        "tool": "tdox",
+        "version": VERSION,
+        "case_id": case.case_id,
+        "target": case.target,
+        "target_type": case.target_type,
+        "created": case.created,
+        "notes": case.notes,
         "pins": case.pins,
+        "stats": stats,
+        "site_results": case.site_results,
         "hits": [asdict(h) for h in case.hits],
-    }, indent=2, default=str))
-    return p
+        "entities": {k: asdict(v) for k, v in case.entities.items()},
+        "graph": case.graph,
+        "clusters": case.clusters,
+    }
+    if stream and (stream.diff_new or stream.diff_gone or stream.changes):
+        payload["diff"] = {
+            "new": [asdict(h) for h in stream.diff_new],
+            "gone": [asdict(h) for h in stream.diff_gone],
+            "changed": stream.changes,
+        }
+    return payload
 
 
-def menu():
-    conn = db_init()
-    while True:
-        os.system("clear" if os.name != "nt" else "cls")
+def batch_payload(cases) -> dict:
+    return {
+        "tool": "tdox",
+        "version": VERSION,
+        "generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "results": [case_payload(case, stream) for case, stream in cases],
+    }
+
+
+def export_case(case: Case, path: Optional[Path] = None,
+                stream: Optional[Stream] = None) -> Path:
+    if path is None:
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = OUTDIR / f"case-{case.case_id}-{ts}.json"
+    path = Path(path).expanduser()
+    _atomic_write_text(path, json.dumps(case_payload(case, stream),
+                                        indent=2, default=str) + "\n")
+    return path
+
+
+def export_csv(hits: Iterable[Hit], path: Optional[Path] = None,
+               target: str = "") -> Path:
+    if path is None:
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = OUTDIR / f"hits-{ts}.csv"
+    path = Path(path).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with tmp.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["target", "source", "kind", "title", "detail", "url",
+                         "confidence"])
+        for hit in sort_hits(hits):
+            writer.writerow([target, hit.source, hit.kind, hit.title,
+                             hit.detail, hit.url, hit.confidence])
+    os.replace(tmp, path)
+    return path
+
+
+def _md_cell(value: Any) -> str:
+    return str(value if value is not None else "").replace("|", "\\|") \
+        .replace("\n", " ").strip()
+
+
+def export_markdown(case: Case, stream: Optional[Stream] = None,
+                    path: Optional[Path] = None) -> Path:
+    if path is None:
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = OUTDIR / f"case-{case.case_id}-{ts}.md"
+    lines = [
+        f"# TDOX report — {case.target}",
+        "",
+        f"- case: `{case.case_id}`",
+        f"- type: {case.target_type}",
+        f"- created: {case.created}",
+        f"- hits: {len(case.hits)}",
+    ]
+    if stream:
+        lines.append(f"- sites checked: {stream.scanned or stream.checked}")
+        lines.append(f"- duration: {stream.duration:.1f}s")
+    if case.clusters:
+        lines.append(f"- identity clusters: {len(case.clusters)}")
+    lines += ["", "## Hits", "",
+              "| source | kind | title | detail | confidence | url |",
+              "| --- | --- | --- | --- | --- | --- |"]
+    for hit in case.hits:
+        url = f"[link]({hit.url})" if hit.url.startswith("http") else ""
+        lines.append(f"| {_md_cell(hit.source)} | {_md_cell(hit.kind)} | "
+                     f"{_md_cell(hit.title)} | {_md_cell(hit.detail)} | "
+                     f"{hit.confidence} | {url} |")
+    if case.clusters:
+        lines += ["", "## Identity clusters", ""]
+        for cluster in case.clusters:
+            lines.append(f"### {_md_cell(cluster.get('label', 'cluster'))} "
+                         f"(score {cluster.get('score', 0)})")
+            lines.append("")
+            lines.append("Evidence: " + ", ".join(cluster.get("evidence") or []))
+            lines.append("")
+            for member in cluster.get("members") or []:
+                lines.append(f"- `{_md_cell(member['source'])}` — "
+                             f"{_md_cell(member['title'])}")
+            lines.append("")
+    if stream and stream.reject_reasons:
+        lines += ["", "## Rejected by reason", ""]
+        for reason, count in sorted(stream.reject_reasons.items(),
+                                    key=lambda x: -x[1]):
+            lines.append(f"- `{reason}`: {count}")
+    if stream and (stream.diff_new or stream.diff_gone or stream.changes):
+        lines += ["", "## Changes since last run", ""]
+        for hit in stream.diff_new:
+            lines.append(f"- new: `{hit.source}` — {_md_cell(hit.title)}")
+        for hit in stream.diff_gone:
+            lines.append(f"- gone: `{hit.source}` — {_md_cell(hit.title)}")
+        for change in stream.changes:
+            lines.append(
+                f"- changed `{change['field']}` on `{change['source']}`: "
+                f"{_md_cell(change.get('before'))} → "
+                f"{_md_cell(change.get('after'))}")
+    path = Path(path).expanduser()
+    _atomic_write_text(path, "\n".join(lines) + "\n")
+    return path
+
+
+def export_html(case: Case, stream: Optional[Stream] = None,
+                path: Optional[Path] = None) -> Path:
+    if path is None:
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = OUTDIR / f"case-{case.case_id}-{ts}.html"
+    esc = html.escape
+
+    def safe_url(url: str) -> str:
+        return esc(url) if str(url).startswith("http") else ""
+
+    rows = []
+    for hit in case.hits:
+        url = safe_url(hit.url)
+        link = (f'<a href="{url}" rel="noopener noreferrer">{url}</a>'
+                if url else "")
+        extra = hit.extra or {}
+        evidence = extra.get("evidence")
+        note = ""
+        if isinstance(evidence, dict) and evidence:
+            note = (f"<div class=ev>HTTP {esc(str(evidence.get('status', '')))}"
+                    f" · sha256:{esc(str(evidence.get('sha256', '')))}"
+                    f" · {esc(str(evidence.get('retrieved_at', '')))}</div>")
+        variant = extra.get("variant")
+        if variant:
+            note += f"<div class=ev>alias: {esc(str(variant))}</div>"
+        confidence = (f'<div class=bar><span style="width:'
+                      f'{max(0, min(100, hit.confidence))}%"></span></div>'
+                      f'{hit.confidence}')
+        rows.append(
+            "<tr>"
+            f"<td>{esc(hit.source)}</td><td>{esc(hit.kind)}</td>"
+            f"<td>{esc(hit.title)}</td>"
+            f"<td>{esc(hit.detail)}{note}</td>"
+            f"<td>{confidence}</td><td>{link}</td></tr>")
+    rejects = ""
+    if stream and stream.reject_reasons:
+        items = "".join(
+            f"<li><code>{esc(reason)}</code>: {count}</li>"
+            for reason, count in sorted(stream.reject_reasons.items(),
+                                        key=lambda x: -x[1]))
+        rejects = f"<h2>Rejected by reason</h2><ul>{items}</ul>"
+    diff = ""
+    if stream and (stream.diff_new or stream.diff_gone or stream.changes):
+        added = "".join(
+            f"<li class=add>+ {esc(hit.source)} — {esc(hit.title)}</li>"
+            for hit in stream.diff_new)
+        gone = "".join(
+            f"<li class=del>- {esc(hit.source)} — {esc(hit.title)}</li>"
+            for hit in stream.diff_gone)
+        changed = "".join(
+            f"<li>~ {esc(change['source'])} · {esc(change['field'])}: "
+            f"{esc(str(change.get('before') or '-'))} → "
+            f"{esc(str(change.get('after') or '-'))}</li>"
+            for change in stream.changes)
+        diff = (f"<h2>Changes since last run</h2>"
+                f"<ul>{added}{gone}{changed}</ul>")
+    checked = (stream.scanned or stream.checked) if stream else 0
+    high = sum(1 for hit in case.hits if hit.confidence >= 85)
+    cards = (
+        '<div class=cards>'
+        f'<div class=card><b>{len(case.hits)}</b><span>hits</span></div>'
+        f'<div class=card><b>{high}</b><span>high confidence</span></div>'
+        f'<div class=card><b>{checked}</b><span>sites checked</span></div>'
+        f'<div class=card><b>{len(case.clusters)}</b>'
+        '<span>identity clusters</span></div>'
+        '</div>'
+    )
+    clusters_html = ""
+    if case.clusters:
+        blocks = []
+        for cluster in case.clusters:
+            members = "".join(
+                f"<li><code>{esc(str(m.get('source', '')))}</code> — "
+                f"{esc(str(m.get('title', '')))}</li>"
+                for m in (cluster.get("members") or []))
+            blocks.append(
+                f"<div class=cluster><h3>{esc(str(cluster.get('label', '')))} "
+                f"<small>score {cluster.get('score', 0)}</small></h3>"
+                f"<p class=meta>{esc(', '.join(cluster.get('evidence') or []))}</p>"
+                f"<ul>{members}</ul></div>")
+        clusters_html = ("<h2>Identity clusters</h2>" + "".join(blocks))
+    timing = (f"{stream.duration:.1f}s" if stream else "unknown")
+    method = (
+        '<p class=method>Read-only public-data check. Each profile hit is '
+        'verified by the page identity fields (title, h1, og:title, '
+        'twitter:title) and negative evidence. Evidence records the HTTP '
+        'status, a content hash and the retrieval time. No paid breach or '
+        'credit data is used.</p>')
+    doc = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TDOX {VERSION} report — {esc(case.target)}</title>
+<style>
+body{{font-family:system-ui,-apple-system,Segoe UI,sans-serif;margin:2rem;
+max-width:1200px;color:#111}}
+h1{{font-size:1.5rem;margin-bottom:.2rem}}
+.meta{{color:#555;margin:.1rem 0}}
+table{{border-collapse:collapse;width:100%;font-size:.9rem;margin-top:1rem}}
+th,td{{border:1px solid #ddd;padding:.4rem .5rem;text-align:left;
+vertical-align:top}}
+th{{background:#f4f4f4;position:sticky;top:0}}
+a{{color:#0645ad;word-break:break-all}}
+.add{{color:#0a6b2d}} .del{{color:#a10f0f}}
+code{{background:#f3f3f3;padding:.1rem .3rem;border-radius:3px}}
+.cards{{display:flex;gap:.75rem;flex-wrap:wrap;margin:1.2rem 0}}
+.card{{border:1px solid #ddd;border-radius:8px;padding:.6rem .9rem;
+min-width:8rem;background:#fafafa}}
+.card b{{display:block;font-size:1.5rem;line-height:1.2}}
+.card span{{color:#555;font-size:.8rem}}
+.bar{{background:#eee;border-radius:3px;height:6px;width:70px;
+margin-bottom:.2rem}}
+.bar span{{display:block;background:#2d7a46;height:6px;border-radius:3px}}
+.ev{{color:#777;font-size:.75rem;margin-top:.25rem}}
+.cluster{{border:1px solid #e2e2e2;border-radius:8px;padding:.4rem .9rem;
+margin:.6rem 0}}
+.cluster h3{{margin:.4rem 0}}
+.cluster small{{color:#777;font-weight:400}}
+.method{{color:#666;font-size:.8rem;margin-top:1.5rem;border-top:1px
+solid #eee;padding-top:.7rem}}
+</style></head>
+<body>
+<h1>TDOX report — {esc(case.target)}</h1>
+<p class=meta>case {esc(case.case_id)} · {esc(case.target_type)} ·
+created {esc(case.created)} · {timing}</p>
+{cards}
+<table><thead><tr><th>source</th><th>kind</th><th>title</th>
+<th>detail</th><th>confidence</th><th>url</th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table>
+{clusters_html}
+{rejects}
+{diff}
+{method}
+</body></html>
+"""
+    path = Path(path).expanduser()
+    _atomic_write_text(path, doc)
+    return path
+
+
+def export_batch_csv(cases, path: Path) -> Path:
+    path = Path(path).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with tmp.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["target", "source", "kind", "title", "detail", "url",
+                         "confidence"])
+        for case, _stream in cases:
+            for hit in case.hits:
+                writer.writerow([case.target, hit.source, hit.kind,
+                                 hit.title, hit.detail, hit.url,
+                                 hit.confidence])
+    os.replace(tmp, path)
+    return path
+
+
+def _hit_brief(hit: Hit) -> dict:
+    return {"source": hit.source, "kind": hit.kind, "title": hit.title,
+            "detail": hit.detail, "url": hit.url,
+            "confidence": hit.confidence}
+
+
+def build_alert(case: Case, stream: Stream) -> dict:
+    """Build a Slack/Discord-compatible alert for changes since the last run."""
+    lines = [f"TDOX change: {case.target} ({case.target_type})",
+             f"case {case.case_id} · {len(case.hits)} hits"]
+    for hit in stream.diff_new[:10]:
+        lines.append(f"+ {hit.source}: {hit.title} ({hit.confidence})")
+    for hit in stream.diff_gone[:10]:
+        lines.append(f"- {hit.source}: {hit.title}")
+    for change in stream.changes[:10]:
+        lines.append(f"~ {change['source']}.{change['field']}: "
+                     f"{change.get('before') or '-'} -> "
+                     f"{change.get('after') or '-'}")
+    text = "\n".join(lines)
+    return {
+        "content": text,
+        "text": text,
+        "tool": "tdox",
+        "version": VERSION,
+        "case_id": case.case_id,
+        "target": case.target,
+        "target_type": case.target_type,
+        "new": [_hit_brief(hit) for hit in stream.diff_new],
+        "gone": [_hit_brief(hit) for hit in stream.diff_gone],
+        "changed": stream.changes,
+    }
+
+
+def send_webhook(url: str, payload: dict, timeout: float = 10.0) -> bool:
+    data = json.dumps(payload, default=str).encode("utf-8")
+    request = urllib.request.Request(
+        url, data=data, method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return 200 <= int(response.status) < 300
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        sys.stderr.write(f"  webhook failed: {type(exc).__name__}: {exc}\n")
+        return False
+
+
+def notify_change(case: Case, stream: Stream) -> bool:
+    if not CFG.webhook:
+        return False
+    if not (stream.diff_new or stream.diff_gone or stream.changes):
+        return False
+    ok = send_webhook(CFG.webhook, build_alert(case, stream))
+    if not CFG.quiet:
+        state = "sent" if ok else "failed"
+        print(f"  webhook {state}: {len(stream.diff_new)} new, "
+              f"{len(stream.diff_gone)} gone, {len(stream.changes)} changed",
+              file=sys.stderr)
+    return ok
+
+
+async def _audit_probe(session, site: dict, username: str, limiter) -> tuple:
+    probe_user = username
+    strip_chars = site.get("strip_bad_char") or ""
+    if strip_chars:
+        probe_user = username.translate(
+            {ord(ch): None for ch in str(strip_chars)})
+    url = _expand_url(site.get("probe_tpl") or site["url_tpl"], "", probe_user)
+    headers = {**HEADERS, **(site.get("headers") or {})}
+    data = None
+    if (site.get("method") or "GET").upper() == "POST" and site.get("body_tpl"):
+        data = (str(site["body_tpl"]).replace("{account}", probe_user)
+                .replace("{username}", probe_user).replace("{u}", probe_user))
+    page = await fetch_page(session, site.get("method") or "GET", url,
+                            headers=headers, data=data, limiter=limiter)
+    if page.error:
+        return "error", page.error, page
+    found, reason, _confidence = wmn_verdict(page, site)
+    if found:
+        state = "pass"
+    elif reason == "wmn-absent":
+        state = "fail"
+    else:
+        state = "unknown"
+    return state, reason, page
+
+
+async def audit_wmn(limit: int = 10, write_json: bool = True) -> int:
+    """Self-audit WhatsMyName entries against their own canary usernames."""
+    connector = aiohttp.TCPConnector(limit=max(8, CFG.concurrency * 2),
+                                     ttl_dns_cache=300)
+    timeout = aiohttp.ClientTimeout(total=max(30.0, CFG.timeout * 3))
+    limiter = HostLimiter(CFG.per_host, CFG.rate)
+    async with aiohttp.ClientSession(connector=connector, headers=HEADERS,
+                                     timeout=timeout) as session:
+        stream = Stream()
+        data = await fetch_wmn_data(session, stream)
+        if not data:
+            sys.stderr.write("  audit: no WhatsMyName registry available\n")
+            return 1
+        sites = [site for site in wmn_sites_from_data(data) if site.get("known")]
+        if not sites:
+            sys.stderr.write("  audit: registry has no canary usernames\n")
+            return 1
+        sample = random.Random(2026).sample(sites, min(limit, len(sites)))
+        sem = asyncio.Semaphore(max(1, min(CFG.concurrency, 8)))
+
+        async def job(site):
+            async with sem:
+                state, reason, page = await _audit_probe(
+                    session, site, site["known"][0], limiter)
+            return {"site": site["name"], "category": site["category"],
+                    "canary": site["known"][0], "state": state,
+                    "reason": reason, "status": page.status}
+
+        rows = await asyncio.gather(*(job(site) for site in sample))
+
+    passed = sum(1 for row in rows if row["state"] == "pass")
+    failed = sum(1 for row in rows if row["state"] == "fail")
+    unknown = sum(1 for row in rows if row["state"] == "unknown")
+    errors = len(rows) - passed - failed - unknown
+    decisive = passed + failed
+    rate = round(100 * passed / decisive, 1) if decisive else 0.0
+    print(f"\n  {c('36', 'CANARY AUDIT')} — {len(rows)} WhatsMyName entries")
+    print(f"  {'site':<26} {'state':<8} reason")
+    order = {"pass": 0, "fail": 1, "unknown": 2, "error": 3}
+    for row in sorted(rows, key=lambda item: (order.get(item["state"], 9),
+                                             item["site"])):
+        mark = {"pass": c("32", "pass"), "fail": c("31", "fail"),
+                "unknown": c("33", "unknown")}.get(row["state"],
+                                                    c("33", "error"))
+        padding = " " * max(0, 7 - len(row["state"]))
+        print(f"  {row['site'][:26]:<26} {mark}{padding} {row['reason']}")
+    print(f"\n  pass {passed} · fail {failed} · unknown {unknown} "
+          f"· error {errors} · pass rate {rate}%")
+    print("  fail means the canary was clearly absent; unknown means blocked "
+          "or changed layout.")
+    print("  Neither is a miss of your target.\n")
+    if write_json and CFG.json_out is not None:
+        payload = {"tool": "tdox", "version": VERSION,
+                   "kind": "wmn-canary-audit", "reliability": rate,
+                   "passed": passed, "failed": failed, "unknown": unknown,
+                   "errors": errors, "results": rows}
+        _write_output(CFG.json_out, json.dumps(payload, indent=2) + "\n")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# interactive menu
+# --------------------------------------------------------------------------
+
+
+def _ask(prompt: str) -> Optional[str]:
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+
+def summary_line(case: Case, stream: Optional[Stream] = None) -> str:
+    high = sum(1 for hit in case.hits if hit.confidence >= 85)
+    duration = f"  {stream.duration:.1f}s" if stream else ""
+    return f"{case.target:<28} {len(case.hits):>4} hits  {high:>3} high{duration}"
+
+
+TARGET_TYPES = {"1": "username", "2": "email", "3": "discord_id",
+                "4": "ip", "5": "domain"}
+
+
+def _pause(text: str = "\n  press enter…") -> None:
+    _ask(text)
+
+
+def _term_width() -> int:
+    try:
+        cols = os.get_terminal_size().columns
+    except OSError:
+        cols = 80
+    return max(64, min(88, cols - 2))
+
+
+def _rule(label: str = "") -> None:
+    width = _term_width()
+    if label:
+        tail = max(0, width - len(label) - 3)
+        print(f"\n  {c('36', label)} {c('90', '─' * tail)}")
+    else:
+        print("  " + c("90", "─" * width))
+
+
+def _screen(title: str) -> None:
+    clear_screen(force=True)
+    if not CFG.no_banner:
         for line in BANNER:
             print(c("36", line))
-        tok_note = "" if DISCORD_USER_TOKEN else c("90", "  (no token)")
-        mode = "maigret" if _cli_full else f"bundle {len(BUNDLED)}"
-        print(f"\n  1) new investigation  {c('90', '· ' + mode)}{tok_note}")
-        print("  2) open case")
-        print("  3) quit\n")
-        choice = input("  choice: ").strip()
-        if choice == "1":
-            print("\n  1) username  2) email  3) discord id  4) ip  5) domain\n")
-            t = input("  type: ").strip()
-            types = {"1": "username", "2": "email", "3": "discord_id",
-                     "4": "ip", "5": "domain"}
-            if t not in types:
+    print(f"\n  {c('1;36', title)}")
+    _rule()
+
+
+def _ask_int(prompt: str, default: int, low: int, high: int) -> int:
+    raw = _ask(prompt)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        print(f"  keep {default}")
+        return default
+    if not low <= value <= high:
+        print(f"  keep {default} (range {low}-{high})")
+        return default
+    return value
+
+
+def registry_label() -> str:
+    if CFG.no_bundle:
+        return "registries only (maigret + wmn)"
+    if CFG.full:
+        return "full (bundle + maigret + wmn)"
+    return f"bundle ({len(BUNDLED)})"
+
+
+def db_overview(conn) -> dict:
+    try:
+        cases, targets = conn.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT target) FROM cases").fetchone()
+        hits = conn.execute("SELECT COUNT(*) FROM hits").fetchone()[0]
+    except sqlite3.Error:
+        cases = targets = hits = 0
+    return {"cases": int(cases or 0), "targets": int(targets or 0),
+            "hits": int(hits or 0)}
+
+
+def recent_cases(conn, limit: int = 4) -> List[dict]:
+    try:
+        rows = conn.execute(
+            "SELECT c.case_id, c.target, c.target_type, c.created, "
+            "(SELECT COUNT(*) FROM hits h WHERE h.case_id=c.case_id) "
+            "FROM cases c ORDER BY c.created DESC, c.rowid DESC LIMIT ?",
+            (limit,)).fetchall()
+    except sqlite3.Error:
+        return []
+    return [{"case_id": row[0], "target": row[1], "target_type": row[2],
+             "created": row[3], "hits": row[4]} for row in rows]
+
+
+def collect_sites(apply_top: bool = True) -> List[dict]:
+    sites: List[dict]
+    if CFG.full or CFG.no_bundle:
+        async def gather():
+            async with aiohttp.ClientSession(headers=HEADERS) as session:
+                stream = Stream()
+                return await load_sites(session, stream, full=CFG.full,
+                                        no_bundle=CFG.no_bundle)
+        with contextlib.redirect_stdout(sys.stderr):
+            sites = asyncio.run(gather())
+    else:
+        sites = list(BUNDLED)
+    if CFG.sites_file:
+        known = {site["name"] for site in sites}
+        sites.extend(site for site in load_custom_sites(CFG.sites_file)
+                     if site["name"] not in known)
+    sites = dedupe_sites(filter_sites(sites))
+    if apply_top and CFG.top:
+        sites = sites[:CFG.top]
+    return sorted(sites, key=lambda site: site.get("name", ""))
+
+
+def _export_menu(conn, case: Case) -> None:
+    while True:
+        print("  export: j) json  c) csv  h) html  m) markdown  b) back")
+        action = (_ask("  export › ") or "b").lower()
+        if action in ("b", "q", ""):
+            return
+        try:
+            if action == "j":
+                path = export_case(case)
+            elif action == "c":
+                path = export_csv(case.hits, target=case.target)
+            elif action == "h":
+                path = export_html(case)
+            elif action == "m":
+                path = export_markdown(case)
+            else:
                 continue
-            target = input("  target: ").strip()
-            if not target:
-                continue
+            print(f"  written: {path}")
+        except OSError as exc:
+            print(f"  error: {exc}")
+        _pause()
+
+
+def _case_actions(conn, case: Case, pin: bool = True) -> None:
+    while True:
+        print()
+        print("  v) view  r) report  e) export"
+              + ("  p) pin" if pin else "") + "  b) back")
+        action = (_ask("  action › ") or "b").lower()
+        if action in ("b", "q", ""):
+            return
+        if action == "v":
+            render_board(case)
+        elif action == "r":
+            report(case, None)
+            _pause()
+        elif action == "e":
+            _export_menu(conn, case)
+        elif action == "p":
+            value = _ask("  hit index › ")
             try:
-                case, stream = asyncio.run(run_case(target, types[t], _cli_top,
-                                                     _cli_full, _cli_no_bundle))
+                pin_hit(case, int(value))
                 save_case(conn, case)
                 render_board(case)
-                report(case, stream)
-                input("\n  press enter…")
-            except KeyboardInterrupt:
-                continue
-            except Exception as e:
-                import traceback
-                print(f"\n  error: {e}")
-                traceback.print_exc()
-                input("  press enter…")
-        elif choice == "2":
-            cases = load_cases(conn)
-            if not cases:
-                print("\n  no cases.")
-                input()
-                continue
-            for i, cc in enumerate(cases):
-                print(f"  {i+1}) {cc.target} ({cc.target_type}) — {len(cc.hits)} hits")
-            try:
-                case = cases[int(input("\n  case: ").strip()) - 1]
-            except (IndexError, ValueError):
-                continue
-            while True:
-                render_board(case)
-                print("  p) pin   e) export   r) report   q) back")
-                act = input("  action: ").strip().lower()
-                if act == "q":
-                    break
-                elif act == "p":
-                    try:
-                        pin_hit(case, int(input("  hit index: ").strip()))
-                        save_case(conn, case)
-                    except (ValueError, IndexError):
-                        pass
-                elif act == "e":
-                    print(f"  exported: {export_case(case)}")
-                    input("  press enter…")
-                elif act == "r":
-                    report(case, None)
-                    input("  press enter…")
-        elif choice == "3":
+            except (TypeError, ValueError):
+                print("  bad index")
+
+
+def _new_investigation(conn) -> None:
+    _screen("new investigation")
+    print("  1 username    2 email    3 discord id    4 ip    5 domain")
+    choice = _ask("  type [enter=auto] › ") or ""
+    target = _ask("  target › ")
+    if not target:
+        return
+    target_type = TARGET_TYPES.get(choice) or detect_target_type(target)
+    try:
+        target = validate_target(target, target_type)
+    except ValueError as exc:
+        print(f"\n  error: {exc}")
+        _pause()
+        return
+    if target_type != "username":
+        print(f"  {c('90', 'this target type uses its own enrichment path')}")
+    depth = _ask(f"  registry [1 bundle / 2 full] "
+                 f"(enter={'full' if CFG.full else 'bundle'}) › ") or ""
+    full = CFG.full if depth not in ("1", "2") else depth == "2"
+    top = _ask_int(f"  site limit (enter={CFG.top or 'all'}) › ",
+                   CFG.top, 0, 100000)
+    variants = CFG.variants
+    if target_type == "username":
+        variants = _ask_int(f"  alias variants 0-6 (enter={variants}) › ",
+                            variants, 0, 6)
+    print(f"\n  target   {target}  ({target_type})")
+    print(f"  registry {'full' if full else 'bundle'} · limit "
+          f"{top or 'all'} · variants {variants}")
+    if (_ask("  start? [Y/n] › ") or "y").lower() not in ("y", "yes"):
+        return
+    old = (CFG.full, CFG.no_bundle, CFG.top, CFG.variants)
+    CFG.full, CFG.no_bundle, CFG.top, CFG.variants = full, False, top, variants
+    case = None
+    try:
+        case, stream = run_single(conn, target, target_type)
+        render_board(case)
+        report(case, stream)
+        _pause()
+    except KeyboardInterrupt:
+        return
+    except Exception as exc:
+        print(f"\n  error: {exc}")
+        _pause()
+    finally:
+        CFG.full, CFG.no_bundle, CFG.top, CFG.variants = old
+    if case is not None:
+        _case_actions(conn, case)
+
+
+def _batch_run(conn) -> None:
+    _screen("batch scan")
+    path = _ask("  targets file › ")
+    if not path:
+        return
+    old_input = CFG.input_file
+    CFG.input_file = path
+    try:
+        targets = _prepare_targets()
+        if not targets:
+            print("\n  no valid targets in that file.")
+            _pause()
+            return
+        print(f"  {len(targets)} targets · registry {registry_label()}\n")
+        code, cases = run_batch(conn, targets)
+        print(f"\n  exit {code} · {len(cases)} cases saved")
+        if cases and (_ask("  write CSV? [y/N] › ") or "n").lower() == "y":
+            path_out = export_batch_csv(cases, OUTDIR /
+                                        f"batch-{datetime.now():%Y%m%d-%H%M%S}.csv")
+            print(f"  written: {path_out}")
+    except KeyboardInterrupt:
+        return
+    except Exception as exc:
+        print(f"  error: {exc}")
+    finally:
+        CFG.input_file = old_input
+    _pause()
+
+
+def _monitor(conn) -> None:
+    _screen("monitor a target")
+    print("  1 username  2 email  3 discord id  4 ip  5 domain")
+    choice = _ask("  type [enter=auto] › ") or ""
+    target = _ask("  target › ")
+    if not target:
+        return
+    target_type = TARGET_TYPES.get(choice) or detect_target_type(target)
+    try:
+        target = validate_target(target, target_type)
+    except ValueError as exc:
+        print(f"\n  error: {exc}")
+        _pause()
+        return
+    interval = _ask_int("  interval seconds (min 10) › ", 300, 10, 86400)
+    raw_hook = _ask(f"  webhook URL (enter={CFG.webhook or 'none'}, "
+                    "'off' clears) › ")
+    if raw_hook is None:
+        return
+    webhook = CFG.webhook or ""
+    if raw_hook.lower() in ("off", "none", "-"):
+        webhook = ""
+    elif raw_hook:
+        if _is_http_url(raw_hook.strip()):
+            webhook = raw_hook.strip()
+        else:
+            print("  webhook must be http(s); monitor runs without it")
+            webhook = ""
+    old = (CFG.watch, CFG.diff, CFG.webhook)
+    CFG.watch = float(interval)
+    CFG.diff = True
+    CFG.webhook = webhook
+    print(f"\n  watching {target} every {interval}s. ctrl+c returns to the menu.\n")
+    try:
+        run_watch(conn, target, target_type)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        CFG.watch, CFG.diff, CFG.webhook = old
+    _pause()
+
+
+def _open_case(conn, query: str = "") -> None:
+    _screen("cases")
+    cases = load_cases(conn)
+    if query:
+        needle = query.lower()
+        cases = [case for case in cases
+                 if needle in case.target.lower()
+                 or needle in case.target_type.lower()]
+    if not cases:
+        print("\n  no matching cases.")
+        _pause()
+        return
+    page = 0
+    per_page = 12
+    while True:
+        _screen(f"cases · {len(cases)}")
+        start = page * per_page
+        chunk = cases[start:start + per_page]
+        for offset, case in enumerate(chunk):
+            high = sum(1 for hit in case.hits if hit.confidence >= 85)
+            print(f"  {start + offset + 1:>3}) {case.target[:26]:<26} "
+                  f"{case.target_type:<11} {len(case.hits):>3} hits "
+                  f"{high:>2} high  {case.created[:16]}")
+        if not chunk:
+            print("  empty page")
+        print(f"\n  page {page + 1}/{(len(cases) - 1) // per_page + 1}")
+        choice = _ask("  number · n) next · p) prev · /) search · b) back › ")
+        if choice is None or choice.lower() in ("b", "q", ""):
+            return
+        if choice.lower() == "n":
+            page = min(page + 1, (len(cases) - 1) // per_page)
+            continue
+        if choice.lower() == "p":
+            page = max(0, page - 1)
+            continue
+        if choice == "/":
+            query = _ask("  search › ") or ""
+            _open_case(conn, query)
+            return
+        try:
+            case = cases[int(choice) - 1]
+        except (ValueError, IndexError):
+            continue
+        render_board(case)
+        _case_actions(conn, case)
+
+
+def _site_health(conn) -> None:
+    _screen("site health")
+    stats = load_site_stats(conn)
+    if not stats:
+        print("\n  no site statistics yet. run a scan first.")
+        _pause()
+        return
+    rows = sorted(stats.items(),
+                  key=lambda item: -(item[1]["hits"] + 1) /
+                  (item[1]["checked"] + 10))
+    print(f"  {'site':<24} {'checked':>8} {'hits':>5} {'rate':>6}  last reason")
+    for name, stat in rows[:30]:
+        checked = max(1, int(stat["checked"]))
+        rate = 100 * int(stat["hits"]) / checked
+        print(f"  {name[:24]:<24} {stat['checked']:>8} {stat['hits']:>5} "
+              f"{rate:>5.0f}%  {stat['last_reason']}")
+    print("\n  blocked sites move down the queue automatically.")
+    _pause()
+
+
+def _registry_browser() -> None:
+    _screen("registry browser")
+    print("  loading registry (cached after the first download)…")
+    try:
+        sites = collect_sites(apply_top=False)
+    except Exception as exc:
+        print(f"\n  error: {exc}")
+        _pause()
+        return
+    if not sites:
+        print("\n  no sites. try again online, or check --data-dir.")
+        _pause()
+        return
+    counts: Dict[str, int] = {}
+    for site in sites:
+        key = site.get("category", "other")
+        counts[key] = counts.get(key, 0) + 1
+    summary = " · ".join(f"{key} {value}" for key, value in
+                         sorted(counts.items(), key=lambda item: -item[1]))
+    print(f"  {len(sites)} sites · {summary}\n")
+    query = (_ask("  filter name/category/url (enter=all) › ") or "").lower()
+    matched = [site for site in sites
+               if not query or query in site.get("name", "").lower()
+               or query in site.get("category", "").lower()
+               or query in site.get("url_tpl", "").lower()]
+    print(f"  {len(matched)} match\n")
+    page = 0
+    per_page = 16
+    while True:
+        chunk = matched[page * per_page:(page + 1) * per_page]
+        if not chunk:
             break
+        for site in chunk:
+            print(f"  {site['name'][:22]:<22} {site.get('category','other'):<8} "
+                  f"{site.get('url_tpl','')[:44]}")
+        print(f"\n  page {page + 1}/{(len(matched) - 1) // per_page + 1}")
+        key = (_ask("  n) next · p) prev · b) back › ") or "b").lower()
+        if key == "n":
+            page = min(page + 1, (len(matched) - 1) // per_page)
+        elif key == "p":
+            page = max(0, page - 1)
+        else:
+            return
+
+
+def _site_audit() -> None:
+    _screen("canary audit")
+    print("  Each sample entry is checked with its own known username.")
+    print("  This measures registry health, not your target.\n")
+    count = _ask_int("  entries to test 1-100 › ", 10, 1, 100)
+    print()
+    try:
+        asyncio.run(audit_wmn(count))
+    except KeyboardInterrupt:
+        return
+    except Exception as exc:
+        print(f"  error: {exc}")
+    _pause()
+
+
+def _settings() -> None:
+    while True:
+        _screen("settings · session only")
+        print(f"  1 registry       {registry_label()}")
+        print(f"  2 fast mode      {CFG.fast}")
+        print(f"  3 color          {not CFG.no_color}")
+        print(f"  4 site limit     {CFG.top or 'all'}")
+        print(f"  5 variants       {CFG.variants}")
+        print(f"  6 concurrency    {CFG.concurrency}")
+        print(f"  7 timeout        {CFG.timeout:g}s")
+        print(f"  8 webhook        {CFG.webhook or 'off'}")
+        print(f"  9 offline        {CFG.offline}")
+        print("\n  Changes apply now and reset when you quit. b) back")
+        choice = (_ask("  setting › ") or "b").lower()
+        if choice in ("b", "q", ""):
+            return
+        if choice == "1":
+            CFG.full = not CFG.full
+            CFG.no_bundle = False
+        elif choice == "2":
+            CFG.fast = not CFG.fast
+        elif choice == "3":
+            CFG.no_color = not CFG.no_color
+            init_color()
+        elif choice == "4":
+            CFG.top = _ask_int("  limit 0=all › ", CFG.top, 0, 100000)
+        elif choice == "5":
+            CFG.variants = _ask_int("  variants 0-6 › ", CFG.variants, 0, 6)
+        elif choice == "6":
+            CFG.concurrency = _ask_int("  concurrency 1-128 › ",
+                                       CFG.concurrency, 1, 128)
+        elif choice == "7":
+            raw = _ask(f"  timeout 1-120 (enter={CFG.timeout:g}) › ")
+            try:
+                value = float(raw) if raw else CFG.timeout
+                if 1 <= value <= 120:
+                    CFG.timeout = value
+            except ValueError:
+                pass
+        elif choice == "8":
+            raw = _ask(f"  webhook URL (enter={CFG.webhook or 'none'}, "
+                       "'off' clears) › ")
+            if raw is None:
+                return
+            if raw.lower() in ("off", "none", "-") or raw == "":
+                CFG.webhook = None
+            elif _is_http_url(raw):
+                CFG.webhook = raw
+            else:
+                print("  webhook must be an http(s) URL")
+                _pause()
+        elif choice == "9":
+            CFG.offline = not CFG.offline
+
+
+def _help_screen() -> None:
+    _screen("help")
+    print("  CLI examples")
+    print("    tdox alice --full --html report.html")
+    print("    tdox alice --variants 4 --top 200")
+    print("    tdox alice --watch 3600 --webhook https://example/hook")
+    print("    tdox --input targets.txt --json batch.json")
+    print("    tdox --audit 20 --json audit.json")
+    print("\n  Menu keys")
+    print("    1 scan · 2 batch · 3 monitor · 4 cases · 5 search")
+    print("    6 site health · 7 registry · 8 canary audit · 9 settings")
+    print("\n  Exit codes")
+    print("    0 ok · 1 runtime · 2 usage · 3 hit · 4 change · 130 interrupt")
+    print("\n  Verification")
+    print("    A hit needs the username in title, h1, og:title or twitter:title.")
+    print("    Login walls, soft 404s and URL echoes are rejected with a reason.")
+    print("\n  Registries")
+    print(f"    bundle {len(BUNDLED)} · maigret · WhatsMyName (CC BY-SA 4.0)")
+    print("    WhatsMyName entries use their published status + string contract.")
+    print("\n  This tool reads public pages only. It does not sell or include")
+    print("  breach, credit, court or phone-owner data.")
+    _pause()
+
+
+def _about_screen() -> None:
+    _screen("about")
+    print(f"  TDOX {VERSION} · local, read-only identity checks")
+    print(f"  data dir   {OUTDIR}")
+    print(f"  database   {CASE_DB}")
+    print("  registries bundled list, maigret (MIT) and WhatsMyName")
+    print("             (CC BY-SA 4.0, Micah Hoffman)")
+    print("  output     JSON, CSV, Markdown, standalone HTML")
+    print("  limits     no paid breach, credit, court or carrier data")
+    print("\n  Use it on accounts you own or have permission to check.")
+    print("  Respect site terms and local law.")
+    _pause()
+
+
+def menu(conn) -> None:
+    while True:
+        try:
+            _screen(f"TDOX {VERSION} · console")
+            overview = db_overview(conn)
+            print(f"  registry   {registry_label()}")
+            print(f"  cases      {overview['cases']} in {overview['targets']} "
+                  f"targets · {overview['hits']} hits")
+            print(f"  data       {OUTDIR}")
+            print(f"  discord    {'token set' if discord_token() else 'not set'}"
+                  f" · alerts {'on' if CFG.webhook else 'off'}")
+            recent = recent_cases(conn)
+            if recent:
+                print("\n  recent")
+                for row in recent:
+                    print(f"   · {row['target'][:24]:<24} "
+                          f"{row['target_type']:<11} {row['hits']:>3} hits  "
+                          f"{str(row['created'])[:16]}")
+            _rule()
+            print("  SCAN                       CASES")
+            print("  1  new investigation        4  open case")
+            print("  2  batch from file          5  search cases")
+            print("  3  monitor a target")
+            print("  REGISTRY                   SYSTEM")
+            print("  6  site health              9  settings")
+            print("  7  browse registry          h  help")
+            print("  8  canary audit             a  about")
+            print("                              q  quit")
+            choice = _ask("\n  select › ")
+            if choice is None or choice.lower() in ("q", "quit", "0", "exit"):
+                return
+            choice = choice.lower()
+            if choice in ("1", "n", "new"):
+                _new_investigation(conn)
+            elif choice in ("2", "b", "batch"):
+                _batch_run(conn)
+            elif choice in ("3", "m", "monitor"):
+                _monitor(conn)
+            elif choice in ("4", "o", "open"):
+                _open_case(conn)
+            elif choice in ("5", "/", "search"):
+                query = _ask("  search › ") or ""
+                _open_case(conn, query)
+            elif choice in ("6", "health"):
+                _site_health(conn)
+            elif choice in ("7", "registry", "sites"):
+                _registry_browser()
+            elif choice in ("8", "audit"):
+                _site_audit()
+            elif choice in ("9", "settings"):
+                _settings()
+            elif choice in ("h", "help", "?"):
+                _help_screen()
+            elif choice in ("a", "about"):
+                _about_screen()
+        except KeyboardInterrupt:
+            continue
+        except Exception as exc:
+            print(f"\n  error: {exc}")
+            if os.environ.get("TDOX_DEBUG"):
+                import traceback
+                traceback.print_exc()
+            _pause()
+
+
+# --------------------------------------------------------------------------
+# run modes
+# --------------------------------------------------------------------------
+
+
+def run_single(conn, target: str, target_type: str):
+    previous = None
+    if (CFG.diff or CFG.watch or CFG.fail_on_change
+            or CFG.webhook):
+        previous = load_last_case(conn, target)
+    case, stream = asyncio.run(
+        run_case(target, target_type, CFG.top, CFG.full, CFG.no_bundle,
+                 conn, previous))
+    persist_case(conn, case, stream)
+    return case, stream
+
+
+def _prepare_targets() -> List[Tuple[str, str]]:
+    raw = load_target_file(CFG.input_file) if CFG.input_file else [CFG.target or ""]
+    targets: List[Tuple[str, str]] = []
+    for item in raw:
+        item = item.strip()
+        if not item:
+            continue
+        target_type = CFG.target_type or detect_target_type(item)
+        try:
+            value = validate_target(item, target_type)
+        except ValueError as exc:
+            sys.stderr.write(f"  skip {item}: {exc}\n")
+            continue
+        pair = (value, target_type)
+        if pair not in targets:
+            targets.append(pair)
+    return targets
+
+
+def run_batch(conn, targets: List[Tuple[str, str]]):
+    cases = []
+    total = len(targets)
+    for index, (target, target_type) in enumerate(targets, 1):
+        print(f"\n[{index}/{total}] {target} ({target_type})", file=sys.stderr)
+        case, stream = run_single(conn, target, target_type)
+        cases.append((case, stream))
+        notify_change(case, stream)
+        print(f"  {len(case.hits)} hits · {stream.duration:.1f}s",
+              file=sys.stderr)
+    print(f"\n{c('36', 'BATCH SUMMARY')}")
+    print(f"  {'target':<28} {'hits':>4}  {'high':>4}  time")
+    for case, stream in cases:
+        high = sum(1 for hit in case.hits if hit.confidence >= 85)
+        print(f"  {case.target:<28} {len(case.hits):>4}  {high:>4}  "
+              f"{stream.duration:.1f}s")
+    hits = sum(len(case.hits) for case, _ in cases)
+    changed = any(stream.diff_new or stream.diff_gone or stream.changes
+                  for _case, stream in cases)
+    if CFG.fail_on_hit and hits:
+        return 3, cases
+    if CFG.fail_on_change and changed:
+        return 4, cases
+    return 0, cases
+
+
+def run_watch(conn, target: str, target_type: str) -> int:
+    while True:
+        case, stream = run_single(conn, target, target_type)
+        render_board(case)
+        report(case, stream)
+        notify_change(case, stream)
+        sys.stdout.flush()
+        next_at = datetime.now() + timedelta(seconds=CFG.watch or 0)
+        print(f"\n  next check: {next_at.strftime('%Y-%m-%d %H:%M:%S')} "
+              f"(ctrl+c to stop)\n", flush=True)
+        try:
+            time.sleep(CFG.watch or 0)
+        except KeyboardInterrupt:
+            return 130
+
+
+def _write_output(path: str, text: str) -> None:
+    if path == "-":
+        print(text)
+    else:
+        _atomic_write_text(Path(path).expanduser(), text)
+
+
+def list_sites_command() -> int:
+    sites: List[dict]
+    if CFG.full or CFG.no_bundle:
+        async def collect():
+            async with aiohttp.ClientSession(headers=HEADERS) as session:
+                stream = Stream()
+                return await load_sites(session, stream, full=CFG.full,
+                                        no_bundle=CFG.no_bundle)
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                sites = asyncio.run(collect())
+        except Exception as exc:
+            sys.stderr.write(f"  error: {exc}\n")
+            return 1
+    else:
+        sites = list(BUNDLED)
+    if CFG.sites_file:
+        known = {site["name"] for site in sites}
+        sites.extend(site for site in load_custom_sites(CFG.sites_file)
+                     if site["name"] not in known)
+    sites = dedupe_sites(filter_sites(sites))
+    if CFG.top:
+        sites = sites[:CFG.top]
+    sites = sorted(sites, key=lambda site: site.get("name", ""))
+    if CFG.json_out is not None:
+        payload = [{"name": site["name"],
+                    "category": site.get("category", "other"),
+                    "url": site.get("url_tpl", "")} for site in sites]
+        _write_output(CFG.json_out,
+                      json.dumps(payload, indent=2) + "\n")
+    else:
+        print(f"{len(sites)} sites")
+        for site in sites:
+            print(f"  {site['name']:<22} {site.get('category', 'other'):<8} "
+                  f"{site.get('url_tpl', '')}")
+    return 0
+
+
+def _export_single(case, stream) -> None:
+    if CFG.json_out is not None:
+        text = json.dumps(case_payload(case, stream), indent=2, default=str)
+        _write_output(CFG.json_out, text + "\n")
+        if CFG.json_out != "-":
+            print(f"json written: {CFG.json_out}", file=sys.stderr)
+    if CFG.csv_out is not None:
+        if CFG.csv_out == "-":
+            writer = csv.writer(sys.stdout)
+            writer.writerow(["target", "source", "kind", "title", "detail",
+                             "url", "confidence"])
+            for hit in case.hits:
+                writer.writerow([case.target, hit.source, hit.kind, hit.title,
+                                 hit.detail, hit.url, hit.confidence])
+        else:
+            path = export_csv(case.hits, Path(CFG.csv_out).expanduser(),
+                              case.target)
+            print(f"csv written: {path}", file=sys.stderr)
+    if CFG.html_out is not None:
+        if CFG.html_out == "-":
+            _write_output("-", export_html(case, stream, OUTDIR / ".stdout.html")
+                          .read_text(encoding="utf-8"))
+        else:
+            path = export_html(case, stream, Path(CFG.html_out).expanduser())
+            print(f"html written: {path}", file=sys.stderr)
+    if CFG.md_out is not None:
+        if CFG.md_out == "-":
+            _write_output("-", export_markdown(
+                case, stream, OUTDIR / ".stdout.md").read_text(encoding="utf-8"))
+        else:
+            path = export_markdown(case, stream, Path(CFG.md_out).expanduser())
+            print(f"md written: {path}", file=sys.stderr)
+
+
+def _export_batch(cases) -> None:
+    if CFG.json_out is not None:
+        text = json.dumps(batch_payload(cases), indent=2, default=str)
+        _write_output(CFG.json_out, text + "\n")
+        if CFG.json_out != "-":
+            print(f"json written: {CFG.json_out}", file=sys.stderr)
+    if CFG.csv_out is not None:
+        if CFG.csv_out == "-":
+            writer = csv.writer(sys.stdout)
+            writer.writerow(["target", "source", "kind", "title", "detail",
+                             "url", "confidence"])
+            for case, _stream in cases:
+                for hit in case.hits:
+                    writer.writerow([case.target, hit.source, hit.kind,
+                                     hit.title, hit.detail, hit.url,
+                                     hit.confidence])
+        else:
+            path = export_batch_csv(cases, Path(CFG.csv_out))
+            print(f"csv written: {path}", file=sys.stderr)
+
+
+def main(argv: Optional[Iterable[str]] = None) -> int:
+    global CFG
+    CFG = parse_args(argv)
+    _stdio_setup()
+    apply_data_dir()
+    ensure_data_dir()
+    apply_runtime_headers()
+    init_color()
+
+    if CFG.audit:
+        if CFG.target or CFG.input_file:
+            sys.stderr.write("\n  error: --audit does not take a target\n")
+            return 2
+        if CFG.no_wmn:
+            sys.stderr.write("\n  error: --audit needs WhatsMyName; drop --no-wmn\n")
+            return 2
+        return asyncio.run(audit_wmn(CFG.audit))
+
+    if CFG.list_sites:
+        if CFG.csv_out or CFG.html_out or CFG.md_out:
+            sys.stderr.write("\n  error: --list-sites supports only --json "
+                             "or plain text\n")
+            return 2
+        return list_sites_command()
+
+    if not CFG.target and not CFG.input_file:
+        if not sys.stdin.isatty():
+            sys.stderr.write("usage: tdox TARGET [options]\n"
+                             "run 'tdox --help' for details\n")
+            return 2
+        conn = db_init()
+        try:
+            boot()
+            menu(conn)
+        except KeyboardInterrupt:
+            return 130
+        finally:
+            conn.close()
+        return 0
+
+    if CFG.watch and (CFG.input_file or CFG.json_out or CFG.csv_out
+                      or CFG.html_out or CFG.md_out):
+        sys.stderr.write("\n  error: --watch cannot be combined with batch "
+                         "input or exports\n")
+        return 2
+    if CFG.input_file and (CFG.html_out or CFG.md_out):
+        sys.stderr.write("\n  error: --html and --md need a single target\n")
+        return 2
+
+    conn = db_init()
+    try:
+        if CFG.input_file:
+            targets = _prepare_targets()
+            if not targets:
+                sys.stderr.write("\n  error: no valid targets in input file\n")
+                return 2
+            suppress = CFG.json_out == "-" or CFG.csv_out == "-"
+            redirect = (contextlib.redirect_stdout(sys.stderr)
+                        if suppress else contextlib.nullcontext())
+            with redirect:
+                if not CFG.no_banner:
+                    boot()
+                code, cases = run_batch(conn, targets)
+            _export_batch(cases)
+            return code
+
+        target = (CFG.target or "").strip()
+        target_type = CFG.target_type or detect_target_type(target)
+        try:
+            target = validate_target(target, target_type)
+        except ValueError as exc:
+            sys.stderr.write(f"\n  error: {exc}\n")
+            return 2
+
+        if CFG.watch:
+            if not CFG.no_banner:
+                boot()
+            return run_watch(conn, target, target_type)
+
+        suppress = any(value == "-" for value in
+                       (CFG.json_out, CFG.csv_out, CFG.html_out, CFG.md_out))
+        redirect = (contextlib.redirect_stdout(sys.stderr)
+                    if suppress else contextlib.nullcontext())
+        with redirect:
+            if not CFG.no_banner:
+                boot()
+            case, stream = run_single(conn, target, target_type)
+            render_board(case)
+            report(case, stream)
+        _export_single(case, stream)
+        notify_change(case, stream)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        sys.stderr.write(f"\n  error: {exc}\n")
+        if os.environ.get("TDOX_DEBUG"):
+            import traceback
+            traceback.print_exc()
+        return 1
+    finally:
+        conn.close()
+
+    if CFG.fail_on_hit and case.hits:
+        return 3
+    if CFG.fail_on_change and (stream.diff_new or stream.diff_gone
+                               or stream.changes):
+        return 4
+    return 0
 
 
 if __name__ == "__main__":
-    if _cli_target:
-        target = _cli_target
-        t = "email" if "@" in target else "username"
-        if SNOWFLAKE_RE.match(target):
-            t = "discord_id"
-        elif "." in target and "@" not in target:
-            try:
-                all(int(p) for p in target.split("."))
-                t = "ip"
-            except ValueError:
-                t = "domain"
-        boot()
-        case, stream = asyncio.run(run_case(target, t, _cli_top,
-                                             _cli_full, _cli_no_bundle))
-        conn = db_init()
-        save_case(conn, case)
-        render_board(case)
-        report(case, stream)
-    else:
-        boot()
-        try:
-            menu()
-        except KeyboardInterrupt:
-            sys.exit(0)
+    sys.exit(main())
