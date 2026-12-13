@@ -103,6 +103,17 @@ class IdentityTests(unittest.TestCase):
     def test_strip_tags(self):
         self.assertEqual(Tdox.strip_tags("a <img src=x> b"), "a b")
 
+    def test_schemeless_blog_gets_https(self):
+        case = self.case(hit("github", blog="danabra.mov"))
+        links = [row["value"] for row in Tdox.build_identity(case)["links"]]
+        self.assertEqual(links, ["https://danabra.mov"])
+
+    def test_bad_link_is_dropped(self):
+        case = self.case(hit("mastodon",
+                             links=["http://www", "https://ok.example/a"]))
+        links = [row["value"] for row in Tdox.build_identity(case)["links"]]
+        self.assertEqual(links, ["https://ok.example/a"])
+
     def test_identity_tool_takes_three_kinds(self):
         spec = Tdox.TOOLKIT["identity"]
         for kind in ("username", "email", "phone"):

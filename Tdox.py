@@ -5610,12 +5610,48 @@ async def github_identity(session, username, stream, limiter=None):
                     continue
                 if (email, name) not in pairs:
                     pairs.append((email, name))
-    for email, name in pairs[:5]:
+    repos = await _json_page(
+        session, base + "/repos",
+        params={"sort": "pushed", "per_page": 6, "type": "owner"},
+        headers=gh_headers, limiter=limiter)
+    if isinstance(repos, list):
+        seen_emails = {email for email, _ in pairs}
+        for repo in repos[:4]:
+            if not isinstance(repo, dict) or repo.get("fork"):
+                continue
+            name = str(repo.get("name") or "")
+            owner = str((repo.get("owner") or {}).get("login") or "")
+            if not name or not owner:
+                continue
+            commits = await _json_page(
+                session, f"https://api.github.com/repos/{owner}/{name}/commits",
+                params={"author": username, "per_page": 20},
+                headers=gh_headers, limiter=limiter)
+            if not isinstance(commits, list):
+                continue
+            for item in commits[:20]:
+                author = ((item or {}).get("commit") or {}).get("author") or {}
+                email = str(author.get("email") or "").strip().lower()
+                author_name = str(author.get("name") or "").strip()
+                if "@" not in email or email in seen_emails:
+                    continue
+                if email.endswith("@users.noreply.github.com"):
+                    continue
+                if "[bot]" in email or author_name.endswith("[bot]"):
+                    continue
+                seen_emails.add(email)
+                pairs.append((email, author_name))
+                if len(pairs) >= 8:
+                    break
+            if len(pairs) >= 8:
+                break
+
+    for email, name in pairs[:6]:
         detail = "author email in public commits"
-        if name:
+        if name and not name.endswith("[bot]"):
             detail += f"  name={name}"
         hit = Hit("github-commits", "identity", email, detail=detail,
-                  url=f"https://github.com/{username}", confidence=90,
+                  url=f"https://github.com/{username}", confidence=92,
                   extra={"email": email, "name": name})
         await stream.emit(hit)
         hits.append(hit)
@@ -5644,7 +5680,8 @@ async def mastodon_profile(session, username, stream, limiter=None):
             if not value:
                 continue
             for url in re.findall(r"https?://[^\s<>\"']+", value):
-                if url not in links:
+                host = urlparse(url).netloc
+                if "." in host and url not in links:
                     links.append(url)
             if any(word in label for word in ("location", "where", "based",
                                               "city", "country")) and not location:
@@ -5772,16 +5809,24 @@ def _identity_links(hit: Hit) -> List[str]:
                     out.append(item)
     for key in ("blog", "website", "uri"):
         value = extra.get(key)
-        if isinstance(value, str) and value.startswith("http"):
-            out.append(value)
+        if isinstance(value, str) and value.strip():
+            value = value.strip()
+            if "://" not in value:
+                value = "https://" + value.lstrip("/")
+            if value.startswith("http"):
+                out.append(value)
     twitter = extra.get("twitter_username")
     if isinstance(twitter, str) and twitter.strip():
         out.append("https://x.com/" + twitter.strip().lstrip("@"))
     clean: List[str] = []
     for url in out:
         url = url.strip().rstrip(".,)")
-        if url.startswith("http") and url not in clean:
-            clean.append(url)
+        if not url.startswith("http") or url in clean:
+            continue
+        host = urlparse(url).netloc
+        if "." not in host or " " in url or len(url) < 12:
+            continue
+        clean.append(url)
     return clean[:10]
 
 

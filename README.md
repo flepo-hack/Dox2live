@@ -284,7 +284,8 @@ the terminal report.
 - **Identity card.** Real name, location, email, phone and links, merged
   from every hit with the source and a confidence for each value.
 - **GitHub deep fields.** Social accounts, GPG key emails, SSH key
-  fingerprints and commit author emails, all from public endpoints.
+  fingerprints and commit author emails from the most recently pushed
+  repos. All from public endpoints, no login.
 - **GitHub HTML fallback.** When the API limit is gone, the profile page
   still gives name, company, location and website.
 - **Mastodon profile fields.** Display name, bio, location and links from
@@ -553,7 +554,7 @@ shown with their source and are not proof.
 python3 -m unittest discover -s tests -v
 ```
 
-151 tests cover signal parsing, verification, bot walls, catch-all probes,
+154 tests cover signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
