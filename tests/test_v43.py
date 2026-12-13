@@ -118,6 +118,55 @@ class ExposureTests(unittest.TestCase):
     def test_empty(self):
         self.assertFalse(Tdox.exposure_summary(self.case())["found"])
 
+    def test_same_handle_counts_stay_apart(self):
+        case = self.case(
+            Tdox.Hit("leakcheck", "exposure", "5 leaked records",
+                     extra={"records": 5}),
+            Tdox.Hit("leakcheck", "breach", "BigOne"),
+            Tdox.Hit("leakcheck", "exposure", "40 leaked records",
+                     extra={"records": 40, "same_handle": True}),
+            Tdox.Hit("hudsonrock", "infostealer", "PC",
+                     extra={"same_handle": True}),
+        )
+        summary = Tdox.exposure_summary(case)
+        self.assertEqual(summary["records"], 5)
+        self.assertEqual(summary["weak_records"], 40)
+        self.assertEqual(summary["breaches"], 1)
+        self.assertEqual(summary["stealers"], 0)
+        self.assertEqual(summary["weak_stealers"], 1)
+
+    def test_reported_breach_total_is_kept(self):
+        case = self.case(
+            Tdox.Hit("xposedornot", "exposure", "37 breach sources",
+                     extra={"breaches": 37}))
+        self.assertEqual(Tdox.exposure_summary(case)["breaches"], 37)
+
+
+class ReadabilityTests(unittest.TestCase):
+
+    def test_clip_cuts_at_a_word(self):
+        clipped = Tdox._clip("The quick brown fox jumps over the lazy dog", 20)
+        self.assertLessEqual(len(clipped), 20)
+        self.assertTrue(clipped.endswith("…"))
+        self.assertNotIn("jum", clipped)
+
+    def test_clip_keeps_short_text(self):
+        self.assertEqual(Tdox._clip("short", 20), "short")
+        self.assertEqual(Tdox._clip("a\n b", 20), "a b")
+
+    def test_plural(self):
+        self.assertEqual(Tdox._plural(1, "leaked record"), "leaked record")
+        self.assertEqual(Tdox._plural(2, "leaked record"), "leaked records")
+
+    def test_target_phone_is_not_a_lead(self):
+        case = Tdox.Case("c", "+14155550100", "phone", "2026-01-01")
+        case.hits = [Tdox.Hit("phone", "number", "+14155550100",
+                              detail="number +14155550100",
+                              extra={"note": "+14155550100"})]
+        dossier = Tdox.build_identity(case)
+        self.assertEqual(dossier["phones"][0]["confidence"], 90)
+        self.assertTrue(dossier["phones"][0]["own"])
+
 
 class ToolTests(unittest.IsolatedAsyncioTestCase):
 

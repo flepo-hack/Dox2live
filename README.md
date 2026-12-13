@@ -608,7 +608,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-170 tests cover signal parsing, verification, bot walls, catch-all probes,
+176 tests cover signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
