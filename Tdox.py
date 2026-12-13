@@ -979,6 +979,23 @@ def init_color() -> None:
              and not os.environ.get("NO_COLOR"))
 
 
+def _clip(text: object, width: int) -> str:
+    """Cut text at a word boundary and mark the cut with an ellipsis."""
+    value = " ".join(str(text or "").split())
+    if width <= 1 or len(value) <= width:
+        return value[:max(0, width)]
+    cut = value[:width - 1]
+    space = cut.rfind(" ")
+    if space >= max(10, width // 2):
+        cut = cut[:space]
+    return cut.rstrip(" ,;:·-") + "…"
+
+
+def _plural(count: int, one: str, many: Optional[str] = None) -> str:
+    """Pick the singular or plural form for a count."""
+    return one if count == 1 else (many or one + "s")
+
+
 def _stdio_setup() -> None:
     if hasattr(signal, "SIGPIPE"):
         try:
@@ -2125,7 +2142,7 @@ BANNER = [
     "      ██║   ██║  ██║██║   ██║ ██╔██╗ ",
     "      ██║   ██████╔╝╚██████╔╝██╔╝ ██╗",
     "      ╚═╝   ╚═════╝  ╚═════╝ ╚═╝  ╚═╝",
-    "       investigation engine v43",
+    f"       investigation engine v{VERSION}",
 ]
 
 
@@ -2208,9 +2225,10 @@ class Stream:
             self.hits.append(h)
             self._clear_line()
             if not CFG.quiet and not self.silent:
-                detail = (h.detail or "")[:70]
+                detail = _clip(h.detail, 70)
                 line = (f"  {c('36', 'FOUND')} [{self.n}] "
-                        f"{c('1', h.source.upper())} — {h.title[:50]}")
+                        f"{c('1', h.source.upper())} — "
+                        f"{_clip(h.title, 50)}")
                 if detail:
                     line += f"  {c('90', '— ' + detail)}"
                 print(line, file=sys.stderr)
@@ -4075,6 +4093,7 @@ async def discord_risk_pass(session, user_id, user, connections, created,
         for hit in rows:
             hit.confidence = min(hit.confidence, 65)
             hit.extra["attribution"] = "weak"
+            hit.extra["same_handle"] = True
             if "same handle" not in hit.detail:
                 hit.detail = (hit.detail + "  same handle, not proof").strip()
         breach_hits.extend(rows)
@@ -4370,7 +4389,9 @@ async def keybase_proofs(session, username, stream):
     h = Hit("keybase", "identity",
             u.get("basics", {}).get("username", username),
             detail="  ".join(parts),
-            url=f"https://keybase.io/{username}", confidence=95)
+            url=f"https://keybase.io/{username}", confidence=95,
+            extra={"name": profile.get("full_name"),
+                   "location": profile.get("location")})
     await stream.emit(h)
     hits.append(h)
     for p in proofs[:5]:
@@ -4434,7 +4455,7 @@ async def xposedornot(session, email, stream):
     hits.append(summary)
     for row in parsed["breaches"][:15]:
         hit = Hit("xposedornot", "breach", row["name"],
-                  detail=row["details"][:90], confidence=80,
+                  detail=_clip(row["details"], 110), confidence=80,
                   extra={"domain": row["domain"]})
         await stream.emit(hit)
         hits.append(hit)
@@ -5615,31 +5636,68 @@ def dnsbl_reason(values: Any) -> str:
 
 
 def exposure_summary(case: Case) -> dict:
-    """Breaches, infostealer records and exposed data classes in one place."""
+    """Breaches, infostealer records and exposed data classes in one place.
+
+    Counts from a leaked username are kept apart from counts that belong to
+    the target itself, so the headline never claims a shared handle as proof.
+    """
     sources: List[str] = []
+    weak_sources: List[str] = []
     fields: List[str] = []
     records = 0
+    weak_records = 0
+    reported_breaches = 0
+    weak_reported = 0
     stealers = 0
+    weak_stealers = 0
     found = False
     for hit in case.hits:
         if hit.kind not in ("breach", "infostealer", "exposure"):
             continue
         found = True
         extra = hit.extra or {}
+        weak = bool(extra.get("same_handle"))
         if hit.kind == "infostealer":
-            stealers += 1
-        if hit.kind == "breach" and hit.title and hit.title not in sources:
-            sources.append(hit.title)
+            if weak:
+                weak_stealers += 1
+            else:
+                stealers += 1
+        if hit.kind == "breach" and hit.title:
+            bucket = weak_sources if weak else sources
+            if hit.title not in bucket:
+                bucket.append(hit.title)
+        for name in extra.get("sources") or []:
+            if not isinstance(name, str):
+                name = (name or {}).get("name") if isinstance(name, dict) else ""
+            if name:
+                bucket = weak_sources if weak else sources
+                if name not in bucket:
+                    bucket.append(name)
+        try:
+            reported = max(0, int(extra.get("breaches") or 0))
+        except (TypeError, ValueError):
+            reported = 0
+        if weak:
+            weak_reported = max(weak_reported, reported)
+        else:
+            reported_breaches = max(reported_breaches, reported)
         for field in extra.get("fields") or []:
             if isinstance(field, str) and field not in fields:
                 fields.append(field)
         try:
-            records = max(records, int(extra.get("records") or 0))
+            count = max(0, int(extra.get("records") or 0))
         except (TypeError, ValueError):
-            pass
-    return {"found": found, "records": records, "breaches": len(sources),
-            "stealers": stealers, "sources": sources[:12],
-            "fields": fields[:12]}
+            count = 0
+        if weak:
+            weak_records = max(weak_records, count)
+        else:
+            records = max(records, count)
+    return {"found": found, "records": records,
+            "breaches": max(len(sources), reported_breaches),
+            "stealers": stealers, "weak_records": weak_records,
+            "weak_breaches": max(len(weak_sources), weak_reported),
+            "weak_stealers": weak_stealers, "sources": sources[:12],
+            "weak_sources": weak_sources[:12], "fields": fields[:12]}
 
 
 async def hudson_rock_username(session, username, stream):
@@ -5686,6 +5744,7 @@ async def username_leaks(session, username, stream):
     for hit in rows:
         hit.confidence = min(hit.confidence, 65)
         hit.extra["attribution"] = "weak"
+        hit.extra["same_handle"] = True
         if "same handle" not in hit.detail:
             hit.detail = (hit.detail + "  same handle, not proof").strip()
     return rows
@@ -6181,7 +6240,8 @@ def build_identity(case: Case) -> dict:
         entry = buckets[bucket].get(value)
         if entry is None:
             entry = {"value": value, "sources": [], "weight": 0,
-                     "priority": 1}
+                     "priority": 1,
+                     "own": value.strip().lower() == handle.lower()}
             buckets[bucket][value] = entry
         entry["priority"] = max(entry["priority"],
                                 IDENTITY_PRIORITY.get(source, 1))
@@ -6219,9 +6279,13 @@ def build_identity(case: Case) -> dict:
             confidence = min(cap, base + per * (len(entry["sources"]) - 1)
                              + min(3, entry["weight"]) * 4
                              + 6 * (entry["priority"] - 1))
+            if entry.get("own"):
+                # The value is the target itself, not a shared handle.
+                confidence = max(confidence, 90)
             rows.append({"value": entry["value"],
                          "sources": entry["sources"],
                          "priority": entry["priority"],
+                         "own": bool(entry.get("own")),
                          "confidence": confidence})
         rows.sort(key=lambda row: (-row["priority"], -len(row["sources"]),
                                    -row["confidence"], row["value"].lower()))
@@ -6269,18 +6333,37 @@ def render_exposure(case: Case) -> None:
         return
     bits = []
     if summary.get("records"):
-        bits.append(f"{summary['records']} leaked records")
+        bits.append(f"{summary['records']} "
+                    f"{_plural(summary['records'], 'leaked record')}")
     if summary.get("breaches"):
-        bits.append(f"{summary['breaches']} breach sources")
+        bits.append(f"{summary['breaches']} "
+                    f"{_plural(summary['breaches'], 'breach source')}")
     if summary.get("stealers"):
-        bits.append(f"{summary['stealers']} stealer logs")
-    print(f"  {c('31', 'EXPOSURE')}  {c('1', ' · '.join(bits))}")
+        bits.append(f"{summary['stealers']} "
+                    f"{_plural(summary['stealers'], 'stealer log')}")
+    if bits:
+        print(f"  {c('31', 'EXPOSURE')}  {c('1', ' · '.join(bits))}")
+    else:
+        print(f"  {c('31', 'EXPOSURE')}  {c('90', 'no confirmed leak yet')}")
     if summary.get("fields"):
         print(f"    {c('90', 'data classes:')} "
-              f"{', '.join(summary['fields'][:8])}")
+              f"{_clip(', '.join(summary['fields'][:8]), 96)}")
     if summary.get("sources"):
         print(f"    {c('90', 'breach sources:')} "
-              f"{', '.join(summary['sources'][:6])}")
+              f"{_clip(', '.join(summary['sources'][:6]), 96)}")
+    weak = []
+    if summary.get("weak_records"):
+        weak.append(f"{summary['weak_records']} "
+                    f"{_plural(summary['weak_records'], 'leaked record')}")
+    if summary.get("weak_breaches"):
+        weak.append(f"{summary['weak_breaches']} "
+                    f"{_plural(summary['weak_breaches'], 'breach source')}")
+    if summary.get("weak_stealers"):
+        weak.append(f"{summary['weak_stealers']} "
+                    f"{_plural(summary['weak_stealers'], 'stealer log')}")
+    if weak:
+        print(f"    {c('90', 'same handle, not proof:')} "
+              f"{_clip(' · '.join(weak), 88)}")
     print()
 
 
@@ -6289,17 +6372,23 @@ def render_dossier(case: Case) -> None:
     if not dossier.get("found"):
         return
     print(f"  {c('36', 'IDENTITY')}  {c('90', 'real data, with its sources')}")
+    sources_seen = len(dossier.get("sources") or [])
+    weak_seen = False
     for label, key in IDENTITY_ROWS:
         rows = dossier.get(key) or []
         for row in rows[:3]:
             sources = ", ".join(row["sources"][:3])
-            value = c("1", row["value"][:58])
-            note = c("90", f"  [{sources}] conf={row['confidence']}")
-            print(f"    {label:<9} {value}{note}")
-        sources_seen = len(dossier.get("sources") or [])
+            value = c("1", _clip(row["value"], 58))
+            note = f"  [{sources}] conf={row['confidence']}"
+            if (row["confidence"] < 70 and not row.get("own")
+                    and case.target_type == "username"):
+                note += " · lead"
+                weak_seen = True
+            print(f"    {label:<9} {value}{c('90', note)}")
     score = str(dossier.get("confidence", 0)) + "%"
+    tail = " · lead = same handle, not proof" if weak_seen else ""
     print(f"    {c('90', 'identity confidence')} {c('33', score)}  "
-          f"{c('90', str(sources_seen) + ' sources')}")
+          f"{c('90', str(sources_seen) + ' sources' + tail)}")
     print()
 
 
@@ -6349,8 +6438,8 @@ def dossier_command(target: str, target_type: str) -> int:
         return 0
     print(f"  {c('90', 'raw hits:')}")
     for hit in case.hits[:12]:
-        print(f"    · [{hit.source}] {hit.title[:50]}"
-              f"  {c('90', (hit.detail or '')[:60])}")
+        print(f"    · [{hit.source}] {_clip(hit.title, 50)}"
+              f"  {c('90', _clip(hit.detail, 60))}")
     print()
     return 0
 
@@ -6457,7 +6546,7 @@ def list_tools_command() -> int:
         return 0
     print(f"{len(TOOLKIT)} modules — run one with: tdox TARGET --tool NAME\n")
     for name, spec in sorted(TOOLKIT.items()):
-        print(f"  {name:<14} {', '.join(spec['kinds']):<20} {spec['help']}")
+        print(f"  {name:<14} {', '.join(spec['kinds']):<24} {spec['help']}")
     print("\n  types: username, email, discord_id, phone, ip, domain, "
           "wallet, url")
     return 0
@@ -6940,7 +7029,8 @@ def render_board(case: Case) -> None:
     print()
     print(f"  CASE:   {c('36', case.case_id)}")
     print(f"  TARGET: {case.target}  ({case.target_type})")
-    print(f"  HITS:   {len(case.hits)}   PINS: {len(case.pins)}\n")
+    pins = f"   PINS: {len(case.pins)}" if case.pins else ""
+    print(f"  HITS:   {len(case.hits)}{pins}\n")
     render_dossier(case)
     render_exposure(case)
 
@@ -6955,9 +7045,10 @@ def render_board(case: Case) -> None:
         for idx, hit in groups[source][:15]:
             pin = c("33", "*") if idx in case.pins else " "
             conf = f" {c('90', 'conf=' + str(hit.confidence))}" if hit.confidence else ""
-            print(f"   {pin} [{idx:>3}] {hit.kind:<14} {hit.title[:55]}{conf}")
+            print(f"   {pin} [{idx:>3}] {hit.kind:<14} "
+                  f"{_clip(hit.title, 55)}{conf}")
             if hit.detail:
-                print(f"        {c('90', hit.detail[:100])}")
+                print(f"        {c('90', _clip(hit.detail, 100))}")
             if hit.url:
                 print(f"        {c('34', hit.url)}")
         print()
@@ -6975,9 +7066,6 @@ def report(case: Case, stream: Optional[Stream]) -> None:
     print(f"\n{c('36', '═' * 66)}")
     print(f"  {c('1;36', 'REPORT')} — {case.target}")
     print(f"{c('36', '═' * 66)}\n")
-
-    render_dossier(case)
-    render_exposure(case)
 
     high = [h for h in case.hits if h.confidence >= 85]
     mid = [h for h in case.hits if 60 <= h.confidence < 85]
@@ -6998,13 +7086,14 @@ def report(case: Case, stream: Optional[Stream]) -> None:
         print(f"  {c('36', 'IDENTITY CLUSTERS')}")
         for cluster in case.clusters[:6]:
             members = cluster.get("members") or []
-            print(f"    {c('1', str(cluster.get('label', '?'))[:40])} "
+            print(f"    {c('1', _clip(cluster.get('label', '?'), 40))} "
                   f"score {cluster.get('score', 0)}"
                   f" · {len(members)} profiles")
             if cluster.get("evidence"):
-                print(f"      {c('90', ', '.join(cluster['evidence']))}")
+                print(f"      {c('90', _clip(', '.join(cluster['evidence']), 80))}")
             for member in members[:4]:
-                print(f"      · [{member['source']}] {str(member['title'])[:50]}")
+                print(f"      · [{member['source']}] "
+                      f"{_clip(member['title'], 50)}")
         print()
 
     if stream and stream.reject_reasons:
@@ -7018,7 +7107,8 @@ def report(case: Case, stream: Optional[Stream]) -> None:
     if pivots:
         print(f"  {c('36', 'CONNECTION PIVOTS')}")
         for hit in pivots:
-            print(f"    · [{hit.source}] {hit.kind}: {hit.title[:55]}")
+            print(f"    · [{hit.source}] {hit.kind}: "
+                  f"{_clip(hit.title, 55)}")
         print()
 
     discord_hits = [h for h in case.hits
@@ -7026,16 +7116,17 @@ def report(case: Case, stream: Optional[Stream]) -> None:
     if discord_hits:
         print(f"  {c('36', 'DISCORD')}")
         for hit in discord_hits:
-            print(f"    · [{hit.source}] {hit.kind}: {hit.title[:55]}")
+            print(f"    · [{hit.source}] {hit.kind}: "
+                  f"{_clip(hit.title, 55)}")
             if hit.detail:
-                print(f"      {c('90', hit.detail[:90])}")
+                print(f"      {c('90', _clip(hit.detail, 90))}")
         print()
 
     if stream and stream.changes:
         print(f"  {c('36', 'CHANGED FIELDS')}")
         for change in stream.changes[:12]:
-            before = str(change.get("before") or "-")[:38]
-            after = str(change.get("after") or "-")[:38]
+            before = _clip(change.get("before") or "-", 38)
+            after = _clip(change.get("after") or "-", 38)
             print(f"    ~ [{change['source']}] {change['field']}: "
                   f"{before} -> {after}")
         print()
@@ -7043,9 +7134,9 @@ def report(case: Case, stream: Optional[Stream]) -> None:
     if stream and (stream.diff_new or stream.diff_gone):
         print(f"  {c('36', 'CHANGES SINCE LAST RUN')}")
         for hit in stream.diff_new[:10]:
-            print(f"    {c('32', '+')} [{hit.source}] {hit.title[:55]}")
+            print(f"    {c('32', '+')} [{hit.source}] {_clip(hit.title, 55)}")
         for hit in stream.diff_gone[:10]:
-            print(f"    {c('31', '-')} [{hit.source}] {hit.title[:55]}")
+            print(f"    {c('31', '-')} [{hit.source}] {_clip(hit.title, 55)}")
         print()
 
     if not case.hits:
@@ -7156,10 +7247,13 @@ def export_markdown(case: Case, stream: Optional[Stream] = None,
                   "| --- | --- | --- | --- |"]
         for label, key in IDENTITY_ROWS:
             for row in (dossier.get(key) or [])[:5]:
+                lead = (" (lead)" if row["confidence"] < 70
+                        and not row.get("own")
+                        and case.target_type == "username" else "")
                 lines.append(
                     f"| {label} | {_md_cell(row['value'])} | "
                     f"{_md_cell(', '.join(row['sources']))} | "
-                    f"{row['confidence']} |")
+                    f"{row['confidence']}{lead} |")
         lines += ["", f"Identity confidence: **{dossier.get('confidence', 0)}%**",
                   ""]
     exposure = case.exposure or exposure_summary(case)
@@ -7176,6 +7270,18 @@ def export_markdown(case: Case, stream: Optional[Stream] = None,
                          ", ".join(exposure["fields"][:10]))
         if exposure.get("sources"):
             lines.append("- sources: " + ", ".join(exposure["sources"][:8]))
+        weak = []
+        if exposure.get("weak_records"):
+            weak.append(f"{exposure['weak_records']} "
+                        f"{_plural(exposure['weak_records'], 'leaked record')}")
+        if exposure.get("weak_breaches"):
+            weak.append(f"{exposure['weak_breaches']} "
+                        f"{_plural(exposure['weak_breaches'], 'breach source')}")
+        if exposure.get("weak_stealers"):
+            weak.append(f"{exposure['weak_stealers']} "
+                        f"{_plural(exposure['weak_stealers'], 'stealer log')}")
+        if weak:
+            lines.append("- same handle, not proof: " + " · ".join(weak))
         lines.append("")
     lines += ["", "## Hits", "",
               "| source | kind | title | detail | confidence | url |",
@@ -7306,6 +7412,60 @@ def export_html(case: Case, stream: Optional[Stream] = None,
         'twitter:title) and negative evidence. Evidence records the HTTP '
         'status, a content hash and the retrieval time. No paid breach or '
         'credit data is used.</p>')
+    identity = case.dossier or build_identity(case)
+    identity_html = ""
+    if identity.get("found"):
+        rows_id = []
+        for label, key in IDENTITY_ROWS:
+            for row in (identity.get(key) or [])[:5]:
+                lead = (' <span class=lead>lead</span>'
+                        if row["confidence"] < 70 and not row.get("own")
+                        and case.target_type == "username" else "")
+                rows_id.append(
+                    f"<tr><td>{esc(label)}</td>"
+                    f"<td><b>{esc(str(row['value']))}</b></td>"
+                    f"<td>{esc(', '.join(row['sources']))}</td>"
+                    f"<td>{row['confidence']}{lead}</td></tr>")
+        identity_html = (
+            f"<h2>Identity <small>{identity.get('confidence', 0)}% · "
+            f"{len(identity.get('sources') or [])} sources</small></h2>"
+            "<p class=meta>lead = same handle, not proof</p>"
+            "<table><thead><tr><th>field</th><th>value</th><th>sources</th>"
+            "<th>confidence</th></tr></thead><tbody>"
+            + "".join(rows_id) + "</tbody></table>")
+    exposure = case.exposure or exposure_summary(case)
+    exposure_html = ""
+    if exposure.get("found"):
+        chips = []
+        for value, label in ((exposure.get("records"), "leaked record"),
+                             (exposure.get("breaches"), "breach source"),
+                             (exposure.get("stealers"), "stealer log")):
+            if value:
+                chips.append(f"<div class=card><b>{value}</b>"
+                             f"<span>{esc(_plural(value, label))}</span></div>")
+        weak = []
+        if exposure.get("weak_records"):
+            weak.append(f"{exposure['weak_records']} "
+                        f"{_plural(exposure['weak_records'], 'leaked record')}")
+        if exposure.get("weak_breaches"):
+            weak.append(f"{exposure['weak_breaches']} "
+                        f"{_plural(exposure['weak_breaches'], 'breach source')}")
+        if exposure.get("weak_stealers"):
+            weak.append(f"{exposure['weak_stealers']} "
+                        f"{_plural(exposure['weak_stealers'], 'stealer log')}")
+        meta = []
+        if exposure.get("fields"):
+            meta.append("<p class=meta>data classes: "
+                        + esc(", ".join(exposure["fields"][:10])) + "</p>")
+        if exposure.get("sources"):
+            meta.append("<p class=meta>breach sources: "
+                        + esc(", ".join(exposure["sources"][:8])) + "</p>")
+        if weak:
+            meta.append("<p class=meta>same handle, not proof: "
+                        + esc(" · ".join(weak)) + "</p>")
+        chips_html = ("<div class=cards>" + "".join(chips) + "</div>"
+                      if chips else "")
+        exposure_html = "<h2>Exposure</h2>" + chips_html + "".join(meta)
     doc = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7331,6 +7491,10 @@ min-width:8rem;background:#fafafa}}
 margin-bottom:.2rem}}
 .bar span{{display:block;background:#2d7a46;height:6px;border-radius:3px}}
 .ev{{color:#777;font-size:.75rem;margin-top:.25rem}}
+h2{{font-size:1.15rem;margin-top:1.8rem}}
+h2 small{{color:#777;font-weight:400;font-size:.8rem}}
+.lead{{color:#9a5b00;font-size:.7rem;border:1px solid #e2c08d;
+border-radius:3px;padding:.05rem .3rem}}
 .cluster{{border:1px solid #e2e2e2;border-radius:8px;padding:.4rem .9rem;
 margin:.6rem 0}}
 .cluster h3{{margin:.4rem 0}}
@@ -7343,6 +7507,9 @@ solid #eee;padding-top:.7rem}}
 <p class=meta>case {esc(case.case_id)} · {esc(case.target_type)} ·
 created {esc(case.created)} · {timing}</p>
 {cards}
+{identity_html}
+{exposure_html}
+<h2>Hits</h2>
 <table><thead><tr><th>source</th><th>kind</th><th>title</th>
 <th>detail</th><th>confidence</th><th>url</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table>
@@ -8491,8 +8658,17 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     if not CFG.target and not CFG.input_file:
         if not sys.stdin.isatty():
-            sys.stderr.write("usage: tdox TARGET [options]\n"
-                             "run 'tdox --help' for details\n")
+            sys.stderr.write(
+                "usage: tdox TARGET [options]\n"
+                "\n"
+                "  quick start:\n"
+                "    tdox alice                 full username scan\n"
+                "    tdox alice --dossier       identity card only\n"
+                "    tdox alice --tool leaks    breach and stealer checks\n"
+                "    tdox --doctor              check network and deps\n"
+                "    tdox --list-tools          all modules\n"
+                "\n"
+                "  run 'tdox --help' for every option\n")
             return 2
         conn = db_init()
         try:

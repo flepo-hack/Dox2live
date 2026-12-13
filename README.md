@@ -292,7 +292,9 @@ address is a much stronger key than a handle.
 - **IP fallback.** When two geo APIs fail, `ipinfo.io` still gives city,
   region, country, org and hostname.
 - **Exposure block.** Records, breaches, exposed data classes and stealer
-  logs in the terminal, the dossier, JSON and Markdown.
+  logs in the terminal, the dossier, JSON, Markdown and the HTML report.
+  Counts from a leaked handle sit on their own line: `same handle, not
+  proof`. The headline counts only data that belongs to the target.
 - **GitHub budget guard.** Before it reads repo commits, it checks the
   hourly budget. It never burns the last 12 calls on extra work.
 
@@ -302,14 +304,15 @@ Every run merges what it can prove into one card:
 
 ```
   IDENTITY  real data, with its sources
-    name      Sindre Sorhus  [github] conf=86
-    name      Sindre Sorhus  [keybase] conf=77
-    location  Thailand  [keybase] conf=70
-    location  Thailand  [github] conf=81
-    email     sindresorhus@gmail.com  [github-gpg] conf=90
+    name      Sindre Sorhus  [github, github-commits, gitlab] conf=95
+    location  Thailand  [keybase] conf=75
+    email     sindresorhus@gmail.com  [github-commits, github-gpg] conf=96
     link      https://sindresorhus.com/apps  [github] conf=90
-    identity confidence 80%  5 sources
+    identity confidence 80%  7 sources
 ```
+
+A value from a weak source (a gaming or chat profile with the same handle)
+stays visible but carries a `lead` mark. Leads are not proof.
 
 The card reads these fields from the sources that publish them:
 
