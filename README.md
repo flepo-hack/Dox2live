@@ -1,4 +1,4 @@
-# Dox2live — TDOX 42.0
+# Dox2live — TDOX 43.0
 
 TDOX is a local, read-only OSINT tool for public data. It checks usernames
 across a bundled list, the maigret registry and the WhatsMyName registry. It
@@ -8,11 +8,13 @@ profiles are clustered, and the evidence stays in local SQLite.
 
 Every run now builds an **identity card**: real name, location, email,
 phone and links, each with the source that gave it. `--dossier` shows the
-card alone in a few seconds.
+card alone in a few seconds. An **exposure block** shows leaked records,
+breach sources, exposed data classes and infostealer logs. `--tool leaks`
+runs only the leak checks.
 
 - 143 bundled sites, fast first run.
 - 4,869 unique sites with `--full` (4,579 without WhatsMyName).
-- 37 single-run modules with `--tool`.
+- 40 single-run modules with `--tool`.
 - 8 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
@@ -97,6 +99,8 @@ python3 Tdox.py +14155550100 --type phone
 python3 Tdox.py 0x742d35Cc6634C0532925a3b844Bc454e4438f44e --json eth.json
 python3 Tdox.py https://example.com --type url
 python3 Tdox.py alice --dossier
+python3 Tdox.py alice --tool leaks
+python3 Tdox.py me@example.com --tool leaks
 python3 Tdox.py alice --tool identity
 python3 Tdox.py alice --tool github
 python3 Tdox.py spotify --tool spotify
@@ -113,10 +117,10 @@ python3 Tdox.py --list-tools
 | type | input | what you get |
 | --- | --- | --- |
 | username | `alice` | grid hits, identity card, pivots, clusters |
-| email | `me@example.com` | MX, Gravatar, breach sources, reputation |
+| email | `me@example.com` | MX, Gravatar, breach sources, exposed data classes, reputation |
 | discord_id | 17-20 digits | profile, connections, risk score, leaks |
 | phone | `+14155550100` | validity, country, carrier, line type, timezones |
-| ip | `8.8.8.8` | geo, ISP, ASN, open ports, vulns, PTR |
+| ip | `8.8.8.8` | geo, ISP, ASN, ports, vulns, PTR, Spamhaus and SpamCop |
 | domain | `example.com` | DNS, RDAP, certificates, first archive snapshot |
 | wallet | BTC or ETH address | balance, transaction count, contracts, ENS |
 | url | `https://...` | title, metadata, contacts, robots and sitemap |
@@ -241,12 +245,56 @@ python3 Tdox.py example.com --tool crtsh
 python3 Tdox.py +14155550100 --tool phone --json phone.json
 ```
 
-Modules: `identity`, `github`, `gitlab`, `codeberg`, `dockerhub`, `npm`,
-`pypi`, `telegram`, `hackernews`, `reddit`, `stackoverflow`, `lichess`,
-`chesscom`, `steam`, `roblox`, `keybase`, `mastodon`, `bluesky`, `youtube`,
-`wayback`, `gravatar`, `emailrep`, `xposedornot`, `leakcheck`, `hudsonrock`,
-`mx`, `dns`, `rdap`, `crtsh`, `ip`, `ptr`, `phone`, `wallet`, `url`,
-`spotify`, `tiktok`, `dmarc`. The menu has the same list under `t`.
+Modules: `identity`, `leaks`, `hibp`, `github`, `gitlab`, `codeberg`,
+`dockerhub`, `npm`, `pypi`, `telegram`, `hackernews`, `reddit`,
+`stackoverflow`, `lichess`, `chesscom`, `steam`, `roblox`, `keybase`,
+`mastodon`, `bluesky`, `youtube`, `wayback`, `gravatar`, `emailrep`,
+`xposedornot`, `leakcheck`, `hudsonrock`, `mx`, `dns`, `rdap`, `crtsh`,
+`ip`, `dnsbl`, `ptr`, `phone`, `wallet`, `url`, `spotify`, `tiktok`,
+`dmarc`. The menu has the same list under `t`.
+
+## Exposure
+
+Every run shows a short exposure block when it finds leaks:
+
+```
+  EXPOSURE  991 leaked records · 12 breach sources · 1 stealer log
+    data classes: name, first_name, last_name, phone, address, ip, password
+    breach sources: Trello.com, AdultFriendFinder, Canva, Dropbox
+```
+
+Sources and what they give:
+
+- **LeakCheck public**: record count, breach names and dates, and the data
+  classes in the leak (name, phone, address, IP, password).
+- **XposedOrNot**: breach list, paste count and the API risk label.
+- **Hudson Rock**: infostealer records. Computer name, malware family,
+  operating system, the Windows user in the malware path, masked IP,
+  saved-login count and date.
+- **Have I Been Pwned**: only when you set `HIBP_API_KEY`. The key is free
+  for personal use with a paid plan; without the key the check is skipped
+  and nothing is claimed.
+
+A handle can belong to more than one person. Username leak hits are marked
+`same handle, not proof` and their confidence is capped at 65. An email
+address is a much stronger key than a handle.
+
+## What v43 adds
+
+- **Leak layer.** `--tool leaks` for a username, email or domain, plus
+  LeakCheck records and fields, XposedOrNot paste and risk data, optional
+  HIBP, and a fixed Hudson Rock parser (it read the wrong keys before).
+- **Infostealer detail.** Computer name, malware family, OS, the Windows
+  user from the malware path, masked IP, saved logins and date.
+- **IP blocklists.** Spamhaus ZEN, SpamCop, UCEPROTECT L1 and s5h.net
+  through DNS over HTTPS, with the listing code. Spamhaus refuses open
+  resolvers, so the other three zones cover it. `--tool dnsbl` runs alone.
+- **IP fallback.** When two geo APIs fail, `ipinfo.io` still gives city,
+  region, country, org and hostname.
+- **Exposure block.** Records, breaches, exposed data classes and stealer
+  logs in the terminal, the dossier, JSON and Markdown.
+- **GitHub budget guard.** Before it reads repo commits, it checks the
+  hourly budget. It never burns the last 12 calls on extra work.
 
 ## Identity card
 
@@ -308,7 +356,8 @@ the terminal report.
 - **Exports work with `--tool`.** `--html` and `--md` now write a report
   for one module too. Before, they wrote nothing.
 - **`tdox --doctor`.** Checks Python, modules, data directory, saved
-  tokens and the GitHub, Discord and Spotify endpoints.
+  tokens and the GitHub, Discord, Spotify, leak, infostealer and DNS
+  endpoints.
 - **Short WMN markers.** Accepted only when the page shows the queried
   handle, so generic `"id":` JSON no longer counts by itself.
 - **CI.** GitHub Actions runs the test suite on Python 3.9 and 3.12.
@@ -530,10 +579,12 @@ TDOX wins on price, transparency and control: unlimited local runs, no
 per-search fee, no account cap, full evidence for every hit, and monitoring
 that compares identifiers instead of selling a single report.
 
-It does **not** include paid breach corpora, credit headers, SSN/DOB data,
-court records, property records or carrier/CNAM data. Those are proprietary
-or regulated sources. Claims from third-party breach and infostealer APIs are
-shown with their source and are not proof.
+It does **not** include paid breach corpora, password dumps, credit headers,
+SSN/DOB data, court records, property records or carrier/CNAM data. Those
+are proprietary or regulated sources. Claims from third-party breach and
+infostealer APIs are shown with their source and are not proof. LeakCheck
+public returns record counts, breach names and data classes, not the leaked
+values. Hudson Rock returns masked IPs and masked passwords.
 
 - Cases live in `~/.tdox/cases.db` (SQLite, WAL).
 - The tool is read-only. It does not log in, post or change anything.
@@ -554,11 +605,13 @@ shown with their source and are not proof.
 python3 -m unittest discover -s tests -v
 ```
 
-154 tests cover signal parsing, verification, bot walls, catch-all probes,
+170 tests cover signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
 alias variants, clusters, evidence, alerts, config, filtering, database
 round-trips, pruning, report escaping, RDAP and DNS parsing. They also cover
 the target types, phone parsing, the tool registry, the doctor flag, the
-identity card, SSH fingerprints, phone extraction and the installer text.
+identity card, SSH fingerprints, phone extraction, stealer records,
+LeakCheck and XposedOrNot parsing, Spamhaus codes, exposure summaries and
+the installer text.

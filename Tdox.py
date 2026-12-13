@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-TDOX v42 — universal, read-only OSINT checks with an identity card.
+TDOX v43 — universal, read-only OSINT checks with an identity card.
 
 Targets: username, email, discord id, phone, ip, domain, wallet and url.
 A profile counts as a hit only when the username appears in the page's own
@@ -59,7 +59,7 @@ try:  # optional: offline phone parsing, carrier and timezone data
 except ImportError:  # pragma: no cover - optional dependency
     phonenumbers = None
 
-VERSION = "42.0"
+VERSION = "43.0"
 
 # --------------------------------------------------------------------------
 # configuration
@@ -1662,6 +1662,7 @@ class Case:
     site_results: dict = field(default_factory=dict)
     clusters: list = field(default_factory=list)
     dossier: dict = field(default_factory=dict)
+    exposure: dict = field(default_factory=dict)
 
 
 def db_init(path: Optional[Path] = None):
@@ -2124,7 +2125,7 @@ BANNER = [
     "      ██║   ██║  ██║██║   ██║ ██╔██╗ ",
     "      ██║   ██████╔╝╚██████╔╝██╔╝ ██╗",
     "      ╚═╝   ╚═════╝  ╚═════╝ ╚═╝  ╚═╝",
-    "       investigation engine v42",
+    "       investigation engine v43",
 ]
 
 
@@ -3940,41 +3941,6 @@ async def discord_username_search(session, username, stream):
                 return found
     return []
 
-async def hudson_rock_username(session, username, stream):
-    """Infostealer records that mention this username."""
-    hits = []
-    try:
-        async with session.get(
-                "https://cavalier.hudsonrock.com/api/json/v2/osint-tools/"
-                "search-by-username", params={"username": username},
-                headers=HEADERS, timeout=NORMAL) as r:
-            if r.status != 200:
-                return hits
-            data = await r.json()
-    except Exception:
-        return hits
-    if not isinstance(data, dict):
-        return hits
-    rows = data.get("stealers")
-    if not isinstance(rows, list):
-        rows = (data.get("data") or {}).get("stealers") or []
-    for row in rows[:10]:
-        if not isinstance(row, dict):
-            continue
-        h = Hit("hudsonrock", "infostealer",
-                row.get("computerName") or "infected computer",
-                detail=(f"malware={(row.get('malwarePath') or '?')[:60]}  "
-                        f"ip={row.get('ip', '?')}  "
-                        f"date={(row.get('date_compromised') or '')[:10]}"),
-                confidence=92,
-                extra={"severity": "high", "username": username,
-                       "malware": row.get("malwarePath"),
-                       "ip": row.get("ip")})
-        await stream.emit(h)
-        hits.append(h)
-    return hits
-
-
 def discord_risk_flags(user: dict, connections: List[dict],
                        created: Optional[datetime]) -> List[Tuple[str, int, str]]:
     """Public risk signals. Each tuple is (name, weight, detail)."""
@@ -4170,6 +4136,29 @@ async def discord_id_full(session, user_id, stream):
         seen.add(key)
         out.append(hit)
     return out
+
+
+_GITHUB_BUDGET = {"remaining": None, "at": 0.0}
+
+
+async def github_budget(session, headers, limiter=None) -> int:
+    """Cached core rate-limit budget, so extra calls never burn the last few."""
+    now = time.monotonic()
+    if _GITHUB_BUDGET["remaining"] is not None \
+            and now - _GITHUB_BUDGET["at"] < 120:
+        return int(_GITHUB_BUDGET["remaining"])
+    data = await _json_page(session, "https://api.github.com/rate_limit",
+                            headers=headers, limiter=limiter, timeout=10)
+    remaining = 60
+    if isinstance(data, dict):
+        core = (data.get("resources") or {}).get("core") or {}
+        try:
+            remaining = int(core.get("remaining") or 60)
+        except (TypeError, ValueError):
+            remaining = 60
+    _GITHUB_BUDGET["remaining"] = remaining
+    _GITHUB_BUDGET["at"] = now
+    return remaining
 
 
 def _gh_block(body: str, prop: str) -> str:
@@ -4423,62 +4412,96 @@ async def wayback_username(session, username, stream):
 
 
 async def xposedornot(session, email, stream):
-    hits = []
-    try:
-        async with session.get(
-            "https://api.xposedornot.com/v1/breach-analytics",
-            params={"email": email}, headers=HEADERS, timeout=NORMAL) as r:
-            if r.status != 200:
-                return hits
-            data = await r.json()
-    except Exception:
-        return hits
-    for b in (data.get("ExposedBreaches") or {}).get("breaches_details", [])[:15]:
-        h = Hit("xposedornot", "breach", b.get("breach", "?"),
-                detail=(b.get("details") or "")[:80], confidence=80)
-        await stream.emit(h)
-        hits.append(h)
+    data = await _json_page(
+        session, "https://api.xposedornot.com/v1/breach-analytics",
+        params={"email": email}, timeout=20)
+    parsed = parse_xposed(data)
+    if not parsed["breaches"] and not parsed["pastes"]:
+        return []
+    hits: List[Hit] = []
+    detail = (f"breaches={len(parsed['breaches'])}  "
+              f"pastes={parsed['pastes']}")
+    if parsed["risk"]:
+        detail += f"  risk={parsed['risk']}"
+    summary = Hit("xposedornot", "exposure",
+                  f"{len(parsed['breaches'])} breach sources",
+                  detail=detail, url="https://xposedornot.com/",
+                  confidence=80,
+                  extra={"breaches": len(parsed["breaches"]),
+                         "pastes": parsed["pastes"],
+                         "risk": parsed["risk"]})
+    await stream.emit(summary)
+    hits.append(summary)
+    for row in parsed["breaches"][:15]:
+        hit = Hit("xposedornot", "breach", row["name"],
+                  detail=row["details"][:90], confidence=80,
+                  extra={"domain": row["domain"]})
+        await stream.emit(hit)
+        hits.append(hit)
     return hits
 
 
 async def leakcheck(session, term, stream):
-    hits = []
-    try:
-        async with session.get("https://leakcheck.io/api/public",
-                               params={"check": term}, headers=HEADERS,
-                               timeout=NORMAL) as r:
-            if r.status != 200:
-                return hits
-            data = await r.json()
-    except Exception:
-        return hits
-    if data.get("found"):
-        for src in data.get("sources", [])[:10]:
-            name = src.get("name", "?") if isinstance(src, dict) else str(src)
-            h = Hit("leakcheck", "breach", name, confidence=70)
-            await stream.emit(h)
-            hits.append(h)
+    data = await _json_page(session, "https://leakcheck.io/api/public",
+                            params={"check": term}, timeout=20)
+    parsed = parse_leakcheck(data)
+    if not parsed["found"]:
+        return []
+    hits: List[Hit] = []
+    detail = f"records={parsed['found']}"
+    if parsed["fields"]:
+        detail += "  fields=" + ",".join(parsed["fields"][:8])
+    summary = Hit("leakcheck", "exposure",
+                  f"{parsed['found']} leaked records", detail=detail,
+                  url="https://leakcheck.io/", confidence=70,
+                  extra={"records": parsed["found"],
+                         "fields": parsed["fields"],
+                         "sources": [row["name"]
+                                     for row in parsed["sources"]],
+                         "term": term})
+    await stream.emit(summary)
+    hits.append(summary)
+    for row in parsed["sources"][:10]:
+        hit = Hit("leakcheck", "breach", row["name"],
+                  detail=(f"breach date {row['date']}" if row["date"] else ""),
+                  confidence=70, extra={"term": term})
+        await stream.emit(hit)
+        hits.append(hit)
     return hits
 
 
 async def hudson_rock(session, email, stream):
-    hits = []
-    try:
-        async with session.get(
-            "https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-email",
-            params={"email": email}, headers=HEADERS, timeout=NORMAL) as r:
-            if r.status != 200:
-                return hits
-            data = await r.json()
-    except Exception:
-        return hits
-    for s in data.get("stealers", [])[:10]:
-        h = Hit("hudsonrock", "infostealer",
-                s.get("computerName") or "infected machine",
-                detail=f"malware={s.get('malwarePath','?')}  ip={s.get('ip','?')}",
-                confidence=92)
-        await stream.emit(h)
-        hits.append(h)
+    data = await _json_page(
+        session,
+        "https://cavalier.hudsonrock.com/api/json/v2/osint-tools/"
+        "search-by-email", params={"email": email}, timeout=25)
+    rows = data.get("stealers") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    hits: List[Hit] = []
+    for row in rows[:10]:
+        info = stealer_summary(row)
+        if info is None:
+            continue
+        parts = []
+        if info["family"]:
+            parts.append(f"family={info['family']}")
+        if info["os"]:
+            parts.append(f"os={info['os']}")
+        if info["windows_user"]:
+            parts.append(f"windows-user={info['windows_user']}")
+        if info["ip"]:
+            parts.append(f"ip={info['ip']}")
+        if info["services"]:
+            parts.append(f"saved-logins={info['services']}")
+        if info["date"]:
+            parts.append(f"date={info['date']}")
+        hit = Hit("hudsonrock", "infostealer",
+                  info["computer"] or "infected machine",
+                  detail="  ".join(parts) or "infostealer record",
+                  confidence=92, extra={"email": email, **info})
+        await stream.emit(hit)
+        hits.append(hit)
     return hits
 
 
@@ -5046,6 +5069,28 @@ async def ip_full(session, ip, stream, limiter=None):
                 await stream.emit(hit)
                 hits.append(hit)
 
+    if not hits:
+        page = await fetch_page(
+            session, "GET", f"https://ipinfo.io/{quote(ip, safe='')}/json",
+            limiter=limiter, timeout=10)
+        if page.status == 200:
+            try:
+                data = json.loads(page.body)
+            except Exception:
+                data = None
+            if isinstance(data, dict) and data.get("city"):
+                detail = (f"{data.get('city')}, {data.get('region')}, "
+                          f"{data.get('country')}  org={data.get('org', '?')}")
+                hit = Hit("ipinfo", "ip", ip, detail=detail, confidence=85,
+                          extra={"country": data.get("country"),
+                                 "city": data.get("city"),
+                                 "region": data.get("region"),
+                                 "org": data.get("org"),
+                                 "hostname": data.get("hostname"),
+                                 "loc": data.get("loc")})
+                await stream.emit(hit)
+                hits.append(hit)
+
     page = await fetch_page(session, "GET",
                             f"https://internetdb.shodan.io/{quote(ip, safe='')}",
                             limiter=limiter, timeout=10)
@@ -5065,6 +5110,7 @@ async def ip_full(session, ip, stream, limiter=None):
             await stream.emit(hit)
             hits.append(hit)
     hits.extend(await reverse_dns(session, ip, stream, limiter))
+    hits.extend(await dnsbl_check(session, ip, stream, limiter))
     return hits
 
 
@@ -5450,6 +5496,287 @@ async def wayback_domain(session, domain, stream, limiter=None):
 
 
 # --------------------------------------------------------------------------
+# leaks, infostealers and network reputation
+# --------------------------------------------------------------------------
+
+
+DNSBL_CODES = {"2": "SBL", "3": "SBL CSS", "4": "XBL CBL",
+               "9": "SBL DROP", "10": "PBL ISP", "11": "PBL"}
+# Spamhaus refuses queries from open resolvers, so four zones are checked.
+DNSBL_ZONES = (("zen.spamhaus.org", "Spamhaus ZEN"),
+               ("bl.spamcop.net", "SpamCop"),
+               ("dnsbl-1.uceprotect.net", "UCEPROTECT L1"),
+               ("all.s5h.net", "s5h.net"))
+STEALER_SKIP_USERS = {"public", "default", "default user", "all users"}
+
+
+def windows_user(path: str) -> str:
+    """The Windows account name inside a stealer malware path."""
+    match = re.search(r"[Uu]sers[\\/]+([^\\/]+)[\\/]", str(path or ""))
+    if not match:
+        return ""
+    name = match.group(1).strip()
+    if not name or name.lower() in STEALER_SKIP_USERS:
+        return ""
+    return name[:40]
+
+
+def stealer_summary(row: Any) -> Optional[dict]:
+    """One infostealer record, in one shape. Accepts both key styles."""
+    if not isinstance(row, dict):
+        return None
+    computer = str(row.get("computer_name") or row.get("computerName")
+                   or "").strip()
+    malware = str(row.get("malware_path") or row.get("malwarePath")
+                  or "").strip()
+    family = str(row.get("stealer_family") or row.get("stealerFamily")
+                 or "").strip()
+    system = str(row.get("operating_system") or row.get("operatingSystem")
+                 or "").strip()
+    ip = str(row.get("ip") or "").strip()
+    date = str(row.get("date_compromised") or "")[:10]
+    logins = row.get("top_logins") or row.get("topLogins") or []
+    passwords = row.get("top_passwords") or row.get("topPasswords") or []
+    try:
+        services = int(row.get("total_user_services") or 0)
+    except (TypeError, ValueError):
+        services = 0
+    try:
+        corporate = int(row.get("total_corporate_services") or 0)
+    except (TypeError, ValueError):
+        corporate = 0
+    if not any((computer, malware, family, ip)):
+        return None
+    return {"computer": computer[:60], "malware": malware[:120],
+            "family": family[:40], "os": system[:60], "ip": ip[:30],
+            "date": date, "logins": len(logins) if isinstance(logins, list) else 0,
+            "passwords": (len(passwords)
+                          if isinstance(passwords, list) else 0),
+            "services": services, "corporate": corporate,
+            "windows_user": windows_user(malware)}
+
+
+def parse_leakcheck(data: Any) -> dict:
+    out = {"found": 0, "fields": [], "sources": []}
+    if not isinstance(data, dict) or not data.get("found"):
+        return out
+    try:
+        out["found"] = int(data.get("found") or 0)
+    except (TypeError, ValueError):
+        out["found"] = 0
+    for field in data.get("fields") or []:
+        if isinstance(field, str) and field not in out["fields"]:
+            out["fields"].append(field)
+    for row in data.get("sources") or []:
+        if isinstance(row, dict) and row.get("name"):
+            out["sources"].append({"name": str(row["name"])[:60],
+                                   "date": str(row.get("date") or "")[:10]})
+        elif isinstance(row, str):
+            out["sources"].append({"name": row[:60], "date": ""})
+    return out
+
+
+def parse_xposed(data: Any) -> dict:
+    out = {"breaches": [], "pastes": 0, "risk": ""}
+    if not isinstance(data, dict):
+        return out
+    rows = (data.get("ExposedBreaches") or {}).get("breaches_details") or []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        out["breaches"].append({
+            "name": str(row.get("breach") or "?")[:60],
+            "domain": str(row.get("domain") or "")[:60],
+            "details": strip_tags(row.get("details") or "")[:120]})
+    pastes = data.get("ExposedPastes") or []
+    if isinstance(pastes, list):
+        out["pastes"] = len(pastes)
+    elif isinstance(pastes, dict):
+        out["pastes"] = len(pastes.get("pastes_details") or [])
+    metrics = data.get("BreachMetrics") or {}
+    risk = metrics.get("risk") if isinstance(metrics, dict) else None
+    if isinstance(risk, list) and risk and isinstance(risk[0], dict):
+        out["risk"] = str(risk[0].get("risk_label")
+                          or risk[0].get("risk_score") or "")
+    return out
+
+
+def dnsbl_reason(values: Any) -> str:
+    """Spamhaus or SpamCop reason from the returned A records."""
+    for value in values or []:
+        parts = str(value).strip().split(".")
+        if len(parts) != 4 or parts[0] != "127":
+            continue
+        if parts[1] == "255":
+            continue  # 127.255.255.x means the query was refused
+        if parts[1] == "0" and parts[2] == "0":
+            return DNSBL_CODES.get(parts[3], "listed")
+    return ""
+
+
+def exposure_summary(case: Case) -> dict:
+    """Breaches, infostealer records and exposed data classes in one place."""
+    sources: List[str] = []
+    fields: List[str] = []
+    records = 0
+    stealers = 0
+    found = False
+    for hit in case.hits:
+        if hit.kind not in ("breach", "infostealer", "exposure"):
+            continue
+        found = True
+        extra = hit.extra or {}
+        if hit.kind == "infostealer":
+            stealers += 1
+        if hit.kind == "breach" and hit.title and hit.title not in sources:
+            sources.append(hit.title)
+        for field in extra.get("fields") or []:
+            if isinstance(field, str) and field not in fields:
+                fields.append(field)
+        try:
+            records = max(records, int(extra.get("records") or 0))
+        except (TypeError, ValueError):
+            pass
+    return {"found": found, "records": records, "breaches": len(sources),
+            "stealers": stealers, "sources": sources[:12],
+            "fields": fields[:12]}
+
+
+async def hudson_rock_username(session, username, stream):
+    """Infostealer records that mention this username."""
+    data = await _json_page(
+        session,
+        "https://cavalier.hudsonrock.com/api/json/v2/osint-tools/"
+        "search-by-username", params={"username": username}, timeout=25)
+    rows = data.get("stealers") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    hits: List[Hit] = []
+    for row in rows[:10]:
+        info = stealer_summary(row)
+        if info is None:
+            continue
+        parts = []
+        if info["family"]:
+            parts.append(f"family={info['family']}")
+        if info["os"]:
+            parts.append(f"os={info['os']}")
+        if info["windows_user"]:
+            parts.append(f"windows-user={info['windows_user']}")
+        if info["ip"]:
+            parts.append(f"ip={info['ip']}")
+        if info["services"]:
+            parts.append(f"saved-logins={info['services']}")
+        if info["date"]:
+            parts.append(f"date={info['date']}")
+        hit = Hit("hudsonrock", "infostealer",
+                  info["computer"] or "infected computer",
+                  detail="  ".join(parts) or "infostealer record",
+                  confidence=92,
+                  extra={"severity": "high", "username": username, **info})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
+
+
+async def username_leaks(session, username, stream):
+    """Leak sources for a handle. A shared handle is a lead, not proof."""
+    rows = await hudson_rock_username(session, username, stream)
+    rows.extend(await leakcheck(session, username, stream))
+    for hit in rows:
+        hit.confidence = min(hit.confidence, 65)
+        hit.extra["attribution"] = "weak"
+        if "same handle" not in hit.detail:
+            hit.detail = (hit.detail + "  same handle, not proof").strip()
+    return rows
+
+
+async def hibp_check(session, email, stream):
+    """Have I Been Pwned, only when the user sets HIBP_API_KEY."""
+    key = os.environ.get("HIBP_API_KEY")
+    if not key:
+        return []
+    page = await fetch_page(
+        session, "GET",
+        "https://haveibeenpwned.com/api/v3/breachedaccount/"
+        + quote(email, safe=""),
+        headers={**HEADERS, "hibp-api-key": key,
+                 "Accept": "application/json"},
+        params={"truncateResponse": "false"}, timeout=25)
+    if page.error or page.status != 200:
+        return []
+    try:
+        rows = json.loads(page.body)
+    except Exception:
+        return []
+    if not isinstance(rows, list):
+        return []
+    hits: List[Hit] = []
+    fields: List[str] = []
+    for row in rows[:20]:
+        if not isinstance(row, dict) or not row.get("Name"):
+            continue
+        for item in row.get("DataClasses") or []:
+            if isinstance(item, str) and item not in fields:
+                fields.append(item)
+        hits.append(Hit("hibp", "breach", str(row["Name"])[:60],
+                        detail=f"breach date {str(row.get('BreachDate') or '?')}",
+                        url="https://haveibeenpwned.com/", confidence=95,
+                        extra={"domain": row.get("Domain"),
+                               "records": row.get("PwnCount"),
+                               "fields": row.get("DataClasses") or []}))
+    if hits:
+        hits.insert(0, Hit("hibp", "exposure", f"{len(hits)} breaches",
+                           detail="fields=" + ",".join(fields[:8]),
+                           url="https://haveibeenpwned.com/", confidence=95,
+                           extra={"fields": fields, "breaches": len(hits)}))
+    return hits
+
+
+async def leaks_pass(session, target, stream, limiter=None):
+    if EMAIL_RE.fullmatch(target):
+        jobs = [
+            xposedornot(session, target, stream),
+            leakcheck(session, target, stream),
+            hudson_rock(session, target, stream),
+            hibp_check(session, target, stream),
+        ]
+    elif DOMAIN_RE.fullmatch(target):
+        jobs = [leakcheck(session, target, stream)]
+    else:
+        jobs = [username_leaks(session, target, stream)]
+    hits: List[Hit] = []
+    for result in await asyncio.gather(*jobs, return_exceptions=True):
+        if isinstance(result, list):
+            hits.extend(item for item in result if isinstance(item, Hit))
+    return hits
+
+
+async def dnsbl_check(session, ip, stream, limiter=None):
+    """Spamhaus ZEN and SpamCop blocklist state for an IPv4 address."""
+    if ":" in ip or not IPV4_RE.fullmatch(ip):
+        return []
+    reversed_ip = ".".join(reversed(ip.split(".")))
+    hits: List[Hit] = []
+    for zone, label in DNSBL_ZONES:
+        values = await doh_query(session, f"{reversed_ip}.{zone}", "A",
+                                 limiter)
+        reason = dnsbl_reason(values)
+        if not reason:
+            continue
+        if not zone.startswith("zen."):
+            reason = "listed"
+        hit = Hit("dnsbl", "reputation", label,
+                  detail=f"listed on {label} ({reason})",
+                  url="https://check.spamhaus.org/", confidence=80,
+                  extra={"zone": zone, "label": label,
+                         "codes": values, "reason": reason})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
+
+
+# --------------------------------------------------------------------------
 # identity: real name, location, email, phone and links
 # --------------------------------------------------------------------------
 
@@ -5610,10 +5937,13 @@ async def github_identity(session, username, stream, limiter=None):
                     continue
                 if (email, name) not in pairs:
                     pairs.append((email, name))
-    repos = await _json_page(
-        session, base + "/repos",
-        params={"sort": "pushed", "per_page": 6, "type": "owner"},
-        headers=gh_headers, limiter=limiter)
+    remaining = await github_budget(session, gh_headers, limiter)
+    repos = None
+    if remaining >= 12:
+        repos = await _json_page(
+            session, base + "/repos",
+            params={"sort": "pushed", "per_page": 6, "type": "owner"},
+            headers=gh_headers, limiter=limiter)
     if isinstance(repos, list):
         seen_emails = {email for email, _ in pairs}
         for repo in repos[:4]:
@@ -5725,6 +6055,7 @@ async def identity_pass(session, username, stream, limiter=None):
         tiktok_lookup(session, username, stream, limiter),
         bluesky(session, username, stream, limiter),
         reddit_full(session, username, stream, limiter),
+        username_leaks(session, username, stream),
     ]
     hits: List[Hit] = []
     for result in await asyncio.gather(*jobs, return_exceptions=True):
@@ -5741,6 +6072,7 @@ async def identity_pass_email(session, email, stream, limiter=None):
         xposedornot(session, email, stream),
         leakcheck(session, email, stream),
         hudson_rock(session, email, stream),
+        hibp_check(session, email, stream),
     ]
     hits: List[Hit] = []
     for result in await asyncio.gather(*jobs, return_exceptions=True):
@@ -5931,6 +6263,27 @@ IDENTITY_ROWS = (("name", "names"), ("location", "locations"),
                  ("link", "links"))
 
 
+def render_exposure(case: Case) -> None:
+    summary = case.exposure or exposure_summary(case)
+    if not summary.get("found"):
+        return
+    bits = []
+    if summary.get("records"):
+        bits.append(f"{summary['records']} leaked records")
+    if summary.get("breaches"):
+        bits.append(f"{summary['breaches']} breach sources")
+    if summary.get("stealers"):
+        bits.append(f"{summary['stealers']} stealer logs")
+    print(f"  {c('31', 'EXPOSURE')}  {c('1', ' · '.join(bits))}")
+    if summary.get("fields"):
+        print(f"    {c('90', 'data classes:')} "
+              f"{', '.join(summary['fields'][:8])}")
+    if summary.get("sources"):
+        print(f"    {c('90', 'breach sources:')} "
+              f"{', '.join(summary['sources'][:6])}")
+    print()
+
+
 def render_dossier(case: Case) -> None:
     dossier = case.dossier or {}
     if not dossier.get("found"):
@@ -5981,6 +6334,7 @@ def dossier_command(target: str, target_type: str) -> int:
                 created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     case.hits = sort_hits(dedupe_hits(h for h in hits if isinstance(h, Hit)))
     case.dossier = build_identity(case)
+    case.exposure = exposure_summary(case)
     if CFG.json_out is not None:
         _write_output(CFG.json_out,
                       json.dumps(case_payload(case), indent=2,
@@ -5989,6 +6343,7 @@ def dossier_command(target: str, target_type: str) -> int:
     if not CFG.quiet:
         print()
     render_dossier(case)
+    render_exposure(case)
     if not case.dossier.get("found"):
         print(f"  {c('33', 'no public identity fields for this username')}\n")
         return 0
@@ -6060,8 +6415,16 @@ TOOLKIT: Dict[str, dict] = {
                     "func": lambda s, t, st, l: xposedornot(s, t, st)},
     "leakcheck": {"kinds": ("email",), "help": "Leakcheck public sources",
                   "func": lambda s, t, st, l: leakcheck(s, t, st)},
-    "hudsonrock": {"kinds": ("email",), "help": "Infostealer exposure",
-                   "func": lambda s, t, st, l: hudson_rock(s, t, st)},
+    "hudsonrock": {"kinds": ("email", "username"),
+                   "help": "Infostealer exposure",
+                   "func": lambda s, t, st, l: (hudson_rock_username(s, t, st)
+                                                if not EMAIL_RE.fullmatch(t)
+                                                else hudson_rock(s, t, st))},
+    "leaks": {"kinds": ("username", "email", "domain"),
+              "help": "breach, paste and infostealer exposure",
+              "func": lambda s, t, st, l: leaks_pass(s, t, st, l)},
+    "hibp": {"kinds": ("email",), "help": "HIBP (needs HIBP_API_KEY)",
+             "func": lambda s, t, st, l: hibp_check(s, t, st)},
     "mx": {"kinds": ("email",), "help": "Mail exchanger records",
            "func": lambda s, t, st, l: email_full(s, t, st, l)},
     "dns": {"kinds": ("domain",), "help": "A, AAAA, MX, NS and TXT",
@@ -6070,8 +6433,10 @@ TOOLKIT: Dict[str, dict] = {
              "func": lambda s, t, st, l: rdap_lookup(s, t, st, l)},
     "crtsh": {"kinds": ("domain",), "help": "Certificate transparency names",
               "func": lambda s, t, st, l: domain_full(s, t, st, l)},
-    "ip": {"kinds": ("ip",), "help": "Geo, ISP, ports and vulns",
+    "ip": {"kinds": ("ip",), "help": "Geo, ISP, ports, vulns, blocklists",
            "func": lambda s, t, st, l: ip_full(s, t, st, l)},
+    "dnsbl": {"kinds": ("ip",), "help": "Spamhaus and SpamCop blocklists",
+              "func": lambda s, t, st, l: dnsbl_check(s, t, st, l)},
     "ptr": {"kinds": ("ip",), "help": "Reverse DNS name",
             "func": lambda s, t, st, l: reverse_dns(s, t, st, l)},
     "phone": {"kinds": ("phone",), "help": "Offline number analysis",
@@ -6136,6 +6501,7 @@ def run_tool(name: str, target: str, target_type: str) -> int:
                 created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     case.hits = sort_hits(dedupe_hits(hits))
     case.dossier = build_identity(case)
+    case.exposure = exposure_summary(case)
     if not CFG.quiet and CFG.json_out != "-":
         render_board(case)
     if CFG.json_out is not None:
@@ -6229,6 +6595,7 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                         keybase_proofs(session, target, stream),
                         youtube_about(session, target, stream),
                         wayback_username(session, target, stream),
+                        username_leaks(session, target, stream),
                     ])
                     if discord_token():
                         tasks.append(discord_username_search(
@@ -6332,6 +6699,7 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
     build_graph(case)
     case.clusters = build_clusters(case)
     case.dossier = build_identity(case)
+    case.exposure = exposure_summary(case)
     if previous is not None:
         stream.diff_new, stream.diff_gone = diff_hits(previous.hits, case.hits)
         stream.changes = field_changes(previous.hits, case.hits)
@@ -6574,6 +6942,7 @@ def render_board(case: Case) -> None:
     print(f"  TARGET: {case.target}  ({case.target_type})")
     print(f"  HITS:   {len(case.hits)}   PINS: {len(case.pins)}\n")
     render_dossier(case)
+    render_exposure(case)
 
     ordered = sort_hits(case.hits)
     groups: Dict[str, List[Tuple[int, Hit]]] = {}
@@ -6608,6 +6977,7 @@ def report(case: Case, stream: Optional[Stream]) -> None:
     print(f"{c('36', '═' * 66)}\n")
 
     render_dossier(case)
+    render_exposure(case)
 
     high = [h for h in case.hits if h.confidence >= 85]
     mid = [h for h in case.hits if 60 <= h.confidence < 85]
@@ -6706,6 +7076,7 @@ def case_payload(case: Case, stream: Optional[Stream] = None) -> dict:
         "graph": case.graph,
         "clusters": case.clusters,
         "dossier": case.dossier,
+        "exposure": case.exposure,
     }
     if stream and (stream.diff_new or stream.diff_gone or stream.changes):
         payload["diff"] = {
@@ -6791,6 +7162,21 @@ def export_markdown(case: Case, stream: Optional[Stream] = None,
                     f"{row['confidence']} |")
         lines += ["", f"Identity confidence: **{dossier.get('confidence', 0)}%**",
                   ""]
+    exposure = case.exposure or exposure_summary(case)
+    if exposure.get("found"):
+        lines += ["", "## Exposure", ""]
+        if exposure.get("records"):
+            lines.append(f"- leaked records: {exposure['records']}")
+        if exposure.get("breaches"):
+            lines.append(f"- breach sources: {exposure['breaches']}")
+        if exposure.get("stealers"):
+            lines.append(f"- infostealer logs: {exposure['stealers']}")
+        if exposure.get("fields"):
+            lines.append("- data classes: " +
+                         ", ".join(exposure["fields"][:10]))
+        if exposure.get("sources"):
+            lines.append("- sources: " + ", ".join(exposure["sources"][:8]))
+        lines.append("")
     lines += ["", "## Hits", "",
               "| source | kind | title | detail | confidence | url |",
               "| --- | --- | --- | --- | --- | --- |"]
@@ -8026,12 +8412,21 @@ def doctor_command() -> int:
                         ("spotify token", SPOTIFY_TOKEN_FILE),
                         ("spotify key", SPOTIFY_KEY_FILE)):
         row(label, True, "saved" if path.exists() else "not saved (optional)")
-    for label, url in (("github", "https://api.github.com/zen"),
-                       ("discord", "https://discord.com/api/v10/gateway"),
-                       ("spotify", "https://open.spotify.com/")):
+    for label, url, extra in (
+            ("github", "https://api.github.com/zen", {}),
+            ("discord", "https://discord.com/api/v10/gateway", {}),
+            ("spotify", "https://open.spotify.com/", {}),
+            ("leaks", "https://leakcheck.io/api/public"
+             "?check=doctor@example.com", {}),
+            ("infostealer", "https://cavalier.hudsonrock.com/api/json/v2/"
+             "osint-tools/search-by-username?username=doctor", {}),
+            ("dnsbl", "https://cloudflare-dns.com/dns-query"
+             "?name=example.com&type=A",
+             {"Accept": "application/dns-json"})):
         started = time.time()
         try:
-            request = urllib.request.Request(url, headers={"User-Agent": UA})
+            request = urllib.request.Request(
+                url, headers={"User-Agent": UA, **extra})
             with urllib.request.urlopen(request, timeout=8) as response:
                 code = int(response.status)
             good = 200 <= code < 400
