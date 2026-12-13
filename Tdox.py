@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-TDOX v41 — universal, read-only OSINT checks.
+TDOX v42 — universal, read-only OSINT checks with an identity card.
 
 Targets: username, email, discord id, phone, ip, domain, wallet and url.
 A profile counts as a hit only when the username appears in the page's own
@@ -59,7 +59,7 @@ try:  # optional: offline phone parsing, carrier and timezone data
 except ImportError:  # pragma: no cover - optional dependency
     phonenumbers = None
 
-VERSION = "41.0"
+VERSION = "42.0"
 
 # --------------------------------------------------------------------------
 # configuration
@@ -182,6 +182,7 @@ class Config:
     save_token: Optional[str] = None
     forget_token: bool = False
     doctor: bool = False
+    dossier: bool = False
 
 
 CFG = Config()
@@ -248,7 +249,7 @@ def _defaults() -> Dict[str, Any]:
         "verbose": False, "list_sites": False, "keep_cases": 20,
         "fail_on_change": False, "variants": 0, "webhook": None,
         "audit": 0, "no_wmn": False, "tool": None, "list_tools": False,
-        "doctor": False,
+        "doctor": False, "dossier": False,
         "phone_region": None, "config_path": "", "strict": True,
         "find_token": False, "save_token": None, "forget_token": False,
     }
@@ -270,6 +271,7 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
             "  tdox +14155550100 --type phone\n"
             "  tdox bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh\n"
             "  tdox alice --tool github\n"
+            "  tdox alice --dossier\n"
             "  tdox --list-tools\n"
             "\nconfiguration precedence: command line > environment > "
             "~/.tdox/config.json\n"
@@ -290,6 +292,9 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
     parser.add_argument("--list-tools", dest="list_tools",
                         action="store_true", default=None,
                         help="print the module toolbox and exit")
+    parser.add_argument("--dossier", action="store_true", default=None,
+                        help="identity card only: real name, location, "
+                             "email, phone and links")
     parser.add_argument("--top", type=int, default=None, metavar="N",
                         help="check only the first N sites")
     parser.add_argument("--full", action="store_true", default=None,
@@ -1656,6 +1661,7 @@ class Case:
     hits: list = field(default_factory=list)
     site_results: dict = field(default_factory=dict)
     clusters: list = field(default_factory=list)
+    dossier: dict = field(default_factory=dict)
 
 
 def db_init(path: Optional[Path] = None):
@@ -2118,7 +2124,7 @@ BANNER = [
     "      ██║   ██║  ██║██║   ██║ ██╔██╗ ",
     "      ██║   ██████╔╝╚██████╔╝██╔╝ ██╗",
     "      ╚═╝   ╚═════╝  ╚═════╝ ╚═╝  ╚═╝",
-    "       investigation engine v41",
+    "       investigation engine v42",
 ]
 
 
@@ -2181,9 +2187,10 @@ class Stream:
         self._stop = asyncio.Event()
         self._lock = asyncio.Lock()
         self._last_ui = 0.0
+        self.silent = False
 
     def _write(self, text: str) -> None:
-        if CFG.quiet:
+        if CFG.quiet or self.silent:
             return
         try:
             sys.stderr.write(text)
@@ -2199,7 +2206,7 @@ class Stream:
             self.n += 1
             self.hits.append(h)
             self._clear_line()
-            if not CFG.quiet:
+            if not CFG.quiet and not self.silent:
                 detail = (h.detail or "")[:70]
                 line = (f"  {c('36', 'FOUND')} [{self.n}] "
                         f"{c('1', h.source.upper())} — {h.title[:50]}")
@@ -2222,7 +2229,7 @@ class Stream:
         self._prog(force=True)
 
     def _prog(self, force: bool = False) -> None:
-        if CFG.quiet:
+        if CFG.quiet or self.silent:
             return
         now = time.monotonic()
         if not force and now - self._last_ui < 0.08:
@@ -3270,9 +3277,9 @@ async def steam_lookup(session, steamid, stream):
         return m.group(1).strip() if m else ""
 
     name = g("steamID")
-    real = g("realname")
-    loc = g("location")
-    summary = g("summary")
+    real = strip_tags(g("realname"))
+    loc = strip_tags(g("location"))
+    summary = strip_tags(g("summary"))
     parts = []
     if name: parts.append(f"name={name}")
     if real: parts.append(f"realname={real}")
@@ -4165,6 +4172,51 @@ async def discord_id_full(session, user_id, stream):
     return out
 
 
+def _gh_block(body: str, prop: str) -> str:
+    for pattern in (rf'<li[^>]*itemprop="{prop}"[^>]*>(.*?)</li>',
+                    rf'<span[^>]*itemprop="{prop}"[^>]*>(.*?)</span>'):
+        match = re.search(pattern, body or "", re.S)
+        if match:
+            return match.group(1)
+    return ""
+
+
+async def github_profile_html(session, username, stream, limiter=None):
+    """GitHub profile without the API, for when the 60/hour limit is gone."""
+    page = await fetch_page(
+        session, "GET", f"https://github.com/{quote(username, safe='')}",
+        limiter=limiter, timeout=20)
+    if page.error or page.status != 200:
+        return []
+    body = page.body or ""
+    if "itemprop=\"name\"" not in body:
+        return []
+    name = strip_tags(_gh_block(body, "name"))
+    company = strip_tags(_gh_block(body, "worksFor"))
+    location = strip_tags(_gh_block(body, "homeLocation"))
+    blog = ""
+    blog_block = _gh_block(body, "url")
+    match = re.search(r'href="(https?://[^"]+)"', blog_block)
+    if match:
+        blog = match.group(1)
+    bio_match = re.search(r'<div class="p-note[^"]*"[^>]*>(.*?)</div>',
+                          body, re.S)
+    bio = strip_tags(bio_match.group(1)) if bio_match else ""
+    parts = []
+    for label, value in (("name", name), ("company", company),
+                         ("location", location), ("blog", blog)):
+        if value:
+            parts.append(f"{label}={value[:50]}")
+    hit = Hit("github", "enriched", username,
+              detail="  ".join(parts) or "profile",
+              url=f"https://github.com/{username}", confidence=88,
+              extra={"name": name, "company": company,
+                     "location": location, "blog": blog, "bio": bio,
+                     "html_url": f"https://github.com/{username}"})
+    await stream.emit(hit)
+    return [hit]
+
+
 async def github_full(session, username, stream, limiter=None):
     gh_headers = {**HEADERS, "Accept": "application/vnd.github+json"}
     gh_token = os.environ.get("GITHUB_TOKEN")
@@ -4174,7 +4226,7 @@ async def github_full(session, username, stream, limiter=None):
         session, f"https://api.github.com/users/{quote(username, safe='')}",
         headers=gh_headers, limiter=limiter)
     if not isinstance(data, dict) or data.get("message"):
-        return []
+        return await github_profile_html(session, username, stream, limiter)
     login = data.get("login", username)
     parts = []
     for label, key in (("name", "name"), ("company", "company"),
@@ -5043,6 +5095,8 @@ async def auto_pivot(session, hits, stream, limiter=None):
                 xposedornot(session, email, stream),
                 leakcheck(session, email, stream),
                 hudson_rock(session, email, stream),
+                gravatar_check(session, email, stream, limiter),
+                emailrep_check(session, email, stream, limiter),
                 return_exceptions=True)
 
     for email in emails[:20]:
@@ -5324,6 +5378,11 @@ async def telegram_full(session, username, stream, limiter=None):
     signals = parse_signals(page.body)
     title = signals.meta.get("og:title", "") or signals.title
     detail = signals.meta.get("og:description", "")[:90]
+    boilerplate = ("you can contact", "if you have telegram",
+                   "preview channel", "you can view and join",
+                   "open in telegram", "add to your telegram")
+    if any(marker in detail.lower() for marker in boilerplate):
+        detail = ""
     if "tgme_page_extra" in page.body:
         extra_match = re.search(
             r'class="tgme_page_extra">([^<]{1,60})<', page.body)
@@ -5390,7 +5449,516 @@ async def wayback_domain(session, domain, stream, limiter=None):
     return [hit]
 
 
+# --------------------------------------------------------------------------
+# identity: real name, location, email, phone and links
+# --------------------------------------------------------------------------
+
+
+_TAG_RE = re.compile(r"<[^>]+>")
+PHONE_RE = re.compile(r"(?<![\w.])(\+?\d[\d\s().-]{6,17}\d)(?![\w.])")
+
+IDENTITY_NAME_KEYS = ("name", "display_name", "full_name", "realname",
+                      "real_name")
+IDENTITY_WEIGHTS = {
+    "keybase": 3, "keybase-proof": 2, "github": 3, "github-gpg": 3,
+    "github-commits": 3, "steam": 3, "steam-pivot": 3, "codeberg": 2,
+    "gitlab": 2, "dockerhub": 2, "chesscom": 2, "spotify": 2,
+    "spotify-pivot": 2, "tiktok": 2, "mastodon": 2, "youtube": 2,
+    "gravatar": 3, "emailrep": 3, "telegram": 1, "bluesky": 1,
+    "hackernews": 1, "stackoverflow": 1, "roblox": 1, "roblox-pivot": 1,
+    "lichess": 1, "reddit": 1, "pypi": 1, "npm": 1, "discord": 2,
+}
+IDENTITY_PRIORITY = {
+    "github": 5, "github-gpg": 5, "github-commits": 5, "gravatar": 5,
+    "keybase": 4, "gitlab": 4, "codeberg": 4, "github-social": 3,
+    "emailrep": 3, "mastodon": 3, "dockerhub": 3, "chesscom": 3,
+    "spotify": 2, "spotify-pivot": 2, "tiktok": 2, "youtube": 2,
+    "discord": 2, "steam": 1, "steam-pivot": 1, "roblox": 1,
+    "roblox-pivot": 1, "telegram": 1, "reddit": 1, "hackernews": 1,
+    "stackoverflow": 1, "lichess": 1, "npm": 1, "pypi": 1, "bluesky": 1,
+}
+IDENTITY_SKIP = {"unknown", "none", "null", "n/a", "na", "private",
+                 "hidden", "not set", "profile", "user", "home", "search",
+                 "login", "github", "steam", "discord", "twitter",
+                 "instagram", "facebook", "tiktok", "youtube", "spotify"}
+IDENTITY_EMAIL_SKIP = ("noreply", "no-reply", "example.com", "example.org",
+                       "@localhost", "sentry.io")
+
+
+def strip_tags(value: Any) -> str:
+    """Plain text from a small HTML fragment."""
+    text = _TAG_RE.sub(" ", str(value or ""))
+    return " ".join(html.unescape(text).split())
+
+
+def extract_phones(text: str) -> List[str]:
+    """Conservative phone numbers: 9+ digits, or 7+ with an explicit +."""
+    out: List[str] = []
+    for match in PHONE_RE.finditer(str(text or "")):
+        raw = match.group(1).strip()
+        digits = re.sub(r"\D", "", raw)
+        if not digits:
+            continue
+        formatted = any(ch in raw for ch in " -().")
+        if raw.startswith("+"):
+            if not 8 <= len(digits) <= 15:
+                continue
+        elif not 9 <= len(digits) <= 15:
+            continue
+        elif not formatted:
+            # Bare digits are ids, ratings or dates, not phone numbers.
+            continue
+        value = ("+" if raw.startswith("+") else "") + digits
+        if value not in out:
+            out.append(value)
+    return out[:5]
+
+
+def ssh_fingerprint(line: str) -> str:
+    """SHA256 fingerprint of a public key line, the same form ssh-keygen -l."""
+    parts = str(line or "").split()
+    if len(parts) < 2 or not parts[0].startswith(("ssh-", "ecdsa-", "sk-")):
+        return ""
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except Exception:
+        return ""
+    if not blob:
+        return ""
+    digest = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii")
+    return "SHA256:" + digest.rstrip("=")
+
+
+async def github_identity(session, username, stream, limiter=None):
+    """Real identity data GitHub publishes: social links, GPG emails,
+    SSH keys and the author name/email inside public commits."""
+    hits: List[Hit] = []
+    gh_headers = {**HEADERS, "Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        gh_headers["Authorization"] = f"Bearer {token}"
+    base = "https://api.github.com/users/" + quote(username, safe="")
+
+    social = await _json_page(session, base + "/social_accounts",
+                              headers=gh_headers, limiter=limiter)
+    links: List[str] = []
+    if isinstance(social, list):
+        for item in social[:10]:
+            if isinstance(item, dict):
+                url = str(item.get("url") or "").strip()
+                if url.startswith("http") and url not in links:
+                    links.append(url)
+    if links:
+        hit = Hit("github-social", "link", f"{len(links)} social accounts",
+                  detail=", ".join(links[:4]), confidence=88,
+                  extra={"links": links})
+        await stream.emit(hit)
+        hits.append(hit)
+
+    gpg = await _json_page(session, base + "/gpg_keys",
+                           headers=gh_headers, limiter=limiter)
+    gpg_emails: List[str] = []
+    if isinstance(gpg, list):
+        for key in gpg[:10]:
+            if not isinstance(key, dict):
+                continue
+            for item in key.get("emails") or []:
+                email = str((item or {}).get("email") or "").strip().lower()
+                if email and "@" in email and email not in gpg_emails:
+                    gpg_emails.append(email)
+    for email in gpg_emails[:5]:
+        hit = Hit("github-gpg", "identity", email,
+                  detail="email on a public GPG key",
+                  url=f"https://github.com/{username}", confidence=92,
+                  extra={"email": email})
+        await stream.emit(hit)
+        hits.append(hit)
+
+    page = await fetch_page(
+        session, "GET",
+        f"https://github.com/{quote(username, safe='')}.keys",
+        limiter=limiter, timeout=15)
+    if not page.error and page.status == 200:
+        keys: List[str] = []
+        for line in (page.body or "").splitlines():
+            fingerprint = ssh_fingerprint(line)
+            if fingerprint and fingerprint not in keys:
+                keys.append(fingerprint)
+        if keys:
+            hit = Hit("github-ssh", "identity",
+                      f"{len(keys)} public SSH keys",
+                      detail=", ".join(keys[:3]),
+                      url=f"https://github.com/{username}.keys",
+                      confidence=90, extra={"ssh_keys": keys[:10]})
+            await stream.emit(hit)
+            hits.append(hit)
+
+    events = await _json_page(
+        session, base + "/events/public", params={"per_page": 100},
+        headers=gh_headers, limiter=limiter)
+    pairs: List[Tuple[str, str]] = []
+    if isinstance(events, list):
+        for event in events[:100]:
+            payload = (event or {}).get("payload") or {}
+            for commit in (payload.get("commits") or [])[:20]:
+                author = (commit or {}).get("author") or {}
+                email = str(author.get("email") or "").strip().lower()
+                name = str(author.get("name") or "").strip()
+                if "@" not in email:
+                    continue
+                if email.endswith("@users.noreply.github.com"):
+                    continue
+                if (email, name) not in pairs:
+                    pairs.append((email, name))
+    for email, name in pairs[:5]:
+        detail = "author email in public commits"
+        if name:
+            detail += f"  name={name}"
+        hit = Hit("github-commits", "identity", email, detail=detail,
+                  url=f"https://github.com/{username}", confidence=90,
+                  extra={"email": email, "name": name})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
+
+
+async def mastodon_profile(session, username, stream, limiter=None):
+    """Display name, bio and profile fields (location, links) of a Mastodon
+    account, from the public API of two large instances."""
+    hits: List[Hit] = []
+    for instance in ("mastodon.social", "mastodon.online"):
+        account = await _json_page(
+            session, f"https://{instance}/api/v1/accounts/lookup",
+            params={"acct": username}, limiter=limiter)
+        if not isinstance(account, dict) or not account.get("id"):
+            continue
+        display = str(account.get("display_name") or "").strip()
+        note = strip_tags(account.get("note") or "")
+        location = ""
+        links: List[str] = []
+        for item in account.get("fields") or []:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("name") or "").strip().lower()
+            value = strip_tags(item.get("value") or "")
+            if not value:
+                continue
+            for url in re.findall(r"https?://[^\s<>\"']+", value):
+                if url not in links:
+                    links.append(url)
+            if any(word in label for word in ("location", "where", "based",
+                                              "city", "country")) and not location:
+                location = value[:60]
+        parts = []
+        if display:
+            parts.append(f"name={display}")
+        if location:
+            parts.append(f"location={location}")
+        if note:
+            parts.append(f"bio={note[:80]}")
+        if links:
+            parts.append(f"links={len(links)}")
+        hit = Hit("mastodon", "identity", display or f"@{username}@{instance}",
+                  detail="  ".join(parts) or "profile",
+                  url=str(account.get("url") or f"https://{instance}/@{username}"),
+                  confidence=88,
+                  extra={"name": display, "bio": note, "location": location,
+                         "links": links, "instance": instance})
+        await stream.emit(hit)
+        hits.append(hit)
+        break
+    return hits
+
+
+async def identity_pass(session, username, stream, limiter=None):
+    """Every source that can return a real name, location or contact."""
+    jobs = [
+        github_full(session, username, stream, limiter),
+        github_identity(session, username, stream, limiter),
+        mastodon_profile(session, username, stream, limiter),
+        keybase_proofs(session, username, stream),
+        steam_vanity(session, username, stream, limiter),
+        chesscom_full(session, username, stream, limiter),
+        codeberg_full(session, username, stream, limiter),
+        gitlab_full(session, username, stream, limiter),
+        dockerhub_full(session, username, stream, limiter),
+        hackernews_full(session, username, stream, limiter),
+        stackexchange_full(session, username, stream, limiter),
+        telegram_full(session, username, stream, limiter),
+        tiktok_lookup(session, username, stream, limiter),
+        bluesky(session, username, stream, limiter),
+        reddit_full(session, username, stream, limiter),
+    ]
+    hits: List[Hit] = []
+    for result in await asyncio.gather(*jobs, return_exceptions=True):
+        if isinstance(result, list):
+            hits.extend(item for item in result if isinstance(item, Hit))
+    return hits
+
+
+async def identity_pass_email(session, email, stream, limiter=None):
+    """Name, linked accounts and exposure for an email address."""
+    jobs = [
+        email_full(session, email, stream, limiter),
+        emailrep_check(session, email, stream, limiter),
+        xposedornot(session, email, stream),
+        leakcheck(session, email, stream),
+        hudson_rock(session, email, stream),
+    ]
+    hits: List[Hit] = []
+    for result in await asyncio.gather(*jobs, return_exceptions=True):
+        if isinstance(result, list):
+            hits.extend(item for item in result if isinstance(item, Hit))
+    return hits
+
+
+async def identity_lookup(session, target, stream, limiter=None):
+    if EMAIL_RE.fullmatch(target):
+        return await identity_pass_email(session, target, stream, limiter)
+    if PHONE_RE.fullmatch(target):
+        return await phone_full(session, target, stream, limiter)
+    return await identity_pass(session, target, stream, limiter)
+
+
+def _identity_clean(value: Any, handle: str = "") -> str:
+    """A short human value, or empty. Rejects handles, URLs and placeholders."""
+    text = " ".join(str(value or "").split()).strip(" ,;|·-")
+    if not 2 <= len(text) <= 80:
+        return ""
+    low = text.lower()
+    if handle and low == handle.strip().lower():
+        return ""
+    if low in IDENTITY_SKIP:
+        return ""
+    if "://" in text or "/" in text or "\\" in text:
+        return ""
+    if not re.search(r"[^\W\d_]", text):
+        return ""
+    return text
+
+
+def _identity_emails(hit: Hit) -> List[str]:
+    extra = hit.extra or {}
+    found: List[str] = []
+    for key in ("email", "emails", "commit_emails"):
+        value = extra.get(key)
+        if isinstance(value, str):
+            found.append(value)
+        elif isinstance(value, list):
+            found.extend(v for v in value if isinstance(v, str))
+    text = " ".join((hit.detail or "", str(extra.get("bio") or ""),
+                     str(extra.get("note") or "")))
+    found.extend(extract_emails(text))
+    out: List[str] = []
+    for email in found:
+        email = email.strip().strip(".,;:").lower()
+        if "@" not in email or not 6 <= len(email) <= 80:
+            continue
+        if any(skip in email for skip in IDENTITY_EMAIL_SKIP):
+            continue
+        if email not in out:
+            out.append(email)
+    return out
+
+
+def _identity_links(hit: Hit) -> List[str]:
+    extra = hit.extra or {}
+    out: List[str] = []
+    for key in ("links", "social", "proof_links"):
+        value = extra.get(key)
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, str) and item.startswith("http"):
+                    out.append(item)
+    for key in ("blog", "website", "uri"):
+        value = extra.get(key)
+        if isinstance(value, str) and value.startswith("http"):
+            out.append(value)
+    twitter = extra.get("twitter_username")
+    if isinstance(twitter, str) and twitter.strip():
+        out.append("https://x.com/" + twitter.strip().lstrip("@"))
+    clean: List[str] = []
+    for url in out:
+        url = url.strip().rstrip(".,)")
+        if url.startswith("http") and url not in clean:
+            clean.append(url)
+    return clean[:10]
+
+
+def _identity_phones(hit: Hit) -> List[str]:
+    extra = hit.extra or {}
+    text = " ".join((str(extra.get("bio") or ""),
+                     str(extra.get("note") or ""), hit.detail or ""))
+    return extract_phones(text)
+
+
+def build_identity(case: Case) -> dict:
+    """Merge every hit into one identity card with sources per value."""
+    handle = (case.target or "").strip()
+    buckets: Dict[str, Dict[str, dict]] = {
+        "names": {}, "locations": {}, "emails": {}, "phones": {},
+        "links": {},
+    }
+
+    def add(bucket: str, value: str, source: str, weight: int) -> None:
+        entry = buckets[bucket].get(value)
+        if entry is None:
+            entry = {"value": value, "sources": [], "weight": 0,
+                     "priority": 1}
+            buckets[bucket][value] = entry
+        entry["priority"] = max(entry["priority"],
+                                IDENTITY_PRIORITY.get(source, 1))
+        if source not in entry["sources"]:
+            entry["sources"].append(source)
+            entry["weight"] += weight
+
+    for hit in case.hits:
+        extra = hit.extra or {}
+        if not extra:
+            continue
+        source = hit.source
+        weight = IDENTITY_WEIGHTS.get(source, 1)
+        for key in IDENTITY_NAME_KEYS:
+            value = _identity_clean(extra.get(key), handle)
+            if value:
+                add("names", value, source, weight)
+        location = _identity_clean(extra.get("location"), handle)
+        if not location:
+            parts = [_identity_clean(extra.get(key), handle)
+                     for key in ("city", "country")]
+            location = ", ".join(part for part in parts if part)
+        if location:
+            add("locations", location, source, weight)
+        for email in _identity_emails(hit):
+            add("emails", email, source, weight)
+        for phone in _identity_phones(hit):
+            add("phones", phone, source, weight)
+        for link in _identity_links(hit):
+            add("links", link, source, weight)
+
+    def rank(name: str, base: int, per: int, cap: int) -> List[dict]:
+        rows = []
+        for entry in buckets[name].values():
+            confidence = min(cap, base + per * (len(entry["sources"]) - 1)
+                             + min(3, entry["weight"]) * 4
+                             + 6 * (entry["priority"] - 1))
+            rows.append({"value": entry["value"],
+                         "sources": entry["sources"],
+                         "priority": entry["priority"],
+                         "confidence": confidence})
+        rows.sort(key=lambda row: (-row["priority"], -len(row["sources"]),
+                                   -row["confidence"], row["value"].lower()))
+        return rows
+
+    names = rank("names", 50, 15, 95)
+    locations = rank("locations", 45, 12, 90)
+    emails = rank("emails", 60, 12, 96)
+    phones = rank("phones", 55, 10, 90)
+    links = rank("links", 55, 10, 90)
+    score = 0
+    for rows, points in ((names, 40), (locations, 15), (emails, 25),
+                         (links, 10), (phones, 10)):
+        if rows:
+            score += points
+    if names and names[0]["sources"] and len(names[0]["sources"]) > 1:
+        score = min(97, score + 5)
+    summary_bits = []
+    if names:
+        summary_bits.append(names[0]["value"])
+    if locations:
+        summary_bits.append(locations[0]["value"])
+    if emails:
+        summary_bits.append(emails[0]["value"])
+    return {
+        "found": bool(names or emails or locations or phones or links),
+        "names": names, "locations": locations, "emails": emails,
+        "phones": phones, "links": links,
+        "confidence": min(97, score),
+        "summary": " · ".join(summary_bits),
+        "sources": sorted({source for rows in (names, locations, emails,
+                                               phones, links)
+                            for row in rows for source in row["sources"]}),
+    }
+
+
+IDENTITY_ROWS = (("name", "names"), ("location", "locations"),
+                 ("email", "emails"), ("phone", "phones"),
+                 ("link", "links"))
+
+
+def render_dossier(case: Case) -> None:
+    dossier = case.dossier or {}
+    if not dossier.get("found"):
+        return
+    print(f"  {c('36', 'IDENTITY')}  {c('90', 'real data, with its sources')}")
+    for label, key in IDENTITY_ROWS:
+        rows = dossier.get(key) or []
+        for row in rows[:3]:
+            sources = ", ".join(row["sources"][:3])
+            value = c("1", row["value"][:58])
+            note = c("90", f"  [{sources}] conf={row['confidence']}")
+            print(f"    {label:<9} {value}{note}")
+        sources_seen = len(dossier.get("sources") or [])
+    score = str(dossier.get("confidence", 0)) + "%"
+    print(f"    {c('90', 'identity confidence')} {c('33', score)}  "
+          f"{c('90', str(sources_seen) + ' sources')}")
+    print()
+
+
+def dossier_command(target: str, target_type: str) -> int:
+    if target_type not in ("username", "email", "phone"):
+        sys.stderr.write("  --dossier works on a username, email or phone\n")
+        return 2
+    if CFG.offline and target_type != "phone":
+        sys.stderr.write("  --dossier needs network access; drop --offline\n")
+        return 2
+
+    async def probe():
+        stream = Stream()
+        stream.silent = True
+        limiter = HostLimiter(CFG.per_host, CFG.rate)
+        timeout = aiohttp.ClientTimeout(total=max(30.0, CFG.timeout * 3))
+        async with aiohttp.ClientSession(headers=HEADERS,
+                                         timeout=timeout) as session:
+            return await identity_lookup(session, target, stream, limiter)
+
+    if not CFG.quiet:
+        print(f"\n  identity card · {target}", file=sys.stderr)
+    try:
+        hits = asyncio.run(probe())
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        sys.stderr.write(f"  error: {exc}\n")
+        return 1
+    case = Case(case_id=secrets.token_hex(5), target=target,
+                target_type=target_type,
+                created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    case.hits = sort_hits(dedupe_hits(h for h in hits if isinstance(h, Hit)))
+    case.dossier = build_identity(case)
+    if CFG.json_out is not None:
+        _write_output(CFG.json_out,
+                      json.dumps(case_payload(case), indent=2,
+                                 default=str) + "\n")
+        return 0
+    if not CFG.quiet:
+        print()
+    render_dossier(case)
+    if not case.dossier.get("found"):
+        print(f"  {c('33', 'no public identity fields for this username')}\n")
+        return 0
+    print(f"  {c('90', 'raw hits:')}")
+    for hit in case.hits[:12]:
+        print(f"    · [{hit.source}] {hit.title[:50]}"
+              f"  {c('90', (hit.detail or '')[:60])}")
+    print()
+    return 0
+
+
 TOOLKIT: Dict[str, dict] = {
+    "identity": {"kinds": ("username", "email", "phone"),
+                 "help": "real name, location, email, phone, links",
+                 "func": lambda s, t, st, l: identity_lookup(s, t, st, l)},
     "github": {"kinds": ("username",), "help": "GitHub profile fields",
                "func": lambda s, t, st, l: github_full(s, t, st, l)},
     "gitlab": {"kinds": ("username",), "help": "GitLab profile fields",
@@ -5522,6 +6090,7 @@ def run_tool(name: str, target: str, target_type: str) -> int:
                 target_type=target_type,
                 created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     case.hits = sort_hits(dedupe_hits(hits))
+    case.dossier = build_identity(case)
     if not CFG.quiet and CFG.json_out != "-":
         render_board(case)
     if CFG.json_out is not None:
@@ -5595,6 +6164,8 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                 if not CFG.fast and not CFG.offline:
                     tasks.extend([
                         github_full(session, target, stream, limiter),
+                        github_identity(session, target, stream, limiter),
+                        mastodon_profile(session, target, stream, limiter),
                         gitlab_full(session, target, stream, limiter),
                         codeberg_full(session, target, stream, limiter),
                         hackernews_full(session, target, stream, limiter),
@@ -5715,6 +6286,7 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
     case.site_results = dict(stream.site_results)
     build_graph(case)
     case.clusters = build_clusters(case)
+    case.dossier = build_identity(case)
     if previous is not None:
         stream.diff_new, stream.diff_gone = diff_hits(previous.hits, case.hits)
         stream.changes = field_changes(previous.hits, case.hits)
@@ -5956,6 +6528,7 @@ def render_board(case: Case) -> None:
     print(f"  CASE:   {c('36', case.case_id)}")
     print(f"  TARGET: {case.target}  ({case.target_type})")
     print(f"  HITS:   {len(case.hits)}   PINS: {len(case.pins)}\n")
+    render_dossier(case)
 
     ordered = sort_hits(case.hits)
     groups: Dict[str, List[Tuple[int, Hit]]] = {}
@@ -5988,6 +6561,8 @@ def report(case: Case, stream: Optional[Stream]) -> None:
     print(f"\n{c('36', '═' * 66)}")
     print(f"  {c('1;36', 'REPORT')} — {case.target}")
     print(f"{c('36', '═' * 66)}\n")
+
+    render_dossier(case)
 
     high = [h for h in case.hits if h.confidence >= 85]
     mid = [h for h in case.hits if 60 <= h.confidence < 85]
@@ -6085,6 +6660,7 @@ def case_payload(case: Case, stream: Optional[Stream] = None) -> dict:
         "entities": {k: asdict(v) for k, v in case.entities.items()},
         "graph": case.graph,
         "clusters": case.clusters,
+        "dossier": case.dossier,
     }
     if stream and (stream.diff_new or stream.diff_gone or stream.changes):
         payload["diff"] = {
@@ -6157,6 +6733,19 @@ def export_markdown(case: Case, stream: Optional[Stream] = None,
         lines.append(f"- duration: {stream.duration:.1f}s")
     if case.clusters:
         lines.append(f"- identity clusters: {len(case.clusters)}")
+    dossier = case.dossier or {}
+    if dossier.get("found"):
+        lines += ["", "## Identity (real data)", "",
+                  "| field | value | sources | confidence |",
+                  "| --- | --- | --- | --- |"]
+        for label, key in IDENTITY_ROWS:
+            for row in (dossier.get(key) or [])[:5]:
+                lines.append(
+                    f"| {label} | {_md_cell(row['value'])} | "
+                    f"{_md_cell(', '.join(row['sources']))} | "
+                    f"{row['confidence']} |")
+        lines += ["", f"Identity confidence: **{dossier.get('confidence', 0)}%**",
+                  ""]
     lines += ["", "## Hits", "",
               "| source | kind | title | detail | confidence | url |",
               "| --- | --- | --- | --- | --- | --- |"]
@@ -7508,6 +8097,9 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         except ValueError as exc:
             sys.stderr.write(f"\n  error: {exc}\n")
             return 2
+
+        if CFG.dossier:
+            return dossier_command(target, target_type)
 
         if CFG.tool:
             return run_tool(CFG.tool, target, target_type)

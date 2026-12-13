@@ -79,11 +79,11 @@ class ToolTests(unittest.TestCase):
 class VersionTests(unittest.TestCase):
 
     def test_version(self):
-        self.assertEqual(Tdox.VERSION, "41.0")
+        self.assertEqual(Tdox.VERSION, "42.0")
 
     def test_readme_matches(self):
         text = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("TDOX 41.0", text)
+        self.assertIn("TDOX 42.0", text)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# Dox2live — TDOX 41.0
+# Dox2live — TDOX 42.0
 
 TDOX is a local, read-only OSINT tool for public data. It checks usernames
 across a bundled list, the maigret registry and the WhatsMyName registry. It
@@ -6,9 +6,13 @@ also checks emails, Discord ids, phone numbers, IPs, domains, BTC/ETH wallets
 and single URLs. Every page is verified by its own identity fields, related
 profiles are clustered, and the evidence stays in local SQLite.
 
+Every run now builds an **identity card**: real name, location, email,
+phone and links, each with the source that gave it. `--dossier` shows the
+card alone in a few seconds.
+
 - 143 bundled sites, fast first run.
 - 4,869 unique sites with `--full` (4,579 without WhatsMyName).
-- 36 single-run modules with `--tool`.
+- 37 single-run modules with `--tool`.
 - 8 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
@@ -23,8 +27,7 @@ Termux (Android):
 
 ```sh
 pkg update -y && pkg install -y git python python-aiohttp
-git clone --depth 1 -b freebuff/89d77560c9cd43d16a96f459 \
-  https://github.com/flepo-hack/Dox2live.git ~/dox2live
+git clone --depth 1 https://github.com/flepo-hack/Dox2live.git ~/dox2live
 cd ~/dox2live && python3 Tdox.py
 ```
 
@@ -35,15 +38,11 @@ Linux or macOS:
 # Fedora: sudo dnf install -y python3 python3-pip git
 # Arch: sudo pacman -S --needed python python-pip git
 # macOS: brew install python git
-git clone --depth 1 -b freebuff/89d77560c9cd43d16a96f459 \
-  https://github.com/flepo-hack/Dox2live.git ~/dox2live
+git clone --depth 1 https://github.com/flepo-hack/Dox2live.git ~/dox2live
 cd ~/dox2live && python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/python Tdox.py
 ```
-
-`main` currently holds an older stub. The blocks above use the working
-branch. When `main` has the code, drop the `-b ...` part.
 
 Want a `tdox` command in PATH? Run `sh install.sh`. It detects the package
 manager, clones the repo, makes a private venv, installs `aiohttp` and the
@@ -97,6 +96,8 @@ python3 Tdox.py --find-token
 python3 Tdox.py +14155550100 --type phone
 python3 Tdox.py 0x742d35Cc6634C0532925a3b844Bc454e4438f44e --json eth.json
 python3 Tdox.py https://example.com --type url
+python3 Tdox.py alice --dossier
+python3 Tdox.py alice --tool identity
 python3 Tdox.py alice --tool github
 python3 Tdox.py spotify --tool spotify
 python3 Tdox.py https://open.spotify.com/user/barackobama --tool spotify
@@ -111,7 +112,7 @@ python3 Tdox.py --list-tools
 
 | type | input | what you get |
 | --- | --- | --- |
-| username | `alice` | grid hits, profile fields, pivots, clusters |
+| username | `alice` | grid hits, identity card, pivots, clusters |
 | email | `me@example.com` | MX, Gravatar, breach sources, reputation |
 | discord_id | 17-20 digits | profile, connections, risk score, leaks |
 | phone | `+14155550100` | validity, country, carrier, line type, timezones |
@@ -240,12 +241,58 @@ python3 Tdox.py example.com --tool crtsh
 python3 Tdox.py +14155550100 --tool phone --json phone.json
 ```
 
-Modules: `github`, `gitlab`, `codeberg`, `dockerhub`, `npm`, `pypi`,
-`telegram`, `hackernews`, `reddit`, `stackoverflow`, `lichess`, `chesscom`,
-`steam`, `roblox`, `keybase`, `mastodon`, `bluesky`, `youtube`, `wayback`,
-`gravatar`, `emailrep`, `xposedornot`, `leakcheck`, `hudsonrock`, `mx`,
-`dns`, `rdap`, `crtsh`, `ip`, `ptr`, `phone`, `wallet`, `url`, `spotify`.
-The menu has the same list under `t`.
+Modules: `identity`, `github`, `gitlab`, `codeberg`, `dockerhub`, `npm`,
+`pypi`, `telegram`, `hackernews`, `reddit`, `stackoverflow`, `lichess`,
+`chesscom`, `steam`, `roblox`, `keybase`, `mastodon`, `bluesky`, `youtube`,
+`wayback`, `gravatar`, `emailrep`, `xposedornot`, `leakcheck`, `hudsonrock`,
+`mx`, `dns`, `rdap`, `crtsh`, `ip`, `ptr`, `phone`, `wallet`, `url`,
+`spotify`, `tiktok`, `dmarc`. The menu has the same list under `t`.
+
+## Identity card
+
+Every run merges what it can prove into one card:
+
+```
+  IDENTITY  real data, with its sources
+    name      Sindre Sorhus  [github] conf=86
+    name      Sindre Sorhus  [keybase] conf=77
+    location  Thailand  [keybase] conf=70
+    location  Thailand  [github] conf=81
+    email     sindresorhus@gmail.com  [github-gpg] conf=90
+    link      https://sindresorhus.com/apps  [github] conf=90
+    identity confidence 80%  5 sources
+```
+
+The card reads these fields from the sources that publish them:
+
+- **GitHub**: name, company, location, blog, social accounts, GPG key
+  emails, SSH key fingerprints and the author name/email in public commits.
+- **GitLab, Codeberg, Docker Hub, Keybase, Chess.com, Steam**: name,
+  location, company, website and signed cross-links.
+- **Mastodon**: display name, bio and profile fields such as location.
+- **Gravatar, EmailRep**: name and linked accounts for an email target.
+- **Bios everywhere**: emails and phone numbers found in profile text are
+  collected and re-checked.
+
+Each value keeps its source list. A curated field such as GitHub or Keybase
+ranks above a gaming or chat profile. `conf` is per value; the bottom line is
+the card total. The same card is written to JSON (`dossier`), Markdown and
+the terminal report.
+
+## What v42 adds
+
+- **Identity card.** Real name, location, email, phone and links, merged
+  from every hit with the source and a confidence for each value.
+- **GitHub deep fields.** Social accounts, GPG key emails, SSH key
+  fingerprints and commit author emails, all from public endpoints.
+- **GitHub HTML fallback.** When the API limit is gone, the profile page
+  still gives name, company, location and website.
+- **Mastodon profile fields.** Display name, bio, location and links from
+  the public account API.
+- **`--dossier`.** Identity card only: three target types, a few seconds.
+  The `identity` module does the same with `--tool identity`.
+- **Clean values.** Steam HTML is stripped, Telegram boilerplate is
+  dropped, and handles, URLs and placeholder words never enter the card.
 
 ## What v41 adds
 
@@ -496,6 +543,9 @@ shown with their source and are not proof.
   or have permission to check.
 - Redirects are followed up to five hops. A block (403/429) is recorded as a
   rejection, not as proof the username is absent.
+- The identity card shows the source for every value. Two people can use the
+  same handle, so a name from one site is not proof that it belongs to the
+  owner of another site. Check the sources before you trust a merge.
 
 ## Tests
 
@@ -503,11 +553,11 @@ shown with their source and are not proof.
 python3 -m unittest discover -s tests -v
 ```
 
-133 tests cover signal parsing, verification, bot walls, catch-all probes,
+151 tests cover signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
 alias variants, clusters, evidence, alerts, config, filtering, database
 round-trips, pruning, report escaping, RDAP and DNS parsing. They also cover
-the target types, phone parsing, the tool registry, the doctor flag and the
-installer text.
+the target types, phone parsing, the tool registry, the doctor flag, the
+identity card, SSH fingerprints, phone extraction and the installer text.

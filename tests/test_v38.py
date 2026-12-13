@@ -25,7 +25,7 @@ class ConfigCase(unittest.TestCase):
 
 class TargetTypeTests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(Tdox.VERSION, "41.0")
+        self.assertEqual(Tdox.VERSION, "42.0")
 
     def test_url_detected(self):
         self.assertEqual(Tdox.detect_target_type("https://example.com/a"),
