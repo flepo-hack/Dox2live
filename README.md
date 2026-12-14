@@ -15,12 +15,14 @@ next: username -> Telegram -> email -> mail domain -> IP.
 
 - 143 bundled sites, fast first run.
 - 4,869 unique sites with `--full` (4,579 without WhatsMyName).
-- 45 single-run modules with `--tool`.
+- 47 single-run modules with `--tool`.
 - 8 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
 - Discord: token finder, saved token file, public risk score and leak checks.
 - Spotify: name, followers, following, playlists and top artists.
+- Gaming: Kick channel, Minecraft name, Steam, Roblox, osu!, FACEIT.
+- Update with one copied line: `curl -fsSL .../update.sh | sh`.
 
 ## Install
 
@@ -53,6 +55,26 @@ optional `phonenumbers` parser, then writes a launcher to `$PREFIX/bin`
 (Termux) or `~/.local/bin`. Run it again to update.
 `sh install.sh --uninstall` removes the launcher and the venv. If the cloned
 branch has no runnable code, it switches to the development branch by itself.
+
+## Update
+
+Copy one line. It replaces the old code with the newest `main` and keeps
+your cases in `~/.tdox`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/flepo-hack/Dox2live/main/update.sh | sh
+```
+
+If `curl` is missing:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/flepo-hack/Dox2live/main/update.sh | sh
+```
+
+The script keeps the venv, installs the current `requirements.txt` and
+refreshes the `tdox` command. It prints the old and the new commit. To use
+another folder, start it with `TDOX_DIR=~/tools/tdox sh update.sh`.
+`sh install.sh` still does a fresh install.
 
 ## Menu
 
@@ -254,8 +276,8 @@ Modules: `identity`, `leaks`, `hibp`, `github`, `gitlab`, `codeberg`,
 `mastodon`, `bluesky`, `youtube`, `wayback`, `gravatar`, `emailrep`,
 `xposedornot`, `leakcheck`, `hudsonrock`, `mx`, `dns`, `rdap`, `crtsh`,
 `ip`, `dnsbl`, `ptr`, `phone`, `wallet`, `url`, `spotify`, `tiktok`,
-`dmarc`, `trace`, `headers`, `securitytxt`, `urlscan`, `mentions`. The
-menu has the same list under `t`.
+`dmarc`, `trace`, `headers`, `securitytxt`, `urlscan`, `mentions`, `kick`,
+`minecraft`. The menu has the same list under `t`.
 
 ## Trace: one clue into the next
 
@@ -385,6 +407,21 @@ address is a much stronger key than a handle.
   the GitHub login, so an email can start a chain.
 - **HTTP header scan.** `--tool headers` reports server, redirects,
   cookie flags and missing security headers.
+
+## Nothing found?
+
+A zero-hit scan is not the end. When no site verifies, TDOX prints a
+`NEXT` block: the wider registry command, the deeper chain, the alias
+variants and direct profile links for Telegram, TikTok, Kick, Steam,
+Roblox, Twitch, YouTube and GitHub. The JSON output carries the same list
+as `next`.
+
+The gaming sources are keyless and direct:
+
+- **Kick** channel API: name, live state, followers, category, bio and the
+  X, Instagram, YouTube and TikTok handles of the channel.
+- **Minecraft** (Mojang): Java Edition name, account id, skin and the
+  NameMC page for name history.
 
 ## Identity card
 
@@ -699,7 +736,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-226 tests cover signal parsing, verification, bot walls, catch-all probes,
+241 tests cover signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
@@ -710,4 +747,5 @@ identity card, SSH fingerprints, phone extraction, stealer records,
 LeakCheck and XposedOrNot parsing, Spamhaus codes, exposure summaries,
 the Telegram page parser, trace candidates, lead marks, chain paths, the
 trace depth flags, the security.txt parser, urlscan parsing, Keybase
-proofs, hub page links, the Telegram site follow and the installer text.
+proofs, hub page links, the Telegram site follow, the Kick and Minecraft
+parsers, the next-step hints and both shell scripts.

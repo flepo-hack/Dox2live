@@ -5677,6 +5677,7 @@ TRACE_FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com",
                    "gmx.com", "gmx.de", "mail.com", "zoho.com", "aol.com",
                    "mail.ru", "yandex.ru", "qq.com", "163.com", "126.com"}
 TRACE_PLATFORM_HOSTS = {
+    "kick.com", "namemc.com", "crafatar.com", "mojang.com",
     "github.com", "gist.github.com", "gitlab.com", "codeberg.org",
     "x.com", "twitter.com", "t.me", "telegram.me", "telegram.org",
     "instagram.com", "facebook.com", "m.facebook.com", "youtube.com",
@@ -6687,6 +6688,133 @@ async def pypi_full(session, username, stream, limiter=None):
     return [hit]
 
 
+def parse_kick(data: Any) -> dict:
+    """Public Kick channel fields: name, bio, followers and social handles."""
+    out = {"username": "", "bio": "", "followers": 0, "verified": False,
+           "live": False, "categories": [], "handles": {}, "avatar": ""}
+    if not isinstance(data, dict) or not data.get("slug"):
+        return out
+    user = data.get("user") if isinstance(data.get("user"), dict) else {}
+    out["username"] = str(user.get("username") or data.get("slug") or "")
+    out["bio"] = strip_tags(user.get("bio") or "")[:200]
+    try:
+        out["followers"] = int(data.get("followers_count") or 0)
+    except (TypeError, ValueError):
+        out["followers"] = 0
+    out["verified"] = bool(data.get("verified"))
+    out["live"] = bool(data.get("livestream"))
+    for row in data.get("recent_categories") or []:
+        name = str((row or {}).get("name") or "").strip()
+        if name and name not in out["categories"]:
+            out["categories"].append(name[:40])
+    for key in ("twitter", "instagram", "youtube", "tiktok", "discord"):
+        value = str(user.get(key) or "").strip().strip("/")
+        if value:
+            out["handles"][key] = value[:60]
+    banner = str(data.get("banner_image") or "").strip()
+    if banner.startswith("https://"):
+        out["avatar"] = banner
+    return out
+
+
+def kick_links(handles: dict) -> List[str]:
+    """Profile links for the social handles on a Kick channel."""
+    links: List[str] = []
+    for key, value in (handles or {}).items():
+        if not value:
+            continue
+        if key == "twitter":
+            links.append("https://x.com/" + value.lstrip("@"))
+        elif key == "instagram":
+            links.append("https://instagram.com/" + value.lstrip("@"))
+        elif key == "youtube":
+            links.append("https://youtube.com/" + value.lstrip("/"))
+        elif key == "tiktok":
+            links.append("https://tiktok.com/@" + value.lstrip("@"))
+    return links[:6]
+
+
+async def kick_profile(session, username, stream, limiter=None):
+    """Kick's public channel API. One keyless call gives the social handles."""
+    username = str(username or "").strip().lstrip("@")
+    if not username or not USERNAME_RE.fullmatch(username):
+        return []
+    data = None
+    for candidate in (username, username.lower()):
+        data = await _json_page(
+            session,
+            "https://kick.com/api/v2/channels/" + quote(candidate, safe=""),
+            limiter=limiter, timeout=20)
+        if isinstance(data, dict) and data.get("slug"):
+            break
+        data = None
+    info = parse_kick(data)
+    if not info["username"]:
+        return []
+    parts = [f"followers={info['followers']:,}".replace(",", " ")]
+    if info["live"]:
+        parts.append("LIVE now")
+    if info["verified"]:
+        parts.append("verified")
+    if info["categories"]:
+        parts.append("category=" + ", ".join(info["categories"][:2]))
+    if info["bio"]:
+        parts.append("bio=" + _clip(info["bio"], 60))
+    if info["handles"]:
+        parts.append("also=" + ", ".join(
+            f"{key}:{value}" for key, value in
+            list(info["handles"].items())[:4]))
+    hit = Hit("kick", "profile:video", info["username"],
+              detail="  ".join(parts),
+              url=f"https://kick.com/{username.lower()}", confidence=92,
+              extra={"username": info["username"], "name": info["username"],
+                     "bio": info["bio"], "followers": info["followers"],
+                     "verified": info["verified"], "live": info["live"],
+                     "categories": info["categories"],
+                     "social_handles": info["handles"],
+                     "links": kick_links(info["handles"]),
+                     "avatar": info["avatar"]})
+    await stream.emit(hit)
+    return [hit]
+
+
+def parse_minecraft(data: Any) -> dict:
+    """Mojang returns the Java name and a 32 character account id."""
+    empty = {"name": "", "uuid": "", "skin": "", "profile": ""}
+    if not isinstance(data, dict) or not data.get("id") or not data.get("name"):
+        return empty
+    raw = str(data["id"]).strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", raw):
+        return empty
+    uuid = "-".join((raw[:8], raw[8:12], raw[12:16], raw[16:20], raw[20:]))
+    return {"name": str(data["name"])[:16], "uuid": uuid.lower(),
+            "skin": f"https://crafatar.com/avatars/{uuid}?size=64&overlay",
+            "profile": f"https://namemc.com/profile/{uuid}"}
+
+
+async def minecraft_profile(session, username, stream, limiter=None):
+    """Mojang's public lookup: a Java Edition name and its account id."""
+    username = str(username or "").strip()
+    if not 3 <= len(username) <= 16 \
+            or not re.fullmatch(r"[A-Za-z0-9_]+", username):
+        return []
+    data = await _json_page(
+        session,
+        "https://api.mojang.com/users/profiles/minecraft/"
+        + quote(username, safe=""), limiter=limiter, timeout=15)
+    info = parse_minecraft(data)
+    if not info["name"]:
+        return []
+    hit = Hit("minecraft", "profile:gaming", info["name"],
+              detail=f"uuid={info['uuid']}", url=info["profile"],
+              confidence=95,
+              extra={"name": info["name"], "username": info["name"],
+                     "uuid": info["uuid"], "skin": info["skin"],
+                     "links": [info["profile"]]})
+    await stream.emit(hit)
+    return [hit]
+
+
 async def reverse_dns(session, ip, stream, limiter=None):
     reverse = ".".join(reversed(ip.split("."))) + ".in-addr.arpa"
     names = await doh_query(session, reverse, "PTR", limiter)
@@ -7056,7 +7184,7 @@ IDENTITY_NAME_KEYS = ("name", "display_name", "full_name", "realname",
 IDENTITY_WEIGHTS = {
     "keybase": 3, "keybase-proof": 2, "github": 3, "github-gpg": 3,
     "security-txt": 2, "urlscan": 2, "urlscan-ip": 2, "telegram-site": 3,
-    "telegram-contact": 2, "hn-mention": 1,
+    "telegram-contact": 2, "hn-mention": 1, "kick": 3, "minecraft": 3,
     "github-commits": 3, "github-email": 3,
     "steam": 3, "steam-pivot": 3, "codeberg": 2,
     "gitlab": 2, "dockerhub": 2, "chesscom": 2, "spotify": 2,
@@ -7066,7 +7194,8 @@ IDENTITY_WEIGHTS = {
     "lichess": 1, "reddit": 1, "pypi": 1, "npm": 1, "discord": 2,
 }
 IDENTITY_PRIORITY = {
-    "security-txt": 3, "telegram-site": 3, "urlscan": 2,
+    "security-txt": 3, "telegram-site": 3, "urlscan": 2, "kick": 3,
+    "minecraft": 3,
     "github": 5, "github-gpg": 5, "github-commits": 5,
     "github-email": 5, "gravatar": 5,
     "keybase": 4, "gitlab": 4, "codeberg": 4, "github-social": 3,
@@ -7332,6 +7461,8 @@ async def identity_pass(session, username, stream, limiter=None):
         stackexchange_full(session, username, stream, limiter),
         telegram_full(session, username, stream, limiter),
         tiktok_lookup(session, username, stream, limiter),
+        kick_profile(session, username, stream, limiter),
+        minecraft_profile(session, username, stream, limiter),
         bluesky(session, username, stream, limiter),
         reddit_full(session, username, stream, limiter),
         username_leaks(session, username, stream),
@@ -7767,6 +7898,12 @@ TOOLKIT: Dict[str, dict] = {
              "func": lambda s, t, st, l: pypi_full(s, t, st, l)},
     "telegram": {"kinds": ("username",), "help": "public Telegram profile",
                  "func": lambda s, t, st, l: telegram_full(s, t, st, l)},
+    "kick": {"kinds": ("username",),
+             "help": "channel: followers, bio, social handles",
+             "func": lambda s, t, st, l: kick_profile(s, t, st, l)},
+    "minecraft": {"kinds": ("username",),
+                  "help": "Java Edition name, uuid and skin",
+                  "func": lambda s, t, st, l: minecraft_profile(s, t, st, l)},
     "hackernews": {"kinds": ("username",), "help": "Hacker News profile",
                    "func": lambda s, t, st, l: hackernews_full(s, t, st, l)},
     "reddit": {"kinds": ("username",), "help": "Reddit about.json",
@@ -7999,6 +8136,8 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                         telegram_full(session, target, stream, limiter),
                         steam_vanity(session, target, stream, limiter),
                         roblox_username(session, target, stream, limiter),
+                        kick_profile(session, target, stream, limiter),
+                        minecraft_profile(session, target, stream, limiter),
                         reddit_full(session, target, stream, limiter),
                         mastodon_webfinger(session, target, stream),
                         bluesky(session, target, stream, limiter),
@@ -8352,6 +8491,43 @@ def build_graph(case: Case) -> None:
     case.graph = graph
 
 
+NEXT_PLATFORMS = (
+    ("Telegram", "https://t.me/{u}"),
+    ("TikTok", "https://www.tiktok.com/@{u}"),
+    ("Kick", "https://kick.com/{u}"),
+    ("Steam", "https://steamcommunity.com/id/{u}"),
+    ("Roblox", "https://www.roblox.com/user.aspx?username={u}"),
+    ("Twitch", "https://www.twitch.tv/{u}"),
+    ("YouTube", "https://www.youtube.com/@{u}"),
+    ("GitHub", "https://github.com/{u}"),
+)
+
+
+def next_steps(target: str, target_type: str) -> List[str]:
+    """Concrete commands and profile links when a scan finds nothing."""
+    target = str(target or "").strip()
+    steps: List[str] = []
+    if target_type == "username" and target:
+        steps.append(f"wider registry:  tdox {target} --full --top 500")
+        steps.append(f"chain deeper:    tdox {target} --trace --deep")
+        steps.append(f"alias variants:  tdox {target} --variants 6 --full")
+        for label, template in NEXT_PLATFORMS:
+            steps.append(f"{label + ':':<16} {template.format(u=target)}")
+    elif target_type == "email" and target:
+        steps.append(f"breach check:    tdox {target} --tool leaks")
+        steps.append(f"chain:           tdox {target} --trace --deep")
+    elif target_type == "domain" and target:
+        steps.append(f"contact file:    tdox {target} --tool securitytxt")
+        steps.append(f"public scans:    tdox {target} --tool urlscan")
+        steps.append(f"chain:           tdox {target} --trace --deep")
+    elif target_type == "ip" and target:
+        steps.append(f"reputation:      tdox {target} --tool dnsbl")
+        steps.append(f"chain:           tdox {target} --trace --deep")
+    elif target:
+        steps.append(f"chain:           tdox {target} --trace --deep")
+    return steps
+
+
 def render_board(case: Case) -> None:
     clear_screen()
     if not CFG.no_banner:
@@ -8473,6 +8649,10 @@ def report(case: Case, stream: Optional[Stream]) -> None:
 
     if not case.hits:
         print(f"  {c('33', 'no verified hits. inspect the reject counts above.')}\n")
+        print(f"  {c('36', 'NEXT')}")
+        for step in next_steps(case.target, case.target_type):
+            print(f"    · {step}")
+        print()
 
 
 def case_payload(case: Case, stream: Optional[Stream] = None) -> dict:
@@ -8503,6 +8683,8 @@ def case_payload(case: Case, stream: Optional[Stream] = None) -> dict:
         "trace": case.trace,
         "chain": trace_paths(case.trace, 5) if case.trace else [],
     }
+    if not case.hits:
+        payload["next"] = next_steps(case.target, case.target_type)
     if stream and (stream.diff_new or stream.diff_gone or stream.changes):
         payload["diff"] = {
             "new": [asdict(h) for h in stream.diff_new],
