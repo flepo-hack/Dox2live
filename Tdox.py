@@ -5720,6 +5720,128 @@ def parse_rdap(data: dict) -> dict:
     return out
 
 
+def _rdap_vcard(entity: dict) -> Tuple[str, List[str]]:
+    """Display name and email addresses from one RDAP vcardArray."""
+    name = ""
+    emails: List[str] = []
+    vcard = entity.get("vcardArray") if isinstance(entity, dict) else None
+    if not isinstance(vcard, list) or len(vcard) < 2 \
+            or not isinstance(vcard[1], list):
+        return name, emails
+    for item in vcard[1]:
+        if not isinstance(item, list) or len(item) < 4:
+            continue
+        key = str(item[0]).lower()
+        value = str(item[3]).strip()
+        if key == "fn" and value:
+            name = value
+        elif key == "email" and "@" in value:
+            email = value.lower()
+            if email not in emails:
+                emails.append(email)
+    return name, emails
+
+
+def _rdap_entity_rows(entities: Any,
+                      inherited: Optional[List[str]] = None) -> List[dict]:
+    """Flatten the nested RDAP entities, keeping their roles."""
+    rows: List[dict] = []
+    parent = list(inherited or [])
+    for entity in entities if isinstance(entities, list) else []:
+        if not isinstance(entity, dict):
+            continue
+        roles = [str(role).lower() for role in entity.get("roles") or parent]
+        if not roles:
+            roles = list(parent)
+        name, emails = _rdap_vcard(entity)
+        if name or emails:
+            rows.append({"name": name, "emails": emails, "roles": roles,
+                         "handle": str(entity.get("handle") or "")})
+        rows.extend(_rdap_entity_rows(entity.get("entities"), roles))
+    return rows
+
+
+def parse_ip_rdap(data: Any) -> dict:
+    """Network, range, country and abuse mailbox from an IP RDAP answer."""
+    out = {"network": "", "handle": "", "range": "", "country": "",
+           "cidrs": [], "abuse": [], "org": ""}
+    if not isinstance(data, dict):
+        return out
+    out["network"] = str(data.get("name") or "").strip()
+    out["handle"] = str(data.get("handle") or "").strip()
+    out["country"] = str(data.get("country") or "").strip()
+    start = str(data.get("startAddress") or "").strip()
+    end = str(data.get("endAddress") or "").strip()
+    if start and end:
+        out["range"] = f"{start}-{end}"
+    for cidr in data.get("cidr0_cidrs") or []:
+        if not isinstance(cidr, dict):
+            continue
+        prefix = cidr.get("v4prefix") or cidr.get("v6prefix")
+        length = cidr.get("length")
+        if prefix and length is not None:
+            value = f"{prefix}/{length}"
+            if value not in out["cidrs"]:
+                out["cidrs"].append(value)
+    rows = _rdap_entity_rows(data.get("entities"))
+    for row in rows:
+        if "abuse" not in row["roles"]:
+            continue
+        for email in row["emails"]:
+            if email not in out["abuse"]:
+                out["abuse"].append(email)
+    # The network owner, not the abuse desk, names the organisation.
+    for row in rows:
+        if row["name"] and "abuse" not in row["roles"]:
+            out["org"] = row["name"]
+            break
+    if not out["network"]:
+        out["network"] = out["org"]
+    return out
+
+
+def parse_ipapi_is(data: Any) -> dict:
+    """ASN, company, place and proxy flags from ipapi.is."""
+    out = {"asn": "", "org": "", "company": "", "city": "",
+           "region": "", "country": "", "hostname": "", "flags": []}
+    if not isinstance(data, dict) or data.get("error"):
+        return out
+    asn = data.get("asn")
+    if isinstance(asn, dict):
+        out["asn"] = str(asn.get("asn") or asn.get("org") or "").strip()
+        out["org"] = str(asn.get("org") or "").strip()
+    elif asn:
+        out["asn"] = str(asn).strip()
+    if data.get("company"):
+        out["company"] = str(data["company"]).strip()
+    if data.get("org"):
+        out["org"] = str(data["org"]).strip()
+    for key in ("city", "region", "country", "hostname"):
+        if data.get(key):
+            out[key] = str(data[key]).strip()
+    for key in ("is_proxy", "is_datacenter", "is_vpn", "is_tor",
+                "is_abuser", "is_bogon"):
+        if data.get(key) is True:
+            out["flags"].append(key[3:])
+    return out
+
+
+def parse_rapiddns(text: str) -> List[str]:
+    """Hostnames from a RapidDNS same-IP table."""
+    out: List[str] = []
+    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", str(text or ""),
+                          re.S | re.I):
+        cells = [html.unescape(re.sub(r"<[^>]+>", "", cell)).strip()
+                 for cell in re.findall(r"<td[^>]*>(.*?)</td>", row,
+                                        re.S | re.I)]
+        if len(cells) < 2:
+            continue
+        host = cells[0].lower().strip(".")
+        if DOMAIN_RE.fullmatch(host) and host not in out:
+            out.append(host)
+    return out
+
+
 async def rdap_lookup(session, domain, stream, limiter=None):
     page = await fetch_page(
         session, "GET", f"https://rdap.org/domain/{quote(domain, safe='')}",
@@ -5747,6 +5869,202 @@ async def rdap_lookup(session, domain, stream, limiter=None):
               confidence=90, extra=info)
     await stream.emit(hit)
     return [hit]
+
+
+async def ip_rdap(session, ip, stream, limiter=None):
+    """Who announces the address, and which abuse mailbox handles it."""
+    data = None
+    for base in ("https://rdap.org/ip/",
+                 "https://rdap.arin.net/bootstrap/ip/"):
+        page = await fetch_page(
+            session, "GET", base + quote(ip, safe=""),
+            headers={**HEADERS, "Accept": "application/rdap+json"},
+            limiter=limiter, timeout=15)
+        if page.error or page.status != 200:
+            continue
+        try:
+            data = json.loads(page.body)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            break
+    info = parse_ip_rdap(data)
+    if not any((info["network"], info["range"], info["abuse"])):
+        return []
+    parts = []
+    if info["network"]:
+        parts.append(f"network={info['network']}")
+    if info["range"]:
+        parts.append(f"range={info['range']}")
+    if info["country"]:
+        parts.append(f"country={info['country']}")
+    if info["abuse"]:
+        parts.append(f"abuse={info['abuse'][0]}")
+    hit = Hit("rdap-ip", "ip", ip, detail="  ".join(parts)[:180],
+              url=f"https://rdap.org/ip/{ip}", confidence=90, extra=info)
+    await stream.emit(hit)
+    return [hit]
+
+
+async def ipapi_is(session, ip, stream, limiter=None):
+    """ASN, company and proxy/datacenter flags without a key."""
+    data = await _json_page(session, "https://api.ipapi.is/",
+                            params={"q": ip}, limiter=limiter, timeout=12)
+    info = parse_ipapi_is(data)
+    if not any((info["asn"], info["company"], info["city"])):
+        return []
+    parts = []
+    if info["company"]:
+        parts.append(f"company={info['company']}")
+    if info["asn"]:
+        parts.append(f"asn={info['asn']}")
+    place = ", ".join(part for part in (info["city"], info["country"])
+                      if part)
+    if place:
+        parts.append(f"place={place}")
+    if info["hostname"]:
+        parts.append(f"host={info['hostname']}")
+    if info["flags"]:
+        parts.append("flags=" + ",".join(info["flags"]))
+    hit = Hit("ipapi.is", "ip", ip, detail="  ".join(parts)[:180],
+              url=f"https://ipapi.is/?q={ip}", confidence=88, extra=info)
+    await stream.emit(hit)
+    return [hit]
+
+
+async def reverse_ip_hosts(session, ip, stream, limiter=None):
+    """Domains that share the address. Co-hosting is a lead, not ownership."""
+    source = "rapiddns"
+    page = await fetch_page(
+        session, "GET",
+        f"https://rapiddns.io/sameip/{quote(ip, safe='')}?full=1",
+        limiter=limiter, timeout=20)
+    hosts = parse_rapiddns(page.body) if page.status == 200 else []
+    if not hosts:
+        page = await fetch_page(
+            session, "GET", "https://api.hackertarget.com/reverseiplookup/",
+            params={"q": ip}, limiter=limiter, timeout=20)
+        if page.status == 200 and "error" not in page.body.lower()[:80]:
+            source = "hackertarget"
+            for raw in page.body.splitlines():
+                host = raw.strip().lower().strip(".")
+                if host.endswith(".arpa") or not DOMAIN_RE.fullmatch(host):
+                    continue
+                if host not in hosts:
+                    hosts.append(host)
+    hosts = hosts[:20]
+    if not hosts:
+        return []
+    hits: List[Hit] = []
+    summary = Hit(source, "hosts", f"{len(hosts)} domains on {ip}",
+                  detail=("co-hosted, not proof  " + ", ".join(hosts[:5]))[:180],
+                  confidence=60,
+                  extra={"hosts": hosts, "ip": ip, "co_host": True})
+    await stream.emit(summary)
+    hits.append(summary)
+    for host in hosts[:8]:
+        hit = Hit(source, "host", host, detail=f"same address as {ip}",
+                  confidence=55, extra={"ip": ip, "co_host": True})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
+
+
+def parse_keyserver_uids(text: str) -> dict:
+    """UID names and key ids from a keyserver index page."""
+    out = {"uids": [], "names": [], "keyids": []}
+    for raw in re.findall(r'uid">([^<]*)', str(text or "")):
+        uid = html.unescape(raw).strip()
+        if uid and uid not in out["uids"]:
+            out["uids"].append(uid)
+        match = re.match(r"(.+?)\s*<[^>]+>", uid)
+        name = (match.group(1) if match else "").strip()
+        if name and name not in out["names"]:
+            out["names"].append(name)
+    for keyid in re.findall(r"search=0x([0-9A-Fa-f]{8,40})",
+                            str(text or "")):
+        value = keyid.upper()
+        if value not in out["keyids"]:
+            out["keyids"].append(value)
+    return out
+
+
+def parse_orcid_search(data: Any) -> List[str]:
+    """ORCID iDs from the public search API."""
+    out: List[str] = []
+    result = data.get("result") if isinstance(data, dict) else None
+    for row in result if isinstance(result, list) else []:
+        if not isinstance(row, dict):
+            continue
+        ident = row.get("orcid-identifier") or {}
+        value = str((ident or {}).get("path") or "").strip()
+        if re.fullmatch(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]", value) \
+                and value not in out:
+            out.append(value)
+    return out
+
+
+def parse_orcid_name(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    name = data.get("name") or {}
+    given = str((name.get("given-names") or {}).get("value") or "").strip()
+    family = str((name.get("family-name") or {}).get("value") or "").strip()
+    return " ".join(part for part in (given, family) if part)
+
+
+async def keyserver_email(session, email, stream, limiter=None):
+    """Names in keyserver UIDs. These are not verified; openpgp_check is."""
+    if not EMAIL_RE.fullmatch(email):
+        return []
+    page = await fetch_page(
+        session, "GET", "https://keyserver.ubuntu.com/pks/lookup",
+        params={"op": "index", "search": email},
+        limiter=limiter, timeout=20)
+    if page.error or page.status != 200:
+        return []
+    info = parse_keyserver_uids(page.body)
+    if not info["uids"]:
+        return []
+    detail = "uids=" + " | ".join(info["uids"][:3])
+    if info["keyids"]:
+        detail += "  keyid=" + info["keyids"][0]
+    detail = detail[:180] + "  not verified"
+    hit = Hit("pgp-keyserver", "identity", email, detail=detail,
+              url="https://keyserver.ubuntu.com/", confidence=75,
+              extra={"email": email,
+                     "name": info["names"][0] if info["names"] else "",
+                     "uids": info["uids"][:6],
+                     "keyids": info["keyids"][:3], "verified": False})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def orcid_email(session, email, stream, limiter=None):
+    """ORCID records that publish this address."""
+    if not EMAIL_RE.fullmatch(email):
+        return []
+    data = await _json_page(
+        session, "https://pub.orcid.org/v3.0/search/",
+        params={"q": f"email:{email}"},
+        headers={**HEADERS, "Accept": "application/json"},
+        limiter=limiter, timeout=20)
+    hits: List[Hit] = []
+    for orcid_id in parse_orcid_search(data)[:2]:
+        person = await _json_page(
+            session, f"https://pub.orcid.org/v3.0/{orcid_id}/person",
+            headers={**HEADERS, "Accept": "application/json"},
+            limiter=limiter, timeout=15)
+        name = parse_orcid_name(person)
+        detail = f"orcid={orcid_id}"
+        if name:
+            detail = f"name={name}  " + detail
+        hit = Hit("orcid", "identity", name or orcid_id, detail=detail,
+                  url=f"https://orcid.org/{orcid_id}", confidence=88,
+                  extra={"orcid": orcid_id, "name": name, "email": email})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
 
 
 async def gravatar_check(session, email, stream, limiter=None):
@@ -5793,15 +6111,30 @@ async def gravatar_check(session, email, stream, limiter=None):
 
 
 async def email_full(session, email, stream, limiter=None):
+    """Mail host, policy, Gravatar, PGP names, ORCID and the domain owner."""
+    email = str(email or "").strip().lower()
+    if not EMAIL_RE.fullmatch(email):
+        return []
     domain = email.rsplit("@", 1)[-1]
-    hits = []
+    hits: List[Hit] = []
     mx = await doh_query(session, domain, "MX", limiter)
     if mx:
         hit = Hit("dns", "mx", domain, detail=f"MX={', '.join(mx[:3])}",
-                  confidence=85, extra={"mx": mx})
+                  confidence=85, extra={"mx": mx, "email": email})
         await stream.emit(hit)
         hits.append(hit)
-    hits.extend(await gravatar_check(session, email, stream, limiter))
+    jobs = [
+        gravatar_check(session, email, stream, limiter),
+        keyserver_email(session, email, stream, limiter),
+        orcid_email(session, email, stream, limiter),
+        email_policy(session, domain, stream, limiter),
+    ]
+    # A free mailbox says nothing about the person. A company domain does.
+    if domain not in TRACE_FREE_MAIL:
+        jobs.append(rdap_lookup(session, domain, stream, limiter))
+    for result in await asyncio.gather(*jobs, return_exceptions=True):
+        if isinstance(result, list):
+            hits.extend(item for item in result if isinstance(item, Hit))
     return hits
 
 
@@ -6188,6 +6521,19 @@ async def domain_full(session, domain, stream, limiter=None):
     for result in results:
         if isinstance(result, list):
             hits.extend(result)
+    # The A records are real addresses. Enrich the first two, so a domain
+    # scan also shows the network and the open ports behind it.
+    addresses: List[str] = []
+    for hit in hits:
+        for value in (hit.extra or {}).get("A") or []:
+            try:
+                address = str(ipaddress.ip_address(str(value)))
+            except ValueError:
+                continue
+            if address not in addresses:
+                addresses.append(address)
+    for address in addresses[:2]:
+        hits.extend(await ip_full(session, address, stream, limiter))
     page = await fetch_page(
         session, "GET",
         f"https://crt.sh/?q=%25.{quote(domain, safe='')}&output=json",
@@ -6329,6 +6675,9 @@ async def ip_full(session, ip, stream, limiter=None):
             hits.append(hit)
     ptr_hits = await reverse_dns(session, ip, stream, limiter)
     hits.extend(ptr_hits)
+    hits.extend(await ip_rdap(session, ip, stream, limiter))
+    hits.extend(await ipapi_is(session, ip, stream, limiter))
+    hits.extend(await reverse_ip_hosts(session, ip, stream, limiter))
     if ptr_hits:
         host = str(((ptr_hits[0].extra or {}).get("ptr") or [""])[0])
         if host and DOMAIN_RE.fullmatch(host) and not host.endswith(".arpa"):
@@ -6337,8 +6686,48 @@ async def ip_full(session, ip, stream, limiter=None):
     return hits
 
 
+async def ip_lookup(session, target, stream, limiter=None):
+    """An IP, or a hostname that resolves to real IP addresses."""
+    text = str(target or "").strip()
+    if "://" in text:
+        text = urlparse(text).hostname or ""
+    text = text.strip().rstrip(".")
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        address = None
+    if address is not None:
+        return await ip_full(session, str(address), stream, limiter)
+    if not DOMAIN_RE.fullmatch(text):
+        return []
+    rows = await asyncio.gather(
+        doh_query(session, text, "A", limiter),
+        doh_query(session, text, "AAAA", limiter),
+        return_exceptions=True)
+    addresses: List[str] = []
+    for values in rows:
+        for value in values if isinstance(values, list) else []:
+            try:
+                ip = ipaddress.ip_address(str(value))
+            except ValueError:
+                continue
+            if ip.is_global and str(ip) not in addresses:
+                addresses.append(str(ip))
+    hits: List[Hit] = []
+    for ip in addresses[:2]:
+        resolve = Hit("resolve", "ip", ip, detail=f"{text} resolves here",
+                      confidence=90,
+                      extra={"A": addresses[:4], "domain": text})
+        await stream.emit(resolve)
+        hits.append(resolve)
+        hits.extend(await ip_full(session, ip, stream, limiter))
+    return hits
+
+
 PIVOT_CAPS = {"email": 4, "name": 2, "ip": 4, "domain": 4}
 PIVOT_IP_SKIP = {"mail-ip", "urlscan-ip", "dnsbl", "ptr"}
+# Abuse and policy mailboxes are infrastructure, not the target's mailbox.
+PIVOT_EMAIL_SKIP = {"rdap-ip", "rdap", "email-policy", "mail-ip"}
 PIVOT_CAPS_DEEP = {"email": 8, "name": 3, "ip": 8, "domain": 6}
 
 
@@ -6350,15 +6739,16 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
         extra = hit.extra or {}
         text = " ".join((hit.detail or "", hit.title or "",
                          str(extra.get("bio") or "")))
-        for email in extract_emails(text):
-            if email not in buckets["email"]:
-                buckets["email"].append(email)
-        for key in ("emails", "post_emails"):
-            values = extra.get(key)
-            for email in values if isinstance(values, list) else []:
-                if isinstance(email, str) and "@" in email \
-                        and email not in buckets["email"]:
+        if hit.source not in PIVOT_EMAIL_SKIP:
+            for email in extract_emails(text):
+                if email not in buckets["email"]:
                     buckets["email"].append(email)
+            for key in ("emails", "post_emails"):
+                values = extra.get(key)
+                for email in values if isinstance(values, list) else []:
+                    if isinstance(email, str) and "@" in email \
+                            and email not in buckets["email"]:
+                        buckets["email"].append(email)
         # Mail servers and public scan IPs are infrastructure, not the
         # target's own hosts. Their IPs are not followed again.
         if hit.source not in PIVOT_IP_SKIP:
@@ -6504,7 +6894,8 @@ TRACE_TECH_SOURCES = {"dns", "ptr", "dnsbl", "ipwhois", "ip-api",
                       "ipinfo", "shodan", "rdap", "email-policy",
                       "crt.sh", "headers", "wayback", "mail-ip",
                       "security-txt", "urlscan", "urlscan-ip",
-                      "telegram-site", "telegram-contact"}
+                      "telegram-site", "telegram-contact", "rdap-ip",
+                      "ipapi.is", "rapiddns", "hackertarget", "resolve"}
 TRACE_LIMITS = {"email": (6, 12), "username": (3, 6),
                 "domain": (4, 8), "ip": (4, 8), "url": (2, 4)}
 TRACE_FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com",
@@ -9081,6 +9472,12 @@ TOOLKIT: Dict[str, dict] = {
     "identity": {"kinds": ("username", "email", "phone"),
                  "help": "real name, location, email, phone, links",
                  "func": lambda s, t, st, l: identity_lookup(s, t, st, l)},
+    "email": {"kinds": ("email",),
+              "help": "name, accounts, breaches and mail hosts",
+              "func": lambda s, t, st, l: identity_pass_email(s, t, st, l)},
+    "domain": {"kinds": ("domain",),
+               "help": "DNS, mail policy, registrant, certs and IPs",
+               "func": lambda s, t, st, l: domain_full(s, t, st, l)},
     "trace": {"kinds": TRACE_NODE_KINDS,
               "help": "chain: profile -> Telegram -> email -> domain -> IP",
               "func": lambda s, t, st, l: trace_node(
@@ -9199,8 +9596,9 @@ TOOLKIT: Dict[str, dict] = {
              "func": lambda s, t, st, l: rdap_lookup(s, t, st, l)},
     "crtsh": {"kinds": ("domain",), "help": "Certificate transparency names",
               "func": lambda s, t, st, l: domain_full(s, t, st, l)},
-    "ip": {"kinds": ("ip",), "help": "Geo, ISP, ports, vulns, blocklists",
-           "func": lambda s, t, st, l: ip_full(s, t, st, l)},
+    "ip": {"kinds": ("ip", "domain"),
+           "help": "Geo, ASN, network, abuse, ports, co-hosts",
+           "func": lambda s, t, st, l: ip_lookup(s, t, st, l)},
     "dnsbl": {"kinds": ("ip",), "help": "Spamhaus and SpamCop blocklists",
               "func": lambda s, t, st, l: dnsbl_check(s, t, st, l)},
     "ptr": {"kinds": ("ip",), "help": "Reverse DNS name",

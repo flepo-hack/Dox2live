@@ -15,7 +15,7 @@ next: username -> Telegram -> email -> mail domain -> IP.
 
 - 143 bundled sites, fast first run.
 - 4,869 unique sites with `--full` (4,579 without WhatsMyName).
-- 59 single-run modules with `--tool`.
+- 61 single-run modules with `--tool`.
 - 8 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
@@ -279,16 +279,19 @@ Each module runs alone on a matching target. No registry, no grid, fast:
 python3 Tdox.py --list-tools
 python3 Tdox.py octocat --tool github
 python3 Tdox.py octocat --tool npm
+python3 Tdox.py gitster@pobox.com --tool email
+python3 Tdox.py example.com --tool ip
 python3 Tdox.py 8.8.8.8 --tool ptr
 python3 Tdox.py example.com --tool crtsh
 python3 Tdox.py +14155550100 --tool phone --json phone.json
 ```
 
-Modules: `identity`, `leaks`, `hibp`, `github`, `gitlab`, `codeberg`,
-`dockerhub`, `npm`, `pypi`, `telegram`, `tsearch`, `hackernews`, `reddit`,
-`stackoverflow`, `lichess`, `chesscom`, `steam`, `roblox`, `keybase`,
-`mastodon`, `bluesky`, `youtube`, `wayback`, `gravatar`, `emailrep`,
-`xposedornot`, `leakcheck`, `hudsonrock`, `mx`, `dns`, `rdap`, `crtsh`,
+Modules: `identity`, `email`, `domain`, `leaks`, `hibp`, `github`,
+`gitlab`, `codeberg`, `dockerhub`, `npm`, `pypi`, `telegram`, `tsearch`,
+`hackernews`, `reddit`, `stackoverflow`, `lichess`, `chesscom`, `steam`,
+`roblox`, `keybase`, `mastodon`, `bluesky`, `youtube`, `wayback`,
+`gravatar`, `emailrep`, `xposedornot`, `leakcheck`, `hudsonrock`, `mx`,
+`dns`, `rdap`, `crtsh`,
 `ip`, `dnsbl`, `ptr`, `phone`, `wallet`, `url`, `spotify`, `tiktok`,
 `dmarc`, `trace`, `headers`, `securitytxt`, `urlscan`, `mentions`, `kick`,
 `minecraft`, `devto`, `codeforces`, `leetcode`, `huggingface`, `crates`,
@@ -449,6 +452,17 @@ Eleven read-only modules, all without an API key or an account:
 - **GreyNoise and Shodan.** `ip` now adds the GreyNoise classification
   (benign, malicious, scanner), and the Shodan InternetDB hit also reports
   hostnames and tags.
+- **Email deep pass.** `--tool email` runs the whole email path. `mx` now
+  also reads the SPF and DMARC policy, PGP keyserver UIDs, ORCID records
+  and the registrant RDAP of a company domain. `gitster@pobox.com`
+  returned the GitHub login, the name `Junio C Hamano` and the PGP UIDs,
+  including a second address. `tj@kernel.org` returned `Tejun Heo`.
+- **IP ownership.** `ip` now reads the RDAP network, range and abuse
+  mailbox, the ipapi.is ASN, company and proxy flags, and the domains
+  that share the address through RapidDNS (HackerTarget as fallback).
+  `8.8.8.8` returned `GOGL`, `8.8.8.0-8.8.8.255`,
+  `network-abuse@google.com` and 20 co-hosted domains. The tool also takes
+  a domain: it resolves A and AAAA first, then runs the same IP pass.
 - **Identity card.** The new sources feed the same card, weights and pivot
   rules. `--tool identity` runs them together.
 
