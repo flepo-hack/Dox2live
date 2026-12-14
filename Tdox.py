@@ -43,7 +43,7 @@ from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 try:
     import aiohttp
@@ -5043,6 +5043,38 @@ async def email_full(session, email, stream, limiter=None):
     return hits
 
 
+async def mail_exchanger_ips(session, email, stream, limiter=None):
+    """Addresses of the mail exchangers. This is mail infrastructure, not
+    the person's own IP, and the hit says so."""
+    domain = str(email or "").rsplit("@", 1)[-1].lower()
+    if not domain or domain in TRACE_FREE_MAIL \
+            or not DOMAIN_RE.fullmatch(domain):
+        return []
+    mx = await doh_query(session, domain, "MX", limiter)
+    hits: List[Hit] = []
+    for row in mx[:3]:
+        host = str(row).split()[-1].rstrip(".").lower()
+        if not host or not DOMAIN_RE.fullmatch(host):
+            continue
+        addresses = await doh_query(session, host, "A", limiter)
+        ips: List[str] = []
+        for address in addresses:
+            try:
+                if ipaddress.ip_address(address).is_global \
+                        and address not in ips:
+                    ips.append(address)
+            except ValueError:
+                continue
+        if not ips:
+            continue
+        hit = Hit("mail-ip", "ip", ips[0],
+                  detail=f"mail host {host}", confidence=75,
+                  extra={"A": ips[:5], "mail_host": host})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
+
+
 async def github_email_search(session, email, stream, limiter=None):
     """Public commits authored with this email often carry the GitHub login."""
     headers = {**HEADERS,
@@ -5363,6 +5395,9 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0):
 
 TRACE_NODE_KINDS = ("username", "email", "domain", "ip", "phone", "url",
                     "wallet")
+TRACE_TECH_SOURCES = {"dns", "ptr", "dnsbl", "ipwhois", "ip-api",
+                      "ipinfo", "shodan", "rdap", "email-policy",
+                      "crt.sh", "headers", "wayback", "mail-ip"}
 TRACE_LIMITS = {"email": (6, 12), "username": (3, 6),
                 "domain": (4, 8), "ip": (4, 8), "url": (2, 4)}
 TRACE_FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com",
@@ -5469,8 +5504,9 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
 
     for hit in hits:
         extra = hit.extra or {}
-        weak = (IDENTITY_WEIGHTS.get(hit.source, 1) < 3
-                or hit.confidence < 85)
+        weak = (hit.source not in TRACE_TECH_SOURCES
+                and (IDENTITY_WEIGHTS.get(hit.source, 1) < 3
+                     or hit.confidence < 85))
         text = " ".join((hit.title or "", hit.detail or "",
                          str(extra.get("bio") or ""),
                          str(extra.get("note") or "")))
@@ -5557,7 +5593,7 @@ async def trace_node(session, kind, value, stream, limiter=None, deep=False):
             github_email_search(session, value, stream, limiter),
         ])
         domain = value.rsplit("@", 1)[-1]
-        if DOMAIN_RE.fullmatch(domain):
+        if DOMAIN_RE.fullmatch(domain) and domain.lower() not in TRACE_FREE_MAIL:
             jobs.extend([dns_full(session, domain, stream, limiter),
                          email_policy(session, domain, stream, limiter)])
     elif kind == "domain":
@@ -5970,8 +6006,20 @@ def _tg_div(body: str, cls: str) -> str:
 def parse_telegram(body: str) -> dict:
     """Read the public t.me page. Name, bio, type and counts only."""
     title = re.sub(r"\s*[✔✓]\s*$", "", _tg_div(body, "tgme_page_title"))
+    if not title:
+        match = re.search(
+            r'<meta property="og:title" content="([^"]*)"', body or "")
+        if match:
+            candidate = " ".join(html.unescape(match.group(1)).split())
+            if candidate and not candidate.lower().startswith("telegram"):
+                title = candidate
     extra = _tg_div(body, "tgme_page_extra")
     bio = _tg_div(body, "tgme_page_description")
+    if not bio:
+        match = re.search(
+            r'<meta property="og:description" content="([^"]*)"', body or "")
+        if match:
+            bio = " ".join(html.unescape(match.group(1)).split())
     if any(marker in bio.lower() for marker in TELEGRAM_BOILERPLATE):
         bio = ""
     photo = ""
@@ -6017,6 +6065,10 @@ def parse_telegram(body: str) -> dict:
     links = [url.rstrip(".,;:)") for url in
              re.findall(r"https?://[^\s<>\"')]+", bio)][:10]
     emails = extract_emails(bio)
+    for address in re.findall(r'href="mailto:([^"?]+)', body or "", re.I):
+        address = unquote(html.unescape(address)).strip().lower()
+        if "@" in address and address not in emails:
+            emails.append(address)
     handles = []
     for handle in re.findall(r"(?<![\w/])@([A-Za-z][A-Za-z0-9_]{3,31})", bio):
         if handle not in handles:
@@ -6027,29 +6079,64 @@ def parse_telegram(body: str) -> dict:
             "links": links, "emails": emails, "handles": handles}
 
 
-async def telegram_posts(session, handle, stream, limiter=None):
-    """Contacts and links in the public web preview of a channel."""
-    page = await fetch_page(
-        session, "GET", f"https://t.me/s/{quote(handle, safe='')}",
-        limiter=limiter, timeout=20)
-    if page.error or page.status != 200 or "tgme_channel" not in page.body:
+async def telegram_posts(session, handle, stream, limiter=None,
+                         pages: Optional[int] = None):
+    """Contacts and links in the public web preview of a channel.
+
+    Telegram has no email field. A channel can put one in its description or
+    in a post. The feed shows the newest posts; --deep reads older pages.
+    """
+    handle = str(handle or "").strip().lstrip("@")
+    if not handle:
         return []
-    visible = parse_signals(page.body).visible
-    emails = [email for email in extract_emails(visible)
-              if "telegram.org" not in email]
-    handles: List[str] = []
-    for mention in re.findall(r"(?<![\w/])@([A-Za-z][A-Za-z0-9_]{3,31})",
-                              visible):
-        if mention.lower() != handle.lower() and mention not in handles:
-            handles.append(mention)
+    if pages is None:
+        pages = 4 if CFG.deep else 2
+    pages = max(1, min(5, int(pages)))
+    base = f"https://t.me/s/{quote(handle, safe='')}"
+    emails: List[str] = []
     links: List[str] = []
-    skip = ("telegram.org", "t.me/", "telesco.pe", "//cdn", "tg://")
-    for link in re.findall(r'href="(https?://[^"]+)"', page.body):
-        link = html.unescape(link)
-        if any(marker in link for marker in skip):
-            continue
-        if link not in links:
-            links.append(link)
+    handles: List[str] = []
+    seen_ids: List[int] = []
+    feed_text = ""
+    url = base
+    used_pages = 0
+    for _index in range(pages):
+        page = await fetch_page(
+            session, "GET", url, limiter=limiter, timeout=25)
+        if page.error or page.status != 200 or "tgme_channel" not in page.body:
+            break
+        used_pages += 1
+        visible = parse_signals(page.body).visible
+        if not feed_text:
+            feed_text = visible[:400]
+        for email in extract_emails(visible):
+            if "telegram.org" not in email and email not in emails:
+                emails.append(email)
+        for address in re.findall(r'href="mailto:([^"?]+)', page.body, re.I):
+            address = unquote(html.unescape(address)).strip().lower()
+            if "@" in address and address not in emails:
+                emails.append(address)
+        for mention in re.findall(
+                r"(?<![\w/])@([A-Za-z][A-Za-z0-9_]{3,31})", visible):
+            if mention.lower() != handle.lower() and mention not in handles:
+                handles.append(mention)
+        skip = ("telegram.org", "t.me/", "telesco.pe", "//cdn", "tg://")
+        for link in re.findall(r'href="(https?://[^"]+)"', page.body):
+            link = html.unescape(link)
+            if any(marker in link for marker in skip):
+                continue
+            if link not in links:
+                links.append(link)
+        ids = [int(value) for value in
+               re.findall(r'data-post="[^"]*/(\d+)"', page.body)]
+        fresh = [value for value in ids if value not in seen_ids]
+        if not fresh:
+            break
+        seen_ids.extend(fresh)
+        oldest = min(seen_ids)
+        if oldest <= 1:
+            break
+        url = base + f"?before={oldest}"
     if not emails and not links and not handles:
         return []
     parts = []
@@ -6059,11 +6146,81 @@ async def telegram_posts(session, handle, stream, limiter=None):
         parts.append(f"links={len(links)}")
     if handles:
         parts.append(f"mentions={len(handles)}")
+    if used_pages > 1:
+        parts.append(f"pages={used_pages}")
     hit = Hit("telegram-posts", "feed", f"@{handle}",
-              detail="  ".join(parts), url=f"https://t.me/s/{handle}",
-              confidence=80,
-              extra={"post_emails": emails[:5], "post_links": links[:10],
-                     "mentions": handles[:5], "bio": visible[:400]})
+              detail="  ".join(parts), url=base, confidence=80,
+              extra={"post_emails": emails[:8], "post_links": links[:10],
+                     "mentions": handles[:5], "feed_pages": used_pages,
+                     "feed_posts": len(seen_ids), "bio": feed_text})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def telegram_archive(session, handle, stream, limiter=None):
+    """Older public snapshots of the same t.me page can still show an email
+    that the current page removed. One snapshot per URL, no crawling."""
+    handle = str(handle or "").strip().lstrip("@")
+    if not handle:
+        return []
+    emails: List[str] = []
+    snapshots: List[Tuple[str, str]] = []
+    bio = ""
+    for target in (f"t.me/{handle}", f"t.me/s/{handle}"):
+        page = await fetch_page(
+            session, "GET", "https://web.archive.org/cdx/search/cdx",
+            params={"url": target, "output": "json", "limit": "-1",
+                    "fl": "timestamp,original",
+                    "filter": "statuscode:200"},
+            limiter=limiter, timeout=30)
+        if page.error or page.status != 200:
+            continue
+        try:
+            data = json.loads(page.body)
+        except Exception:
+            continue
+        if not isinstance(data, list) or len(data) < 2:
+            continue
+        row = data[-1]
+        if not isinstance(row, list) or len(row) < 2:
+            continue
+        stamp, original = str(row[0]), str(row[1])
+        if not re.fullmatch(r"\d{14}", stamp) or not original.startswith("http"):
+            continue
+        archived = f"https://web.archive.org/web/{stamp}/{original}"
+        snap = await fetch_page(session, "GET", archived, limiter=limiter,
+                                timeout=45)
+        if snap.error or snap.status != 200:
+            continue
+        info = parse_telegram(snap.body)
+        found = [email for email in info["emails"]
+                 if "archive.org" not in email]
+        if not found:
+            found = [email for email in
+                     extract_emails(parse_signals(snap.body).visible)
+                     if "archive.org" not in email
+                     and "telegram.org" not in email]
+        if not found:
+            continue
+        for email in found:
+            if email not in emails:
+                emails.append(email)
+        date = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}"
+        snapshots.append((date, archived))
+        if not bio:
+            bio = info["bio"]
+    if not emails:
+        return []
+    latest_date, latest_url = max(snapshots)
+    detail = f"email={', '.join(emails[:2])}  snapshot={latest_date}"
+    if len(snapshots) > 1:
+        detail += f"  snapshots={len(snapshots)}"
+    hit = Hit("telegram-archive", "archive", f"@{handle}",
+              detail=detail, url=latest_url, confidence=80,
+              extra={"emails": emails[:5], "bio": bio,
+                     "snapshot": latest_date,
+                     "snapshots": [date for date, _url in snapshots],
+                     "telegram_kind": info["kind"]})
     await stream.emit(hit)
     return [hit]
 
@@ -6105,10 +6262,21 @@ async def telegram_full(session, username, stream, limiter=None):
                      "action": info["action"], "context": info["context"],
                      "links": info["links"], "emails": info["emails"],
                      "handles": info["handles"]})
+    hit.extra["avatar"] = info["photo"]
     await stream.emit(hit)
     hits = [hit]
-    if info["kind"] == "channel" and not CFG.offline:
+    if CFG.offline:
+        return hits
+    if info["kind"] == "channel":
         hits.extend(await telegram_posts(session, handle, stream, limiter))
+    elif info["context"]:
+        match = re.search(r"t\.me/s/([A-Za-z][A-Za-z0-9_]{3,31})",
+                          info["context"])
+        if match and match.group(1).lower() != handle.lower():
+            hits.extend(await telegram_posts(
+                session, match.group(1), stream, limiter))
+    if CFG.deep:
+        hits.extend(await telegram_archive(session, handle, stream, limiter))
     return hits
 
 
@@ -6778,6 +6946,7 @@ async def identity_pass_email(session, email, stream, limiter=None):
     """Name, linked accounts and exposure for an email address."""
     jobs = [
         email_full(session, email, stream, limiter),
+        mail_exchanger_ips(session, email, stream, limiter),
         emailrep_check(session, email, stream, limiter),
         xposedornot(session, email, stream),
         leakcheck(session, email, stream),

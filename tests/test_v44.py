@@ -1,6 +1,8 @@
 """Checks for the trace chain, the Telegram parser and the deep scan."""
 
+import json
 import unittest
+from unittest import mock
 
 import Tdox
 
@@ -52,6 +54,89 @@ class TelegramParseTests(unittest.TestCase):
         self.assertEqual(info["title"], "")
         self.assertEqual(info["kind"], "")
 
+    def test_mailto_link_is_an_email(self):
+        page = ('<div class="tgme_page_title">Ops</div>'
+                '<div class="tgme_page_description">Write to us</div>'
+                '<a href="mailto:ops@cashnode.dev">Email</a>')
+        info = Tdox.parse_telegram(page)
+        self.assertEqual(info["emails"], ["ops@cashnode.dev"])
+
+    def test_og_description_fallback(self):
+        page = ('<div class="tgme_page_title">Ops</div>'
+                '<meta property="og:description" '
+                'content="Contact ops@cashnode.dev">')
+        info = Tdox.parse_telegram(page)
+        self.assertEqual(info["bio"], "Contact ops@cashnode.dev")
+        self.assertEqual(info["emails"], ["ops@cashnode.dev"])
+
+
+class TelegramFeedTests(unittest.IsolatedAsyncioTestCase):
+
+    def setUp(self):
+        self.old_cfg = Tdox.CFG
+        Tdox.CFG = Tdox.Config(quiet=True, deep=True, cache_ttl=0)
+
+    def tearDown(self):
+        Tdox.CFG = self.old_cfg
+
+    async def test_older_pages_add_emails(self):
+        calls = []
+
+        async def fake_fetch(session, method, url, **kwargs):
+            calls.append(url)
+            if "before=" in url:
+                body = ('<div class="tgme_channel"></div>'
+                        '<div class="tgme_widget_message_text">old contact '
+                        'old@demo.dev</div>'
+                        '<div data-post="demo/90"></div>')
+            else:
+                body = ('<div class="tgme_channel"></div>'
+                        '<div class="tgme_widget_message_text">new contact '
+                        'new@demo.dev</div>'
+                        '<div data-post="demo/100"></div>'
+                        '<div data-post="demo/99"></div>')
+            return Tdox.Page(200, body, url, "text/html")
+
+        with mock.patch.object(Tdox, "fetch_page", side_effect=fake_fetch):
+            hits = await Tdox.telegram_posts(
+                None, "demo", Tdox.Stream(), None, pages=2)
+        self.assertEqual(len(hits), 1)
+        extra = hits[0].extra
+        self.assertEqual(extra["post_emails"], ["new@demo.dev", "old@demo.dev"])
+        self.assertEqual(extra["feed_pages"], 2)
+        self.assertEqual(extra["feed_posts"], 3)
+        self.assertIn("before=99", calls[1])
+
+    async def test_free_mail_has_no_mail_ip(self):
+        hits = await Tdox.mail_exchanger_ips(None, "a@gmail.com", Tdox.Stream())
+        self.assertEqual(hits, [])
+
+    async def test_archived_page_keeps_an_old_email(self):
+        async def fake_fetch(session, method, url, **kwargs):
+            if "cdx" in url:
+                params = kwargs.get("params") or {}
+                if params.get("url") == "t.me/demo":
+                    body = json.dumps([["timestamp", "original"],
+                                       ["20200101000000", "https://t.me/demo"]])
+                else:
+                    body = "[]"
+                return Tdox.Page(200, body, url, "application/json")
+            return Tdox.Page(
+                200,
+                '<div class="tgme_page_title">Demo</div>'
+                '<div class="tgme_page_description">Contact '
+                'old@demo.dev</div>',
+                url, "text/html")
+
+        with mock.patch.object(Tdox, "fetch_page", side_effect=fake_fetch):
+            hits = await Tdox.telegram_archive(
+                None, "demo", Tdox.Stream(), None)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].source, "telegram-archive")
+        self.assertEqual(hits[0].extra["emails"], ["old@demo.dev"])
+        self.assertEqual(hits[0].extra["snapshot"], "2020-01-01")
+        self.assertIn("web.archive.org", hits[0].url)
+
 
 class TraceCandidateTests(unittest.TestCase):
 
@@ -80,6 +165,7 @@ class TraceCandidateTests(unittest.TestCase):
                        extra={"A": ["93.184.216.34"]})
         found = Tdox.trace_candidates([hit], target="cashnode")
         self.assertEqual(found["ip"][0]["value"], "93.184.216.34")
+        self.assertFalse(found["ip"][0]["lead"])
 
     def test_free_mail_domain_is_not_scanned(self):
         hit = Tdox.Hit("github-email", "identity", "alice@gmail.com",

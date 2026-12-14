@@ -271,7 +271,10 @@ The node types are username, email, domain, IP, phone, URL and wallet.
 From a username it reads the public profile sources: GitHub, Telegram,
 Keybase, Mastodon, Chess.com and the rest. From a Telegram profile it
 reads the public name, bio, subscriber count, photo, linked channel,
-contact emails in the bio and contacts in the public channel feed. From
+contact emails in the bio or a `mailto:` link and contacts in the public
+channel feed. It reads two feed pages by default, up to five with
+`--deep`, and checks archived t.me snapshots for an email that was later
+removed. From
 an email it reads Gravatar, EmailRep, LeakCheck, XposedOrNot, Hudson Rock,
 the author of public GitHub commits and the mail domain's DNS and
 SPF/DMARC. From a domain it reads DNS, RDAP, certificate names and the
@@ -302,12 +305,16 @@ The JSON `trace` array carries the same `lead` flag for each step.
 the slower sources. It also makes a normal scan pivot more emails, crawl
 up to five profile links and add GitHub email search.
 
-A Telegram profile does not publish an email address. The trace reports
-an email only when the public bio or the public channel feed contains
-one. A mail server IP belongs to the mail service, not to the person. The
-chain shows the origin so you can tell the difference. `--tool telegram`
-runs only the Telegram profile and feed check; `--tool headers` shows the
-HTTP status, server, redirects, cookies and six security headers of a URL.
+Telegram has no separate public email field. It does show an email when
+the profile bio, the channel description or a public post contains one.
+TDOX reads every one of those places, including `mailto:` links, older
+feed pages (two by default, five with `--deep`) and archived t.me
+snapshots. A mail server IP belongs
+to the mail service, not to the person; the `mail-ip` hit says which mail
+host it came from. The chain
+shows the origin so you can tell the difference. `--tool telegram` runs
+only the Telegram profile and feed check; `--tool headers` shows the HTTP
+status, server, redirects, cookies and six security headers of a URL.
 
 ## Exposure
 
@@ -357,7 +364,9 @@ address is a much stronger key than a handle.
   domain -> IP with the source of every hop, up to depth 4. `--deep`
   raises the default depth, the hop limits and the pivot sources.
 - **Telegram truth.** Public name, bio, subscriber count, photo, linked
-  channel and contacts from the public feed, with boilerplate dropped.
+  channel, `mailto:` contacts, older feed pages and archived snapshots in
+  `--deep`, with boilerplate dropped. The email is read where Telegram
+  shows it.
 - **GitHub email search.** A public commit author email resolves back to
   the GitHub login, so an email can start a chain.
 - **HTTP header scan.** `--tool headers` reports server, redirects,
@@ -388,7 +397,8 @@ The card reads these fields from the sources that publish them:
 - **Mastodon**: display name, bio and profile fields such as location.
 - **Gravatar, EmailRep**: name and linked accounts for an email target.
 - **Telegram**: public name, bio, subscriber or member count, photo, linked
-  channel, contact emails in the bio and contacts in the public feed.
+  channel, contact emails in the bio, `mailto:` links, contacts in the public
+  feed (two pages by default, five with `--deep`) and archived snapshots.
 - **Bios everywhere**: emails and phone numbers found in profile text are
   collected and re-checked.
 
@@ -675,7 +685,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-197 tests cover signal parsing, verification, bot walls, catch-all probes,
+202 tests cover signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
