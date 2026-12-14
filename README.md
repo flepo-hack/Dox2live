@@ -372,6 +372,12 @@ up to five profile links and add GitHub email search.
 Telegram has no separate public email field. It does show an email when
 the profile bio, the channel description or a public post contains one.
 TDOX reads every one of those places, including `mailto:` links, older
+feed pages and archived snapshots. The bio is also its own row in the
+identity card and its own Telegram identity hit, with the full text. If
+the public page has no bio, the hit says `no public bio` instead of
+leaving the field out. An email in the bio then goes to the automatic
+pivot, so GitHub, Gravatar, the breach services and the mail host IPs
+are checked in the same run.
 feed pages (two by default, five with `--deep`) and archived t.me
 snapshots. A mail server IP belongs
 to the mail service, not to the person; the `mail-ip` hit says which mail
@@ -764,7 +770,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-272 tests cover signal parsing, verification, bot walls, catch-all probes,
+282 tests cover signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
@@ -778,4 +784,5 @@ trace depth flags, the security.txt parser, urlscan parsing, Keybase
 proofs, hub page links, the Telegram site follow, the Kick and Minecraft
 parsers, the Discord name pivot, the connection URLs, the PTR record, the
 email local-part pivot, the phone leak lookup, the wallet counterparts, the
-automatic pivot rounds, the next-step hints and both shell scripts.
+automatic pivot rounds, the Telegram bio row, the next-step hints and
+both shell scripts.

@@ -29,6 +29,11 @@ class PivotBucketTests(unittest.TestCase):
                        extra={"username": "x"})
         self.assertEqual(Tdox._pivot_buckets([hit])["name"], [])
 
+    def test_mail_host_ip_is_not_followed(self):
+        hit = Tdox.Hit("mail-ip", "ip", "142.251.16.27",
+                       detail="mail host smtp.google.com")
+        self.assertEqual(Tdox._pivot_buckets([hit])["ip"], [])
+
     def test_platform_host_is_not_a_domain_clue(self):
         hit = Tdox.Hit("telegram", "channel", "Ops",
                        detail="https://github.com/torvalds", confidence=90)

@@ -5675,6 +5675,7 @@ async def ip_full(session, ip, stream, limiter=None):
 
 
 PIVOT_CAPS = {"email": 4, "name": 2, "ip": 4, "domain": 4}
+PIVOT_IP_SKIP = {"mail-ip", "urlscan-ip", "dnsbl", "ptr"}
 PIVOT_CAPS_DEEP = {"email": 8, "name": 3, "ip": 8, "domain": 6}
 
 
@@ -5695,9 +5696,12 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
                 if isinstance(email, str) and "@" in email \
                         and email not in buckets["email"]:
                     buckets["email"].append(email)
-        for ip in extract_ips(text):
-            if ip not in buckets["ip"]:
-                buckets["ip"].append(ip)
+        # Mail servers and public scan IPs are infrastructure, not the
+        # target's own hosts. Their IPs are not followed again.
+        if hit.source not in PIVOT_IP_SKIP:
+            for ip in extract_ips(text):
+                if ip not in buckets["ip"]:
+                    buckets["ip"].append(ip)
         # A name that already went through the grid is not searched again.
         searched = bool(extra.get("via")) or hit.source.endswith("-pivot")
         if not searched:
@@ -6748,7 +6752,7 @@ async def telegram_posts(session, handle, stream, limiter=None,
               detail="  ".join(parts), url=base, confidence=80,
               extra={"post_emails": emails[:8], "post_links": links[:10],
                      "mentions": handles[:5], "feed_pages": used_pages,
-                     "feed_posts": len(seen_ids), "bio": feed_text})
+                     "feed_posts": len(seen_ids), "feed_text": feed_text})
     await stream.emit(hit)
     return [hit]
 
@@ -6876,6 +6880,8 @@ async def telegram_full(session, username, stream, limiter=None):
         parts.append(f"{info['members']:,} members".replace(",", " "))
     if info["bio"]:
         parts.append("bio=" + _clip(info["bio"], 70))
+    else:
+        parts.append("no public bio")
     if info["emails"]:
         parts.append("email=" + ", ".join(info["emails"][:2]))
     if info["links"]:
@@ -6894,6 +6900,17 @@ async def telegram_full(session, username, stream, limiter=None):
     hit.extra["avatar"] = info["photo"]
     await stream.emit(hit)
     hits = [hit]
+    if info["bio"]:
+        bio_hit = Hit("telegram", "identity", handle,
+                      detail="bio: " + _clip(info["bio"], 200),
+                      url=f"https://t.me/{handle}", confidence=90,
+                      extra={"bio": info["bio"], "name": title,
+                             "username": handle,
+                             "emails": info["emails"][:5],
+                             "links": info["links"][:5],
+                             "handles": info["handles"][:5]})
+        await stream.emit(bio_hit)
+        hits.append(bio_hit)
     if CFG.offline:
         return hits
     if info["kind"] == "channel":
@@ -7473,7 +7490,8 @@ IDENTITY_PRIORITY = {
     "stackoverflow": 1, "lichess": 1, "npm": 1, "pypi": 1, "bluesky": 1,
 }
 IDENTITY_SKIP = {"unknown", "none", "null", "n/a", "na", "private",
-                 "hidden", "not set", "profile", "user", "home", "search",
+                 "hidden", "not set", "unnamed organization", "profile",
+                 "user", "home", "search",
                  "login", "github", "steam", "discord", "twitter",
                  "instagram", "facebook", "tiktok", "youtube", "spotify"}
 IDENTITY_EMAIL_SKIP = ("noreply", "no-reply", "example.com", "example.org",
@@ -7843,11 +7861,40 @@ def _identity_links(hit: Hit) -> List[str]:
     return clean[:10]
 
 
+def _identity_bio(hit: Hit) -> str:
+    extra = hit.extra or {}
+    text = str(extra.get("bio") or extra.get("description") or "")
+    text = " ".join(text.split())
+    if len(text) < 6 or len(text) > 240:
+        return ""
+    low = text.lower()
+    if low in ("profile", "profile exists", "same"):
+        return ""
+    for junk in ("is on snapchat", "on snapchat", "user profile of",
+                 "profile exists", "live on kick", "github gist",
+                 "codechef user profile", "is now on keybase",
+                 "join over", "follow their code", "number one paste tool",
+                 "streams live on twitch"):
+        if junk in low:
+            return ""
+    return text
+
+
 def _identity_phones(hit: Hit) -> List[str]:
     extra = hit.extra or {}
+    out: List[str] = []
+    for key in ("phone", "phones"):
+        value = extra.get(key)
+        for row in value if isinstance(value, list) else [value]:
+            if isinstance(row, str) and row.strip():
+                out.extend(extract_phones(row))
+    # Only a number with a country code is a person's number in free text.
     text = " ".join((str(extra.get("bio") or ""),
-                     str(extra.get("note") or ""), hit.detail or ""))
-    return extract_phones(text)
+                     str(extra.get("note") or "")))
+    for row in extract_phones(text):
+        if row.startswith("+") and row not in out:
+            out.append(row)
+    return out[:5]
 
 
 def build_identity(case: Case) -> dict:
@@ -7855,7 +7902,7 @@ def build_identity(case: Case) -> dict:
     handle = (case.target or "").strip()
     buckets: Dict[str, Dict[str, dict]] = {
         "names": {}, "locations": {}, "emails": {}, "phones": {},
-        "links": {},
+        "links": {}, "bios": {},
     }
 
     def add(bucket: str, value: str, source: str, weight: int) -> None:
@@ -7872,6 +7919,9 @@ def build_identity(case: Case) -> dict:
             entry["weight"] += weight
 
     for hit in case.hits:
+        # Server locations belong to the host, not to the person.
+        if case.target_type != "ip" and hit.source in IDENTITY_TECH_SOURCES:
+            continue
         extra = hit.extra or {}
         if not extra:
             continue
@@ -7894,6 +7944,9 @@ def build_identity(case: Case) -> dict:
             add("phones", phone, source, weight)
         for link in _identity_links(hit):
             add("links", link, source, weight)
+        bio = _identity_bio(hit)
+        if bio:
+            add("bios", bio, source, weight)
 
     def rank(name: str, base: int, per: int, cap: int) -> List[dict]:
         rows = []
@@ -7914,13 +7967,14 @@ def build_identity(case: Case) -> dict:
         return rows
 
     names = rank("names", 50, 15, 95)
+    bios = rank("bios", 60, 10, 90)
     locations = rank("locations", 45, 12, 90)
     emails = rank("emails", 60, 12, 96)
     phones = rank("phones", 55, 10, 90)
     links = rank("links", 55, 10, 90)
     score = 0
     for rows, points in ((names, 40), (locations, 15), (emails, 25),
-                         (links, 10), (phones, 10)):
+                         (links, 10), (phones, 10), (bios, 10)):
         if rows:
             score += points
     if names and names[0]["sources"] and len(names[0]["sources"]) > 1:
@@ -7933,20 +7987,24 @@ def build_identity(case: Case) -> dict:
     if emails:
         summary_bits.append(emails[0]["value"])
     return {
-        "found": bool(names or emails or locations or phones or links),
-        "names": names, "locations": locations, "emails": emails,
-        "phones": phones, "links": links,
+        "found": bool(names or bios or emails or locations or phones or links),
+        "names": names, "bios": bios, "locations": locations,
+        "emails": emails, "phones": phones, "links": links,
         "confidence": min(97, score),
         "summary": " · ".join(summary_bits),
-        "sources": sorted({source for rows in (names, locations, emails,
-                                               phones, links)
+        "sources": sorted({source for rows in (names, bios, locations,
+                                               emails, phones, links)
                             for row in rows for source in row["sources"]}),
     }
 
 
-IDENTITY_ROWS = (("name", "names"), ("location", "locations"),
-                 ("email", "emails"), ("phone", "phones"),
-                 ("link", "links"))
+IDENTITY_TECH_SOURCES = {"dns", "mx", "ptr", "dnsbl", "ipwhois",
+                         "ip-api", "ipinfo", "shodan", "rdap", "urlscan",
+                         "urlscan-ip", "crt.sh", "mail-ip", "headers",
+                         "wayback", "email-policy"}
+IDENTITY_ROWS = (("name", "names"), ("bio", "bios"),
+                 ("location", "locations"), ("email", "emails"),
+                 ("phone", "phones"), ("link", "links"))
 
 
 def render_exposure(case: Case) -> None:
@@ -7998,9 +8056,10 @@ def render_dossier(case: Case) -> None:
     weak_seen = False
     for label, key in IDENTITY_ROWS:
         rows = dossier.get(key) or []
+        width = 86 if label == "bio" else 58
         for row in rows[:3]:
             sources = ", ".join(row["sources"][:3])
-            value = c("1", _clip(row["value"], 58))
+            value = c("1", _clip(row["value"], width))
             note = f"  [{sources}] conf={row['confidence']}"
             if (row["confidence"] < 70 and not row.get("own")
                     and case.target_type == "username"):
