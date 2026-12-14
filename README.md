@@ -15,7 +15,7 @@ next: username -> Telegram -> email -> mail domain -> IP.
 
 - 143 bundled sites, fast first run.
 - 4,869 unique sites with `--full` (4,579 without WhatsMyName).
-- 42 single-run modules with `--tool`.
+- 45 single-run modules with `--tool`.
 - 8 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
@@ -254,7 +254,8 @@ Modules: `identity`, `leaks`, `hibp`, `github`, `gitlab`, `codeberg`,
 `mastodon`, `bluesky`, `youtube`, `wayback`, `gravatar`, `emailrep`,
 `xposedornot`, `leakcheck`, `hudsonrock`, `mx`, `dns`, `rdap`, `crtsh`,
 `ip`, `dnsbl`, `ptr`, `phone`, `wallet`, `url`, `spotify`, `tiktok`,
-`dmarc`, `trace`, `headers`. The menu has the same list under `t`.
+`dmarc`, `trace`, `headers`, `securitytxt`, `urlscan`, `mentions`. The
+menu has the same list under `t`.
 
 ## Trace: one clue into the next
 
@@ -274,12 +275,25 @@ reads the public name, bio, subscriber count, photo, linked channel,
 contact emails in the bio or a `mailto:` link and contacts in the public
 channel feed. It reads two feed pages by default, up to five with
 `--deep`, and checks archived t.me snapshots for an email that was later
-removed. From
+removed. When the bio names a website, TDOX opens the site and reads the
+email there; it also reads the bio of a listed contact handle.
+From
 an email it reads Gravatar, EmailRep, LeakCheck, XposedOrNot, Hudson Rock,
-the author of public GitHub commits and the mail domain's DNS and
-SPF/DMARC. From a domain it reads DNS, RDAP, certificate names and the
-first archive snapshot. From an IP it reads geo, ASN, ports,
+the author of public GitHub commits, the GitHub user search by email and
+the mail domain's DNS and
+SPF/DMARC. From a domain it reads DNS, RDAP, certificate names, the
+security.txt contact file, public urlscan.io scans (page IPs, servers,
+ASNs) and the first archive snapshot. From an IP it reads geo, ASN, ports,
 vulnerabilities, PTR and four blocklists.
+
+Three sources act as hubs, and a hop from them costs one request:
+
+- **Keybase proofs.** A Keybase profile names the other services where
+the user signed a proof, with the handle on each one (GitHub, X, Reddit,
+Hacker News and more).
+- **Page links.** A personal site or link page shows its outbound links,
+so the chain moves to the next service.
+- **security.txt.** The RFC 9116 file on a domain names a real mailbox.
 
 Sample shape (values replaced):
 
@@ -685,7 +699,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-202 tests cover signal parsing, verification, bot walls, catch-all probes,
+226 tests cover signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
@@ -695,4 +709,5 @@ the target types, phone parsing, the tool registry, the doctor flag, the
 identity card, SSH fingerprints, phone extraction, stealer records,
 LeakCheck and XposedOrNot parsing, Spamhaus codes, exposure summaries,
 the Telegram page parser, trace candidates, lead marks, chain paths, the
-trace depth flags and the installer text.
+trace depth flags, the security.txt parser, urlscan parsing, Keybase
+proofs, hub page links, the Telegram site follow and the installer text.

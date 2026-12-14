@@ -4398,43 +4398,88 @@ async def bluesky(session, username, stream, limiter=None):
     return [hit]
 
 
+KEYBASE_PROOF_HANDLES = {"github", "twitter", "reddit", "hackernews",
+                         "gitlab", "mastodon", "discourse", "bitbucket"}
+
+
+def parse_keybase(data: Any) -> dict:
+    """Name, place, bio and the signed proof handles of a Keybase user.
+
+    Keybase is a hub: each proof names another service and the handle there.
+    """
+    out = {"username": "", "name": "", "location": "", "bio": "",
+           "handles": [], "links": [], "proofs": 0}
+    them = data.get("them") if isinstance(data, dict) else None
+    if not isinstance(them, list) or not them or not isinstance(them[0], dict):
+        return out
+    user = them[0]
+    basics = user.get("basics") or {}
+    profile = user.get("profile") or {}
+    out["username"] = str(basics.get("username") or "").strip()
+    out["name"] = strip_tags(profile.get("full_name") or "")[:60]
+    out["location"] = strip_tags(profile.get("location") or "")[:60]
+    out["bio"] = strip_tags(profile.get("bio") or "")[:200]
+    summary = user.get("proofs_summary") or {}
+    proofs = summary.get("all") or []
+    for proof in proofs if isinstance(proofs, list) else []:
+        if not isinstance(proof, dict):
+            continue
+        kind = str(proof.get("proof_type") or "").strip().lower()
+        nametag = str(proof.get("nametag") or "").strip().lstrip("@")
+        service_url = str(proof.get("service_url") or "").strip()
+        if not kind:
+            continue
+        out["proofs"] += 1
+        if kind in KEYBASE_PROOF_HANDLES and nametag \
+                and USERNAME_RE.fullmatch(nametag) \
+                and nametag not in out["handles"]:
+            out["handles"].append(nametag)
+        if service_url.startswith("http") and service_url not in out["links"]:
+            out["links"].append(service_url)
+    return out
+
+
 async def keybase_proofs(session, username, stream):
-    hits = []
-    try:
-        async with session.get(
-            "https://keybase.io/_/api/1.0/user/lookup.json",
-            params={"usernames": username},
-            headers=HEADERS, timeout=FAST) as r:
-            if r.status != 200:
-                return hits
-            data = await r.json()
-    except Exception:
-        return hits
-    them = data.get("them") or []
-    if not them or them[0] is None:
-        return hits
-    u = them[0]
-    profile = u.get("profile", {}) or {}
-    proofs = u.get("proofs_summary", {}).get("all", []) or []
+    """Keybase lists the other services where the user signed a proof."""
+    username = str(username or "").strip()
+    if not username:
+        return []
+    data = await _json_page(
+        session, "https://keybase.io/_/api/1.0/user/lookup.json",
+        params={"usernames": username,
+                "fields": "basics,profile,proofs_summary"},
+        timeout=20)
+    info = parse_keybase(data)
+    if not info["username"]:
+        return []
     parts = []
-    if profile.get("full_name"): parts.append(f"name={profile['full_name']}")
-    if profile.get("location"): parts.append(f"location={profile['location']}")
-    if proofs: parts.append(f"proofs={len(proofs)}")
-    h = Hit("keybase", "identity",
-            u.get("basics", {}).get("username", username),
-            detail="  ".join(parts),
-            url=f"https://keybase.io/{username}", confidence=95,
-            extra={"name": profile.get("full_name"),
-                   "location": profile.get("location")})
-    await stream.emit(h)
-    hits.append(h)
-    for p in proofs[:5]:
-        h2 = Hit("keybase-proof", "identity",
-                 f"{p.get('proof_type','?')}: {p.get('nametag','?')}",
-                 detail="signed proof",
-                 url=p.get("service_url", ""), confidence=90)
-        await stream.emit(h2)
-        hits.append(h2)
+    if info["name"]:
+        parts.append(f"name={info['name']}")
+    if info["location"]:
+        parts.append(f"location={info['location']}")
+    if info["handles"]:
+        parts.append("also=" + ", ".join(info["handles"][:5]))
+    if info["proofs"]:
+        parts.append(f"proofs={info['proofs']}")
+    hit = Hit("keybase", "identity", info["username"],
+              detail="  ".join(parts) or "profile",
+              url=f"https://keybase.io/{info['username']}", confidence=95,
+              extra={"name": info["name"], "location": info["location"],
+                     "bio": info["bio"], "usernames": info["handles"],
+                     "handles": info["handles"], "links": info["links"],
+                     "proofs": info["proofs"],
+                     "username": info["username"]})
+    await stream.emit(hit)
+    hits = [hit]
+    for link in info["links"][:5]:
+        host = (urlparse(link).hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        proof = Hit("keybase-proof", "link", host or "proof",
+                    detail="signed proof  " + _clip(link, 80),
+                    url=link, confidence=90, extra={"links": [link]})
+        await stream.emit(proof)
+        hits.append(proof)
     return hits
 
 
@@ -5075,6 +5120,190 @@ async def mail_exchanger_ips(session, email, stream, limiter=None):
     return hits
 
 
+def parse_security_txt(text: str) -> dict:
+    """Fields of a security.txt file (RFC 9116: `Name: value` lines)."""
+    out = {"contacts": [], "emails": [], "links": [], "expires": "",
+           "policy": "", "languages": []}
+    for raw in str(text or "").splitlines():
+        line = raw.strip().lstrip("\ufeff")
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        key = key.strip().lower()
+        value = value.strip()
+        if not key or not value:
+            continue
+        if key == "contact":
+            if value not in out["contacts"]:
+                out["contacts"].append(value[:120])
+            emails = extract_emails(value)
+            for email in emails:
+                if email not in out["emails"]:
+                    out["emails"].append(email)
+            if not emails and value.lower().startswith("http") \
+                    and value not in out["links"]:
+                out["links"].append(value[:120])
+        elif key == "expires" and not out["expires"]:
+            out["expires"] = value[:32]
+        elif key == "policy" and not out["policy"]:
+            out["policy"] = value[:120]
+        elif key == "preferred-languages" and not out["languages"]:
+            out["languages"] = [part.strip() for part in value.split(",")
+                                if part.strip()][:5]
+    return out
+
+
+async def security_txt(session, domain, stream, limiter=None):
+    """The RFC 9116 contact file. A real mailbox on the domain, not a guess."""
+    domain = str(domain or "").strip().lower()
+    if not DOMAIN_RE.fullmatch(domain):
+        return []
+    page = await fetch_page(
+        session, "GET", f"https://{domain}/.well-known/security.txt",
+        limiter=limiter, timeout=15)
+    if page.error or page.status != 200:
+        return []
+    body = page.body or ""
+    head = body[:4000].lower()
+    if "<html" in head or "<!doctype" in head or "contact:" not in head:
+        return []
+    parsed = parse_security_txt(body)
+    if not parsed["contacts"]:
+        return []
+    parts = []
+    if parsed["emails"]:
+        parts.append("email=" + ", ".join(parsed["emails"][:2]))
+    if parsed["links"]:
+        parts.append(f"web_contacts={len(parsed['links'])}")
+    parts.append(f"contacts={len(parsed['contacts'])}")
+    if parsed["expires"]:
+        parts.append("expires=" + parsed["expires"][:10])
+    if parsed["languages"]:
+        parts.append("lang=" + ",".join(parsed["languages"][:3]))
+    hit = Hit("security-txt", "contact", domain,
+              detail="  ".join(parts),
+              url=f"https://{domain}/.well-known/security.txt",
+              confidence=88,
+              extra={"emails": parsed["emails"][:5],
+                     "links": parsed["links"][:5],
+                     "contacts": parsed["contacts"][:5],
+                     "expires": parsed["expires"],
+                     "policy": parsed["policy"]})
+    await stream.emit(hit)
+    return [hit]
+
+
+def parse_urlscan(data: Any) -> dict:
+    """Page IP, server, ASN and URL of the newest public scans."""
+    out = {"scans": 0, "ips": [], "servers": [], "asns": [], "urls": []}
+    results = data.get("results") if isinstance(data, dict) else None
+    for row in results if isinstance(results, list) else []:
+        if not isinstance(row, dict):
+            continue
+        page = row.get("page")
+        if not isinstance(page, dict):
+            continue
+        out["scans"] += 1
+        ip = str(page.get("ip") or "").strip()
+        if ip and ip not in out["ips"] and len(out["ips"]) < 8:
+            try:
+                ipaddress.ip_address(ip)
+            except ValueError:
+                ip = ""
+            if ip:
+                out["ips"].append(ip)
+        server = str(page.get("server") or "").strip()
+        if server and server not in out["servers"] \
+                and len(out["servers"]) < 5:
+            out["servers"].append(server[:40])
+        asn = str(page.get("asnname") or "").strip()
+        if asn and asn not in out["asns"] and len(out["asns"]) < 5:
+            out["asns"].append(asn[:60])
+        task = row.get("task") if isinstance(row.get("task"), dict) else {}
+        url = str(task.get("url") or page.get("url") or "").strip()
+        if url.startswith("http") and url not in out["urls"] \
+                and len(out["urls"]) < 6:
+            out["urls"].append(url[:140])
+    return out
+
+
+async def urlscan_domain(session, domain, stream, limiter=None):
+    """Public urlscan.io scans: the site address, server and network."""
+    domain = str(domain or "").strip().lower()
+    if not DOMAIN_RE.fullmatch(domain):
+        return []
+    data = await _json_page(
+        session, "https://urlscan.io/api/v1/search/",
+        params={"q": f"domain:{domain}", "size": 20},
+        limiter=limiter, timeout=25)
+    parsed = parse_urlscan(data)
+    if not parsed["scans"]:
+        return []
+    parts = [f"scans={parsed['scans']}"]
+    if parsed["servers"]:
+        parts.append("server=" + ",".join(parsed["servers"][:2]))
+    if parsed["asns"]:
+        parts.append("asn=" + parsed["asns"][0][:30])
+    hit = Hit("urlscan", "scan", domain, detail="  ".join(parts),
+              url=f"https://urlscan.io/domain/{domain}", confidence=80,
+              extra={"scans": parsed["scans"], "A": parsed["ips"],
+                     "servers": parsed["servers"], "asns": parsed["asns"],
+                     "scanned_urls": parsed["urls"]})
+    await stream.emit(hit)
+    hits = [hit]
+    for ip in parsed["ips"][:4]:
+        ip_hit = Hit("urlscan-ip", "ip", ip,
+                     detail=f"page IP in {parsed['scans']} public scan(s)",
+                     confidence=75, extra={"A": [ip], "domain": domain})
+        await stream.emit(ip_hit)
+        hits.append(ip_hit)
+    return hits
+
+
+async def hn_mentions(session, value, stream, limiter=None):
+    """Public Hacker News comments that quote the email or handle."""
+    query = str(value or "").strip()
+    if not query:
+        return []
+    data = await _json_page(
+        session, "https://hn.algolia.com/api/v1/search",
+        params={"query": query, "tags": "comment", "hitsPerPage": 10},
+        limiter=limiter, timeout=20)
+    if not isinstance(data, dict):
+        return []
+    authors: List[str] = []
+    stories: List[int] = []
+    for item in data.get("hits") or []:
+        if not isinstance(item, dict):
+            continue
+        author = str(item.get("author") or "").strip()
+        if author and author not in authors:
+            authors.append(author)
+        try:
+            story = int(item.get("story_id") or 0)
+        except (TypeError, ValueError):
+            story = 0
+        if story and story not in stories:
+            stories.append(story)
+    if not authors:
+        return []
+    try:
+        total = int(data.get("nbHits") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    parts = [f"mentions={total or len(authors)}",
+             "by=" + ", ".join(authors[:4])]
+    hit = Hit("hn-mention", "mention", query,
+              detail="mention, not proof  " + "  ".join(parts),
+              url=f"https://hn.algolia.com/?q={quote(query, safe='')}",
+              confidence=55,
+              extra={"mentions": total or len(authors),
+                     "usernames": authors[:6], "stories": stories[:5],
+                     "query": query})
+    await stream.emit(hit)
+    return [hit]
+
+
 async def github_email_search(session, email, stream, limiter=None):
     """Public commits authored with this email often carry the GitHub login."""
     headers = {**HEADERS,
@@ -5086,12 +5315,11 @@ async def github_email_search(session, email, stream, limiter=None):
         session, "https://api.github.com/search/commits",
         params={"q": f"author-email:{email}", "per_page": 5},
         headers=headers, limiter=limiter)
-    if not isinstance(data, dict) or not data.get("total_count"):
-        return []
     logins: List[str] = []
     names: List[str] = []
     repos: List[str] = []
-    for item in data.get("items") or []:
+    items = data.get("items") if isinstance(data, dict) else None
+    for item in items if isinstance(items, list) else []:
         if not isinstance(item, dict):
             continue
         author = item.get("author") or {}
@@ -5105,6 +5333,40 @@ async def github_email_search(session, email, stream, limiter=None):
         repo = str((item.get("repository") or {}).get("full_name") or "")
         if repo and repo not in repos:
             repos.append(repo)
+    if not logins:
+        found = await _json_page(
+            session, "https://api.github.com/search/users",
+            params={"q": f"{email} in:email", "per_page": 5},
+            headers=headers, limiter=limiter)
+        found_items = found.get("items") if isinstance(found, dict) else None
+        for item in found_items if isinstance(found_items, list) else []:
+            login = str((item or {}).get("login") or "").strip()
+            if login and login not in logins:
+                logins.append(login)
+    links: List[str] = []
+    company = ""
+    location = ""
+    if logins:
+        profile = await _json_page(
+            session,
+            "https://api.github.com/users/" + quote(logins[0], safe=""),
+            headers={**HEADERS, "Accept": "application/vnd.github+json"},
+            limiter=limiter)
+        if isinstance(profile, dict):
+            name = str(profile.get("name") or "").strip()
+            if name and name not in names:
+                names.insert(0, name)
+            company = str(profile.get("company") or "").strip().lstrip("@")[:40]
+            location = str(profile.get("location") or "").strip()[:40]
+            blog = str(profile.get("blog") or "").strip()
+            if blog:
+                if "://" not in blog:
+                    blog = "https://" + blog
+                if blog.startswith("http") and blog not in links:
+                    links.append(blog)
+            twitter = str(profile.get("twitter_username") or "").strip()
+            if twitter:
+                links.append("https://x.com/" + twitter.lstrip("@"))
     if not logins and not names:
         return []
     parts = []
@@ -5114,13 +5376,18 @@ async def github_email_search(session, email, stream, limiter=None):
         parts.append("name=" + names[0][:40])
     if repos:
         parts.append("repo=" + repos[0][:50])
+    if company:
+        parts.append("company=" + company)
+    if location:
+        parts.append("location=" + location)
     hit = Hit("github-email", "identity", email, detail="  ".join(parts),
               url=(f"https://github.com/{logins[0]}" if logins else
                    "https://github.com/search"),
               confidence=90,
               extra={"email": email, "usernames": logins,
                      "usernames_all": logins, "name": names[0] if names else "",
-                     "repos": repos})
+                     "repos": repos, "links": links[:5],
+                     "company": company, "location": location})
     await stream.emit(hit)
     return [hit]
 
@@ -5198,6 +5465,8 @@ async def domain_full(session, domain, stream, limiter=None):
         dns_full(session, domain, stream, limiter),
         email_policy(session, domain, stream, limiter),
         rdap_lookup(session, domain, stream, limiter),
+        security_txt(session, domain, stream, limiter),
+        urlscan_domain(session, domain, stream, limiter),
         return_exceptions=True)
     for result in results:
         if isinstance(result, list):
@@ -5397,7 +5666,9 @@ TRACE_NODE_KINDS = ("username", "email", "domain", "ip", "phone", "url",
                     "wallet")
 TRACE_TECH_SOURCES = {"dns", "ptr", "dnsbl", "ipwhois", "ip-api",
                       "ipinfo", "shodan", "rdap", "email-policy",
-                      "crt.sh", "headers", "wayback", "mail-ip"}
+                      "crt.sh", "headers", "wayback", "mail-ip",
+                      "security-txt", "urlscan", "urlscan-ip",
+                      "telegram-site", "telegram-contact"}
 TRACE_LIMITS = {"email": (6, 12), "username": (3, 6),
                 "domain": (4, 8), "ip": (4, 8), "url": (2, 4)}
 TRACE_FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com",
@@ -5416,7 +5687,11 @@ TRACE_PLATFORM_HOSTS = {
     "steamcommunity.com", "roblox.com", "twitch.tv", "pinterest.com",
     "imgur.com", "archive.org", "web.archive.org", "linktr.ee",
     "beacons.ai", "carrd.co", "about.me", "tinyurl.com", "bit.ly",
-    "fragment.com", "telegram.org",
+    "fragment.com", "telegram.org", "bsky.app", "bsky.social",
+    "threads.net", "threads.com", "snapchat.com", "lichess.org",
+    "chess.com", "pypi.org", "npmjs.com", "npmjs.org", "hub.docker.com",
+    "ycombinator.com", "hn.algolia.com", "urlscan.io", "xposedornot.com",
+    "emailrep.io", "hackerone.com", "bugcrowd.com", "spotify.link",
 }
 TRACE_SKIP_NAMES = {"profile", "user", "users", "search", "login",
                     "signin", "signup", "settings", "about", "home",
@@ -5494,6 +5769,10 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
         key = _trace_key(kind, text)
         if not key or key == target_low:
             return
+        if kind == "domain" and key in TRACE_PLATFORM_HOSTS:
+            return
+        if kind == "username" and key in TRACE_SKIP_NAMES:
+            return
         existing = found[kind].get(key)
         if existing is None:
             found[kind][key] = {"value": text, "via": via,
@@ -5510,13 +5789,18 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
         text = " ".join((hit.title or "", hit.detail or "",
                          str(extra.get("bio") or ""),
                          str(extra.get("note") or "")))
+        # A published address is not a guess. Telegram and the code hosts
+        # show it on purpose. A weak profile or a loose mention may belong
+        # to someone else, so it stays a lead.
+        email_weak = (hit.source == "hn-mention"
+                      or (weak and not hit.source.startswith("telegram")))
         for email in _identity_emails(hit):
-            put("email", email, hit.source, weak)
+            put("email", email, hit.source, email_weak)
         for key in ("emails", "post_emails"):
             email_list = extra.get(key)
             for email in email_list if isinstance(email_list, list) else []:
                 if isinstance(email, str) and "@" in email:
-                    put("email", email, hit.source, weak)
+                    put("email", email, hit.source, email_weak)
         for key in ("username", "login"):
             value = extra.get(key)
             if isinstance(value, str):
@@ -5530,6 +5814,17 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
                     handle = _clean_handle(value)
                     if handle:
                         put("username", handle, hit.source, weak)
+        details = extra.get("details")
+        if isinstance(details, dict):
+            profiles = details.get("profiles")
+            for value in profiles if isinstance(profiles, list) else []:
+                if not isinstance(value, str):
+                    continue
+                handle = _handle_from_url(value)
+                if handle:
+                    put("username", handle, hit.source, True)
+                elif value.startswith("http"):
+                    put("url", value, hit.source, True)
         links = list(_identity_links(hit))
         for url in re.findall(r"https?://[^\s<>\"')]+", text):
             if url not in links:
@@ -5592,6 +5887,8 @@ async def trace_node(session, kind, value, stream, limiter=None, deep=False):
             identity_pass_email(session, value, stream, limiter),
             github_email_search(session, value, stream, limiter),
         ])
+        if deep:
+            jobs.append(hn_mentions(session, value, stream, limiter))
         domain = value.rsplit("@", 1)[-1]
         if DOMAIN_RE.fullmatch(domain) and domain.lower() not in TRACE_FREE_MAIL:
             jobs.extend([dns_full(session, domain, stream, limiter),
@@ -5847,6 +6144,39 @@ async def wallet_full(session, address, stream, limiter=None):
     return await _btc_address(session, address, stream, limiter)
 
 
+PAGE_LINK_SKIP = ("twitter.com/intent", "x.com/intent", "facebook.com/sharer",
+                  "linkedin.com/share", "pinterest.com/pin/create",
+                  "t.me/share", "reddit.com/submit", "news.ycombinator.com/submit",
+                  "schema.org", "w3.org", "gmpg.org", "creativecommons.org",
+                  "fonts.googleapis.com", "cdn.jsdelivr.net",
+                  "google-analytics.com", "googletagmanager.com")
+
+
+def _page_links(body: str, base: str = "") -> List[str]:
+    """Outbound links on a page. A hub page names the other services."""
+    host = (urlparse(base).hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    out: List[str] = []
+    for link in re.findall(r'href="(https?://[^"#]+)"', body or ""):
+        link = html.unescape(link).strip()
+        if not link.startswith("http") or link in out:
+            continue
+        if any(marker in link for marker in PAGE_LINK_SKIP):
+            continue
+        target = (urlparse(link).hostname or "").lower()
+        if target.startswith("www."):
+            target = target[4:]
+        if not target or target == host or "." not in target:
+            continue
+        if " " in link or len(link) > 180:
+            continue
+        out.append(link)
+        if len(out) >= 12:
+            break
+    return out
+
+
 async def url_full(session, url, stream, limiter=None):
     """Read one public page and report its own signals and contacts."""
     hits: List[Hit] = []
@@ -5869,23 +6199,27 @@ async def url_full(session, url, stream, limiter=None):
     generator = signals.meta.get("generator", "")
     if generator:
         parts.append(f"generator={generator[:30]}")
+    page_text = " ".join((page.body or "", signals.visible))
+    found_emails = extract_emails(page_text)[:5]
+    found_links = _page_links(page.body or "", page.final_url or url)
     hit = Hit("web", "url", title or url[:60],
               detail="  ".join(parts), url=page.final_url or url,
               confidence=88,
               extra={"status": page.status, "final_url": page.final_url,
                      "title": title, "h1": signals.h1,
+                     "emails": found_emails, "links": found_links,
                      "meta": {k: signals.meta[k] for k in
                               ("description", "og:site_name", "generator")
                               if signals.meta.get(k)}})
     await stream.emit(hit)
     hits.append(hit)
 
-    text = " ".join((page.body or "", signals.visible))
-    for email in extract_emails(text)[:5]:
-        contact = Hit("contacts", "email", email, url=url, confidence=70)
+    for email in found_emails:
+        contact = Hit("contacts", "email", email, url=url, confidence=70,
+                      extra={"email": email})
         await stream.emit(contact)
         hits.append(contact)
-    for ip in extract_ips(text)[:3]:
+    for ip in extract_ips(page_text)[:3]:
         ip_hit = Hit("page-ip", "ip", ip,
                      detail="IP literal found in page text",
                      url=url, confidence=55)
@@ -6225,6 +6559,39 @@ async def telegram_archive(session, handle, stream, limiter=None):
     return [hit]
 
 
+async def telegram_contact_site(session, handle, links, stream,
+                                limiter=None):
+    """Telegram names a site, the site shows the email. Follow the link."""
+    found: List[str] = []
+    used = ""
+    browsed = 0
+    for link in links:
+        if not _is_http_url(link):
+            continue
+        if any(marker in link for marker in
+               ("t.me/", "telegram.org", "telegram.me", "telesco.pe",
+                "tg://", "instagram.com", "youtube.com")):
+            continue
+        page_hits = await url_full(session, link, stream, limiter)
+        browsed += 1
+        for hit in page_hits:
+            for email in _identity_emails(hit):
+                if email not in found:
+                    found.append(email)
+                    used = used or hit.url or link
+        if found or browsed >= (3 if CFG.deep else 2):
+            break
+    if not found:
+        return []
+    hit = Hit("telegram-site", "contact", f"@{handle}",
+              detail=f"email={', '.join(found[:2])}  "
+                     f"site={_clip(used, 60)}",
+              url=used, confidence=85,
+              extra={"emails": found[:5], "links": [used]})
+    await stream.emit(hit)
+    return [hit]
+
+
 async def telegram_full(session, username, stream, limiter=None):
     handle = str(username or "").strip().lstrip("@")
     if not handle:
@@ -6275,6 +6642,30 @@ async def telegram_full(session, username, stream, limiter=None):
         if match and match.group(1).lower() != handle.lower():
             hits.extend(await telegram_posts(
                 session, match.group(1), stream, limiter))
+    if not info["emails"] and info["links"] and not CFG.offline:
+        hits.extend(await telegram_contact_site(
+            session, handle, info["links"], stream, limiter))
+    if not info["emails"] and info["handles"] and CFG.deep:
+        for other in info["handles"][:2]:
+            if other.lower() == handle.lower():
+                continue
+            page2 = await fetch_page(
+                session, "GET", f"https://t.me/{quote(other, safe='')}",
+                limiter=limiter, timeout=15)
+            if page2.error or page2.status != 200:
+                continue
+            info2 = parse_telegram(page2.body)
+            if not info2["emails"]:
+                continue
+            hit = Hit("telegram-contact", "contact", f"@{other}",
+                      detail="email=" + ", ".join(info2["emails"][:2])
+                      + f"  contact of @{handle}",
+                      url=f"https://t.me/{other}", confidence=80,
+                      extra={"emails": info2["emails"][:5],
+                             "username": other})
+            await stream.emit(hit)
+            hits.append(hit)
+            break
     if CFG.deep:
         hits.extend(await telegram_archive(session, handle, stream, limiter))
     return hits
@@ -6664,6 +7055,8 @@ IDENTITY_NAME_KEYS = ("name", "display_name", "full_name", "realname",
                       "real_name")
 IDENTITY_WEIGHTS = {
     "keybase": 3, "keybase-proof": 2, "github": 3, "github-gpg": 3,
+    "security-txt": 2, "urlscan": 2, "urlscan-ip": 2, "telegram-site": 3,
+    "telegram-contact": 2, "hn-mention": 1,
     "github-commits": 3, "github-email": 3,
     "steam": 3, "steam-pivot": 3, "codeberg": 2,
     "gitlab": 2, "dockerhub": 2, "chesscom": 2, "spotify": 2,
@@ -6673,6 +7066,7 @@ IDENTITY_WEIGHTS = {
     "lichess": 1, "reddit": 1, "pypi": 1, "npm": 1, "discord": 2,
 }
 IDENTITY_PRIORITY = {
+    "security-txt": 3, "telegram-site": 3, "urlscan": 2,
     "github": 5, "github-gpg": 5, "github-commits": 5,
     "github-email": 5, "gravatar": 5,
     "keybase": 4, "gitlab": 4, "codeberg": 4, "github-social": 3,
@@ -6701,6 +7095,13 @@ def extract_phones(text: str) -> List[str]:
     out: List[str] = []
     for match in PHONE_RE.finditer(str(text or "")):
         raw = match.group(1).strip()
+        # An address is not a number, even when it is written with dots.
+        if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", raw):
+            try:
+                ipaddress.ip_address(raw)
+                continue
+            except ValueError:
+                pass
         digits = re.sub(r"\D", "", raw)
         if not digits:
             continue
@@ -7441,6 +7842,13 @@ TOOLKIT: Dict[str, dict] = {
     "headers": {"kinds": ("url",),
                 "help": "HTTP headers, security and redirects",
                 "func": lambda s, t, st, l: http_headers(s, t, st, l)},
+    "securitytxt": {"kinds": ("domain",), "help": "RFC 9116 contact file",
+                    "func": lambda s, t, st, l: security_txt(s, t, st, l)},
+    "urlscan": {"kinds": ("domain",), "help": "public scans: IPs and ASNs",
+                "func": lambda s, t, st, l: urlscan_domain(s, t, st, l)},
+    "mentions": {"kinds": ("email", "username"),
+                 "help": "public mentions on Hacker News",
+                 "func": lambda s, t, st, l: hn_mentions(s, t, st, l)},
 }
 
 
@@ -8093,6 +8501,7 @@ def case_payload(case: Case, stream: Optional[Stream] = None) -> dict:
         "dossier": case.dossier,
         "exposure": case.exposure,
         "trace": case.trace,
+        "chain": trace_paths(case.trace, 5) if case.trace else [],
     }
     if stream and (stream.diff_new or stream.diff_gone or stream.changes):
         payload["diff"] = {
