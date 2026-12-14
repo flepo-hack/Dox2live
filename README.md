@@ -16,7 +16,7 @@ next: username -> Telegram -> email -> mail domain -> IP.
 - 143 bundled sites, fast first run.
 - 4,869 unique sites with `--full` (4,579 without WhatsMyName).
 - 61 single-run modules with `--tool`.
-- 8 target types, no paid data, no account, no quota.
+- 10 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
 - Discord: token finder, saved token file, public risk score and leak checks.
@@ -144,6 +144,8 @@ python3 Tdox.py --list-tools
 | username | `alice` | grid hits, identity card, pivots, clusters |
 | email | `me@example.com` | MX, mail server IPs, Gravatar, GitHub login, breach sources, same name on other sites |
 | discord_id | 17-20 digits | profile, connections, risk score, leaks, same name on other sites |
+| steam | 17-digit id64 or vanity | profile, real name, old names, friends and public emails |
+| roblox | user id or username | profile, display name, bio, account age |
 | phone | `+14155550100` | validity, country, carrier, line type, timezones, LeakCheck records |
 | ip | `8.8.8.8` | geo, ISP, ASN, ports, vulns, PTR plus the PTR domain DNS, Spamhaus and SpamCop |
 | domain | `example.com` | DNS, RDAP, certificates, security.txt, urlscan, first archive snapshot |
@@ -279,6 +281,8 @@ Each module runs alone on a matching target. No registry, no grid, fast:
 python3 Tdox.py --list-tools
 python3 Tdox.py octocat --tool github
 python3 Tdox.py octocat --tool npm
+python3 Tdox.py 76561197960287930 --tool steam
+python3 Tdox.py 12345 --type roblox --tool roblox
 python3 Tdox.py gitster@pobox.com --tool email
 python3 Tdox.py example.com --tool ip
 python3 Tdox.py 8.8.8.8 --tool ptr
@@ -302,6 +306,10 @@ The menu has the same list under `t`.
 
 `--trace` starts from one target and follows only leads that a source
 actually published. Every hop keeps the source that produced it.
+The chain is a live `asyncio.Queue`. Every node adds the new identifiers
+it found (email, IP, Steam, Roblox, username, domain, URL) and the run
+stops when the queue is empty. A seen set stops loops, and depth plus the
+node limit keep the run bounded.
 
 ```sh
 python3 Tdox.py alice --trace              # depth 2
@@ -309,7 +317,10 @@ python3 Tdox.py alice --trace --deep       # depth 3, more sources
 python3 Tdox.py me@example.com --trace     # email -> mail domain -> IP
 ```
 
-The node types are username, email, domain, IP, phone, URL and wallet.
+The node types are username, email, domain, IP, phone, URL, wallet,
+Discord id, Steam and Roblox. A Discord connection to Steam is followed at
+once, and the Steam node reads the profile, old names, friends and any
+public email.
 From a username it reads the public profile sources: GitHub, Telegram,
 Keybase, Mastodon, Chess.com and the rest. From a Telegram profile it
 reads the public name, bio, subscriber count, photo, linked channel,
@@ -469,6 +480,12 @@ Eleven read-only modules, all without an API key or an account:
   `fosstodon.org` is spelled right, and profile verification accepts a
   handle in the subdomain, canonical URL, path or long visible text. An
   error title still rejects the page.
+- **Steam graph.** `--tool steam` reads the public XML profile, the real
+  name, the location, the bio, the old names from `ajaxaliases` and any
+  public email in the profile. With `STEAM_API_KEY` it also reads the
+  friends list, their public summaries and the first friend emails.
+  `76561197972495328` returned persona `Spitko`, real name `FireSlash` and
+  old names `Chris`, `ChrisK` and `FireSlash`.
 - **GreyNoise and Shodan.** `ip` now adds the GreyNoise classification
   (benign, malicious, scanner), and the Shodan InternetDB hit also reports
   hostnames and tags.
@@ -773,7 +790,9 @@ Precedence: command line, then environment, then the file. Environment:
 `TDOX_RETRIES`, `TDOX_CACHE_TTL`, `TDOX_PROXY`, `TDOX_USER_AGENT`,
 `TDOX_CATEGORIES`, `TDOX_INCLUDE`, `TDOX_EXCLUDE`, `TDOX_DATA_DIR`,
 `TDOX_WEBHOOK`, `TDOX_OFFLINE`, `TDOX_QUIET`, `TDOX_VERBOSE`,
-`TDOX_STRICT`, `DISCORD_USER_TOKEN`, `SPOTIFY_TOKEN`, `GITHUB_TOKEN`.
+`TDOX_STRICT`, `DISCORD_USER_TOKEN`, `SPOTIFY_TOKEN`, `GITHUB_TOKEN`,
+`HIBP_API_KEY`, `EMAILREP_API_KEY`, `STEAM_API_KEY`. The Steam key is free
+and only unlocks the friends list; the profile and old names need no key.
 
 ## Batch and filters
 

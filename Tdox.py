@@ -43,7 +43,7 @@ from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse
 
 try:
     import aiohttp
@@ -290,10 +290,11 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
     )
     parser.add_argument("target", nargs="?",
                         help="username, email, discord id, phone, ip, domain, "
-                             "wallet or url")
+                             "wallet, url, steam or roblox")
     parser.add_argument("--type", dest="target_type",
                         choices=("username", "email", "discord_id", "phone",
-                                 "ip", "domain", "wallet", "url"),
+                                 "ip", "domain", "wallet", "url", "steam",
+                                 "roblox"),
                         help="force the target type")
     parser.add_argument("--phone-region", dest="phone_region", metavar="XX",
                         default=None,
@@ -895,6 +896,8 @@ def ensure_data_dir() -> None:
         pass
 
 SNOWFLAKE_RE = re.compile(r"^\d{17,20}$")
+STEAM_ID_RE = re.compile(r"^7656119\d{10}$")
+ROBLOX_ID_RE = re.compile(r"^[1-9]\d{0,11}$")
 EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,24}")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 PHONE_RE = re.compile(r"^\+?[0-9][0-9\s().-]{5,20}$")
@@ -1154,6 +1157,8 @@ def detect_target_type(value: str) -> str:
     v = (value or "").strip()
     if URL_RE.fullmatch(v):
         return "url"
+    if STEAM_ID_RE.fullmatch(v):
+        return "steam"
     if SNOWFLAKE_RE.fullmatch(v):
         return "discord_id"
     if EMAIL_RE.fullmatch(v):
@@ -1229,6 +1234,12 @@ def validate_target(value: str, target_type: str) -> str:
     elif target_type == "email":
         if not EMAIL_RE.fullmatch(v):
             raise ValueError("invalid email address")
+    elif target_type == "steam":
+        if not (STEAM_ID_RE.fullmatch(v) or USERNAME_RE.fullmatch(v)):
+            raise ValueError("steam target must be a 17-digit id64 or vanity")
+    elif target_type == "roblox":
+        if not (ROBLOX_ID_RE.fullmatch(v) or USERNAME_RE.fullmatch(v)):
+            raise ValueError("roblox target must be a user id or username")
     elif target_type == "discord_id":
         if not SNOWFLAKE_RE.fullmatch(v):
             raise ValueError("discord id must be a 17-20 digit snowflake")
@@ -2705,6 +2716,36 @@ def http_cache_key(method: str, url: str,
     return f"{method.upper()} {url}{suffix}"
 
 
+def _urlopen_page(method: str, url: str, *, headers=None, data=None,
+                  params=None, json_body=None, timeout=None) -> Page:
+    """Blocking urllib fallback for hosts that stall aiohttp."""
+    if params:
+        url = f"{url}{'&' if '?' in url else '?'}{urlencode(params)}"
+    hdrs = dict(headers or HEADERS)
+    payload = data
+    if json_body is not None:
+        payload = json.dumps(json_body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=payload, headers=hdrs,
+                                 method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout or CFG.timeout) as r:
+            raw = r.read(MAX_BODY)
+            charset = r.headers.get_content_charset() or "utf-8"
+            try:
+                body = raw.decode(charset, errors="replace")
+            except LookupError:
+                body = raw.decode("utf-8", errors="replace")
+            return Page(r.status, body, r.geturl(),
+                        (r.headers.get("Content-Type") or "").lower(), "", 0.0)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(MAX_BODY)
+        return Page(exc.code, raw.decode("utf-8", errors="replace"), url,
+                    (exc.headers.get("Content-Type") or "").lower(), "", 0.0)
+    except Exception as exc:
+        return Page(error=type(exc).__name__, elapsed=0.0)
+
+
 async def fetch_page(session, method: str, url: str, *,
                      headers: Optional[dict] = None,
                      data: Any = None,
@@ -2778,6 +2819,14 @@ async def fetch_page(session, method: str, url: str, *,
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
             last_error = type(exc).__name__
             if attempt >= retries:
+                fallback = await asyncio.to_thread(
+                    _urlopen_page, method, url, headers=headers, data=data,
+                    params=params, json_body=json_body, timeout=timeout)
+                if not fallback.error:
+                    if cache_key and fallback.status in (200, 404, 410):
+                        cache_put(cache_key, fallback)
+                    _request_log(method, url, fallback)
+                    return fallback
                 return Page(error=last_error,
                             elapsed=time.monotonic() - started)
         await asyncio.sleep(_retry_delay(attempt, retry_after))
@@ -3370,59 +3419,233 @@ async def youtube_about(session, username, stream):
     return hits
 
 
-async def steam_lookup(session, steamid, stream):
-    hits = []
-    try:
-        async with session.get(
-            f"https://steamcommunity.com/profiles/{steamid}?xml=1",
-            headers=HEADERS, timeout=NORMAL) as r:
-            if r.status != 200:
-                return hits
-            xml = await r.text(errors="ignore")
-    except Exception:
-        return hits
+def _steam_tag(xml: str, tag: str) -> str:
+    match = re.search(
+        rf"<{tag}>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</{tag}>",
+        str(xml or ""), re.S)
+    return strip_tags(match.group(1)).strip() if match else ""
 
-    def g(tag):
-        m = re.search(rf"<{tag}>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</{tag}>", xml, re.S)
-        return m.group(1).strip() if m else ""
 
-    name = g("steamID")
-    real = strip_tags(g("realname"))
-    loc = strip_tags(g("location"))
-    summary = strip_tags(g("summary"))
-    parts = []
-    if name: parts.append(f"name={name}")
-    if real: parts.append(f"realname={real}")
-    if loc: parts.append(f"location={loc}")
-    if summary: parts.append(f"summary={summary[:80]}")
-    h = Hit("steam-pivot", "profile:gaming", name or steamid,
-            detail="  ".join(parts) or "steam profile",
-            url=f"https://steamcommunity.com/profiles/{steamid}",
-            confidence=92,
-            extra={"bio": summary, "name": real, "location": loc})
-    await stream.emit(h)
-    hits.append(h)
+def parse_steam_aliases(data: Any) -> List[dict]:
+    """Old Steam display names from the public ajaxaliases JSON."""
+    out: List[dict] = []
+    for row in data if isinstance(data, list) else []:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("newname") or "").strip()
+        if not name:
+            continue
+        out.append({"name": name[:60],
+                    "changed": str(row.get("timechanged") or "")[:40]})
+        if len(out) >= 20:
+            break
+    return out
+
+
+def parse_steam_players(data: Any) -> List[dict]:
+    """Player summaries from the Steam Web API, without the key."""
+    if not isinstance(data, dict):
+        return []
+    rows = (((data.get("response") or {}).get("players")) or [])
+    out: List[dict] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or not row.get("steamid"):
+            continue
+        out.append({
+            "steam_id": str(row.get("steamid")),
+            "persona": str(row.get("personaname") or ""),
+            "realname": str(row.get("realname") or ""),
+            "profile": str(row.get("profileurl") or ""),
+            "country": str(row.get("loccountrycode") or ""),
+            "state": str(row.get("personastate") or ""),
+            "avatar": str(row.get("avatarfull") or ""),
+        })
+    return out
+
+
+async def steam_profile_page(session, target: str, limiter=None):
+    """The public XML profile. A vanity name is resolved by Steam."""
+    target = str(target or "").strip()
+    kind = "profiles" if STEAM_ID_RE.fullmatch(target) else "id"
+    page = await fetch_page(
+        session, "GET",
+        f"https://steamcommunity.com/{kind}/{quote(target, safe='')}/?xml=1",
+        headers=HEADERS, limiter=limiter, timeout=20)
+    if page.error or page.status != 200 or "<profile" not in page.body:
+        return {}, {}
+    tags = ("steamID64", "steamID", "realname", "location", "summary",
+            "onlineState", "stateMessage", "privacyState", "memberSince",
+            "vacBanned", "tradeBanState", "avatarFull")
+    return {tag: _steam_tag(page.body, tag) for tag in tags}, {
+        "xml": page.body}
+
+
+async def steam_friends(session, steam_id: str, stream, limiter=None):
+    """Friends need STEAM_API_KEY. Without it Steam keeps the list private."""
+    key = os.environ.get("STEAM_API_KEY")
+    if not key:
+        return []
+    data = await _json_page(
+        session, "https://api.steampowered.com/IPlayerService/"
+                 "GetFriendList/v1/",
+        params={"key": key, "steamid": steam_id, "relationship": "friend"},
+        limiter=limiter, timeout=20, use_cache=False)
+    rows = (((data.get("friendslist") or {}).get("friends") or [])
+            if isinstance(data, dict) else [])
+    friend_ids: List[str] = []
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict):
+            value = str(row.get("steamid") or "")
+            if STEAM_ID_RE.fullmatch(value) and value not in friend_ids:
+                friend_ids.append(value)
+    limit = 12 if CFG.deep else 6
+    friend_ids = friend_ids[:limit]
+    if not friend_ids:
+        return []
+    summaries = await _json_page(
+        session, "https://api.steampowered.com/ISteamUser/"
+                 "GetPlayerSummaries/v2/",
+        params={"key": key, "steamids": ",".join(friend_ids)},
+        limiter=limiter, timeout=20, use_cache=False)
+    players = parse_steam_players(summaries)
+    hits: List[Hit] = []
+    for row in players:
+        parts = []
+        if row["realname"]:
+            parts.append(f"realname={row['realname']}")
+        if row["country"]:
+            parts.append(f"country={row['country']}")
+        if row["persona"]:
+            parts.append(f"persona={row['persona']}")
+        hit = Hit("steam-friend", "connection", row["persona"] or row["steam_id"],
+                  detail="  ".join(parts) or "steam friend",
+                  url=row["profile"] or (
+                      "https://steamcommunity.com/profiles/" + row["steam_id"]),
+                  confidence=80,
+                  extra={"steam_id": row["steam_id"], "name": row["realname"],
+                         "location": row["country"],
+                         "usernames": ([row["persona"]]
+                                       if USERNAME_RE.fullmatch(row["persona"])
+                                       else []),
+                         "links": [row["profile"]] if row["profile"] else [],
+                         "avatar": row["avatar"]})
+        await stream.emit(hit)
+        hits.append(hit)
+    # A public friend profile can publish a contact address in its summary.
+    for row in players[:3]:
+        info, _meta = await steam_profile_page(session, row["steam_id"],
+                                               limiter)
+        emails = extract_emails(" ".join((info.get("realname", ""),
+                                          info.get("summary", ""))))
+        if not emails:
+            continue
+        hit = Hit("steam-friend-contact", "contact",
+                  row["persona"] or row["steam_id"],
+                  detail="email=" + ", ".join(emails[:2]) + "  in friend profile",
+                  url=row["profile"], confidence=80,
+                  extra={"emails": emails[:5], "steam_id": row["steam_id"],
+                         "links": [row["profile"]] if row["profile"] else []})
+        await stream.emit(hit)
+        hits.append(hit)
     return hits
 
 
-async def roblox_lookup(session, userid, stream):
+async def steam_full(session, target, stream, limiter=None):
+    """Profile, old names, friends and any public email on Steam."""
+    target = str(target or "").strip()
+    if not target:
+        return []
+    info, _meta = await steam_profile_page(session, target, limiter)
+    steam_id = str(info.get("steamID64") or "")
+    if not steam_id and STEAM_ID_RE.fullmatch(target):
+        steam_id = target
+    if not STEAM_ID_RE.fullmatch(steam_id):
+        return []
+    persona = str(info.get("steamID") or "")
+    real = str(info.get("realname") or "")
+    location = str(info.get("location") or "")
+    summary = str(info.get("summary") or "")
+    profile_url = f"https://steamcommunity.com/profiles/{steam_id}"
+    emails = extract_emails(" ".join((real, summary,
+                                      str(info.get("stateMessage") or ""))))
+    parts = []
+    if persona:
+        parts.append(f"persona={persona}")
+    if real:
+        parts.append(f"realname={real}")
+    if location:
+        parts.append(f"location={location}")
+    if summary:
+        parts.append("summary=" + _clip(summary, 90))
+    if info.get("privacyState"):
+        parts.append("privacy=" + str(info["privacyState"]))
+    extra = {"bio": summary, "name": real, "location": location,
+             "steam_id": steam_id, "steam_vanity": persona,
+             "usernames": [persona] if USERNAME_RE.fullmatch(persona) else [],
+             "links": [profile_url], "emails": emails,
+             "avatar": info.get("avatarFull"),
+             "vac_banned": info.get("vacBanned"),
+             "trade_ban": info.get("tradeBanState")}
+    hit = Hit("steam-pivot", "profile:gaming", persona or real or steam_id,
+              detail="  ".join(parts) or "steam profile",
+              url=profile_url, confidence=92, extra=extra)
+    await stream.emit(hit)
+    hits = [hit]
+
+    alias_page = await fetch_page(
+        session, "GET",
+        f"https://steamcommunity.com/profiles/{steam_id}/ajaxaliases/",
+        headers=HEADERS, limiter=limiter, timeout=15)
+    aliases: List[dict] = []
+    if alias_page.status == 200:
+        try:
+            aliases = parse_steam_aliases(json.loads(alias_page.body))
+        except Exception:
+            aliases = []
+    if aliases:
+        names = [row["name"] for row in aliases[:6]]
+        alias_hit = Hit("steam-alias", "identity", persona or steam_id,
+                        detail="old names=" + ", ".join(names),
+                        url=profile_url + "/", confidence=85,
+                        extra={"steam_id": steam_id, "aliases": aliases,
+                               "usernames": [row["name"] for row in aliases[:6]
+                                             if USERNAME_RE.fullmatch(row["name"])]})
+        await stream.emit(alias_hit)
+        hits.append(alias_hit)
+        extra["aliases"] = aliases
+    hits.extend(await steam_friends(session, steam_id, stream, limiter))
+    return hits
+
+
+async def steam_lookup(session, steamid, stream):
+    return await steam_full(session, steamid, stream)
+
+
+async def roblox_lookup(session, userid, stream, limiter=None):
     hits = []
+    page = await fetch_page(
+        session, "GET", f"https://users.roblox.com/v1/users/{userid}",
+        limiter=limiter, timeout=NORMAL)
+    if page.error or page.status != 200:
+        return hits
     try:
-        async with session.get(f"https://users.roblox.com/v1/users/{userid}",
-                               headers=HEADERS, timeout=NORMAL) as r:
-            if r.status != 200:
-                return hits
-            d = await r.json()
+        d = json.loads(page.body)
     except Exception:
+        return hits
+    if not isinstance(d, dict):
         return hits
     name = d.get("name", "")
     display = d.get("displayName", "")
     desc = d.get("description", "") or ""
     created = d.get("created", "") or ""
+    profile_url = f"https://www.roblox.com/users/{userid}/profile"
     h = Hit("roblox-pivot", "profile:gaming", name or userid,
             detail=f"display={display}  created={created[:10]}  bio={desc[:60]}",
-            url=f"https://www.roblox.com/users/{userid}/profile",
-            confidence=90, extra={"bio": desc, "display": display})
+            url=profile_url, confidence=90,
+            extra={"bio": desc, "display": display,
+                   "roblox_id": str(userid), "name": display,
+                   "usernames": [name] if USERNAME_RE.fullmatch(name) else [],
+                   "links": [profile_url]})
     await stream.emit(h)
     hits.append(h)
     return hits
@@ -3871,7 +4094,7 @@ async def _lookup_connection(session, ctype, name, cid, stream):
     elif tl == "reddit":
         hits.extend(await reddit_full(session, name, stream))
     elif tl == "roblox":
-        hits.extend(await roblox_lookup(session, cid or name, stream))
+        hits.extend(await roblox_any(session, cid or name, stream))
     elif tl == "spotify":
         # The connection name is the display name; the id is the profile id.
         hits.extend(await spotify_lookup(session, cid or name, stream))
@@ -4288,6 +4511,16 @@ async def discord_id_full(session, user_id, stream):
             "  discord: no public profile visible. add a token: "
             "tdox --save-token\n")
         return []
+    # A public Discord connection is an identifier. Follow it at once, so a
+    # linked Steam or Roblox account is read without waiting for --trace.
+    if not state.get("user"):
+        for conn in connections:
+            try:
+                hits.extend(await _lookup_connection(
+                    session, conn.get("type"), conn.get("name"),
+                    conn.get("id"), stream))
+            except Exception:
+                continue
     hits.extend(await discord_risk_pass(
         session, user_id, user, connections, created, stream))
 
@@ -4717,9 +4950,10 @@ async def hudson_rock(session, email, stream):
 
 
 async def _json_page(session, url, *, headers=None, limiter=None,
-                     timeout=None, params=None):
+                     timeout=None, params=None, use_cache=True):
     page = await fetch_page(session, "GET", url, headers=headers or HEADERS,
-                            limiter=limiter, timeout=timeout, params=params)
+                            limiter=limiter, timeout=timeout, params=params,
+                            use_cache=use_cache)
     if page.error or page.status != 200:
         return None
     try:
@@ -5547,16 +5781,7 @@ async def openpgp_check(session, email, stream, limiter=None):
 
 
 async def steam_vanity(session, username, stream, limiter=None):
-    page = await fetch_page(
-        session, "GET",
-        f"https://steamcommunity.com/id/{quote(username, safe='')}/?xml=1",
-        limiter=limiter, timeout=15)
-    if page.error or page.status != 200:
-        return []
-    match = re.search(r"<steamID64>(\d+)</steamID64>", page.body)
-    if not match:
-        return []
-    return await steam_lookup(session, match.group(1), stream)
+    return await steam_full(session, username, stream, limiter)
 
 
 async def roblox_username(session, username, stream, limiter=None):
@@ -5578,7 +5803,15 @@ async def roblox_username(session, username, stream, limiter=None):
     user_id = user.get("id")
     if not user_id:
         return []
-    return await roblox_lookup(session, str(user_id), stream)
+    return await roblox_lookup(session, str(user_id), stream, limiter)
+
+
+async def roblox_any(session, target, stream, limiter=None):
+    """A numeric Roblox user id or a public Roblox username."""
+    target = str(target or "").strip()
+    if ROBLOX_ID_RE.fullmatch(target):
+        return await roblox_lookup(session, target, stream, limiter)
+    return await roblox_username(session, target, stream, limiter)
 
 
 async def avatar_correlation(session, hits, stream, limiter=None):
@@ -6924,17 +7157,19 @@ async def ip_lookup(session, target, stream, limiter=None):
     return hits
 
 
-PIVOT_CAPS = {"email": 4, "name": 2, "ip": 4, "domain": 4}
+PIVOT_CAPS = {"email": 4, "name": 2, "ip": 4, "domain": 4,
+              "steam": 2, "roblox": 2}
 PIVOT_IP_SKIP = {"mail-ip", "urlscan-ip", "dnsbl", "ptr"}
 # Abuse and policy mailboxes are infrastructure, not the target's mailbox.
 PIVOT_EMAIL_SKIP = {"rdap-ip", "rdap", "email-policy", "mail-ip"}
-PIVOT_CAPS_DEEP = {"email": 8, "name": 3, "ip": 8, "domain": 6}
+PIVOT_CAPS_DEEP = {"email": 8, "name": 3, "ip": 8, "domain": 6,
+                   "steam": 4, "roblox": 4}
 
 
 def _pivot_buckets(hits: Iterable[Hit]) -> dict:
     """Emails, names, IPs and domains that a hit set already published."""
     buckets: Dict[str, List[str]] = {"email": [], "name": [], "ip": [],
-                                     "domain": []}
+                                     "domain": [], "steam": [], "roblox": []}
     for hit in hits:
         extra = hit.extra or {}
         text = " ".join((hit.detail or "", hit.title or "",
@@ -6964,11 +7199,25 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
                     handle = _clean_handle(value)
                     if handle and handle not in buckets["name"]:
                         buckets["name"].append(handle)
+        for key in ("steam_id", "steamid"):
+            value = extra.get(key)
+            if isinstance(value, str) and value and value not in buckets["steam"]:
+                buckets["steam"].append(value)
+        for key in ("roblox_id", "roblox_user_id"):
+            value = extra.get(key)
+            if isinstance(value, str) and value and value not in buckets["roblox"]:
+                buckets["roblox"].append(value)
         links = list(_identity_links(hit))
         for url in re.findall(r"https?://[^\s<>\"')]+", text):
             if url not in links:
                 links.append(url)
         for url in links:
+            steam = _steam_from_url(url)
+            if steam and steam not in buckets["steam"]:
+                buckets["steam"].append(steam)
+            roblox = _roblox_from_url(url)
+            if roblox and roblox not in buckets["roblox"]:
+                buckets["roblox"].append(roblox)
             host = (urlparse(url).hostname or "").lower()
             if host.startswith("www."):
                 host = host[4:]
@@ -7006,7 +7255,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
 
     target_low = str(target or "").strip().lower()
     seen = {"email": {target_low} if "@" in target_low else set(),
-            "name": {target_low}, "ip": {target_low}, "domain": {target_low}}
+            "name": {target_low}, "ip": {target_low}, "domain": {target_low},
+            "steam": {target_low}, "roblox": {target_low}}
     for name in email_local_handles(target_low):
         seen["name"].add(name.lower())
     # A value that already has its own hit was searched by the scan itself.
@@ -7020,7 +7270,12 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             seen["ip"].add(value)
         elif done.kind == "domain":
             seen["domain"].add(value)
-    counts = {"email": 0, "name": 0, "ip": 0, "domain": 0}
+        elif done.kind == "steam":
+            seen["steam"].add(value)
+        elif done.kind == "roblox":
+            seen["roblox"].add(value)
+    counts = {"email": 0, "name": 0, "ip": 0, "domain": 0,
+              "steam": 0, "roblox": 0}
     caps = PIVOT_CAPS_DEEP if CFG.deep else PIVOT_CAPS
     current: List[Hit] = list(hits)
     for _round in range(2):
@@ -7068,6 +7323,22 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
                       file=sys.stderr)
             batch.extend(await dns_full(session, domain, stream, limiter))
             batch.extend(await security_txt(session, domain, stream, limiter))
+        for steam in work.get("steam", []):
+            seen["steam"].add(steam.lower())
+            counts["steam"] += 1
+            stream.phase = "pivot:steam"
+            if not CFG.quiet:
+                print(f"\n  {c('33', '⟳ pivot steam=' + steam)}",
+                      file=sys.stderr)
+            batch.extend(await steam_full(session, steam, stream, limiter))
+        for roblox in work.get("roblox", []):
+            seen["roblox"].add(roblox.lower())
+            counts["roblox"] += 1
+            stream.phase = "pivot:roblox"
+            if not CFG.quiet:
+                print(f"\n  {c('33', '⟳ pivot roblox=' + roblox)}",
+                      file=sys.stderr)
+            batch.extend(await roblox_any(session, roblox, stream, limiter))
         for hit in batch:
             hit.extra.setdefault("pivot", True)
         pivot_hits.extend(batch)
@@ -7089,7 +7360,7 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
 # --------------------------------------------------------------------------
 
 TRACE_NODE_KINDS = ("username", "email", "domain", "ip", "phone", "url",
-                    "wallet", "discord_id")
+                    "wallet", "discord_id", "steam", "roblox")
 TRACE_TECH_SOURCES = {"dns", "ptr", "dnsbl", "ipwhois", "ip-api",
                       "ipinfo", "shodan", "rdap", "email-policy",
                       "crt.sh", "headers", "wayback", "mail-ip",
@@ -7097,7 +7368,8 @@ TRACE_TECH_SOURCES = {"dns", "ptr", "dnsbl", "ipwhois", "ip-api",
                       "telegram-site", "telegram-contact", "rdap-ip",
                       "ipapi.is", "rapiddns", "hackertarget", "resolve"}
 TRACE_LIMITS = {"email": (6, 12), "username": (3, 6),
-                "domain": (4, 8), "ip": (4, 8), "url": (2, 4)}
+                "domain": (4, 8), "ip": (4, 8), "url": (2, 4),
+                "steam": (3, 6), "roblox": (2, 4), "discord_id": (2, 4)}
 TRACE_FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com",
                    "hotmail.com", "live.com", "yahoo.com", "ymail.com",
                    "icloud.com", "me.com", "proton.me", "protonmail.com",
@@ -7137,7 +7409,7 @@ TRACE_SKIP_NAMES = {"profile", "user", "users", "search", "login",
 
 def _trace_key(kind: str, value: str) -> str:
     value = str(value or "").strip()
-    if kind in ("username", "email", "domain"):
+    if kind in ("username", "email", "domain", "steam"):
         return value.lower()
     if kind == "url":
         return value.rstrip("/")
@@ -7172,10 +7444,56 @@ def _clean_handle(value: Any) -> str:
     return handle if USERNAME_RE.fullmatch(handle) else ""
 
 
+def _steam_from_url(url: str) -> str:
+    parsed = urlparse(str(url or ""))
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host != "steamcommunity.com":
+        return ""
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) < 2:
+        return ""
+    if parts[0] == "profiles" and STEAM_ID_RE.fullmatch(parts[1]):
+        return parts[1]
+    if parts[0] == "id" and USERNAME_RE.fullmatch(parts[1]):
+        return parts[1]
+    return ""
+
+
+def _roblox_from_url(url: str) -> str:
+    parsed = urlparse(str(url or ""))
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host != "roblox.com":
+        return ""
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) >= 2 and parts[0] == "users" \
+            and ROBLOX_ID_RE.fullmatch(parts[1]):
+        return parts[1]
+    return ""
+
+
+def _discord_from_url(url: str) -> str:
+    parsed = urlparse(str(url or ""))
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host != "discord.com":
+        return ""
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) >= 2 and parts[0] == "users" \
+            and SNOWFLAKE_RE.fullmatch(parts[1]):
+        return parts[1]
+    return ""
+
+
 def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
     """New leads from hits, each with the source that produced it."""
     found: Dict[str, Dict[str, dict]] = {
-        "email": {}, "username": {}, "domain": {}, "ip": {}, "url": {}}
+        "email": {}, "username": {}, "domain": {}, "ip": {}, "url": {},
+        "steam": {}, "roblox": {}, "discord_id": {}}
     target_low = str(target or "").strip().lower()
     if "@" in target_low:
         mail_domain = target_low.rsplit("@", 1)[-1]
@@ -7202,6 +7520,14 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
         if kind == "domain" and key in TRACE_PLATFORM_HOSTS:
             return
         if kind == "username" and key in TRACE_SKIP_NAMES:
+            return
+        if kind == "steam" and not (STEAM_ID_RE.fullmatch(text)
+                                    or USERNAME_RE.fullmatch(text)):
+            return
+        if kind == "roblox" and not (ROBLOX_ID_RE.fullmatch(text)
+                                    or USERNAME_RE.fullmatch(text)):
+            return
+        if kind == "discord_id" and not SNOWFLAKE_RE.fullmatch(text):
             return
         existing = found[kind].get(key)
         if existing is None:
@@ -7244,6 +7570,22 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
                     handle = _clean_handle(value)
                     if handle:
                         put("username", handle, hit.source, weak)
+        ctype = str(extra.get("type") or "").lower()
+        if ctype == "steam":
+            put("steam", str(extra.get("id") or extra.get("name") or ""),
+                hit.source)
+        elif ctype == "roblox":
+            put("roblox", str(extra.get("id") or extra.get("name") or ""),
+                hit.source)
+        ids_followed = not hit.source.startswith("steam-friend")
+        for key in ("steam_id", "steamid"):
+            value = extra.get(key)
+            if ids_followed and isinstance(value, str):
+                put("steam", value, hit.source)
+        for key in ("roblox_id", "roblox_user_id"):
+            value = extra.get(key)
+            if isinstance(value, str):
+                put("roblox", value, hit.source)
         details = extra.get("details")
         if isinstance(details, dict):
             profiles = details.get("profiles")
@@ -7264,6 +7606,18 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
             host = (parsed.hostname or "").lower()
             if host.startswith("www."):
                 host = host[4:]
+            steam = _steam_from_url(url)
+            if steam:
+                put("steam", steam, hit.source)
+                continue
+            roblox = _roblox_from_url(url)
+            if roblox:
+                put("roblox", roblox, hit.source)
+                continue
+            discord = _discord_from_url(url)
+            if discord:
+                put("discord_id", discord, hit.source)
+                continue
             handle = _handle_from_url(url)
             if handle:
                 put("username", handle, hit.source, weak)
@@ -7344,6 +7698,10 @@ async def trace_node(session, kind, value, stream, limiter=None, deep=False):
         jobs.append(phone_full(session, value, stream, limiter))
     elif kind == "discord_id":
         jobs.append(discord_id_full(session, value, stream))
+    elif kind == "steam":
+        jobs.append(steam_full(session, value, stream, limiter))
+    elif kind == "roblox":
+        jobs.append(roblox_any(session, value, stream, limiter))
     elif kind == "wallet":
         jobs.append(wallet_full(session, value, stream, limiter))
     hits: List[Hit] = []
@@ -7355,19 +7713,24 @@ async def trace_node(session, kind, value, stream, limiter=None, deep=False):
 
 async def trace_chain(session, target, target_type, stream, limiter=None,
                       depth=2, deep=False):
-    """Breadth-first chain: every hop keeps the source it came from."""
+    """A live work queue. Every node adds unseen identifiers until empty.
+
+    The queue is an asyncio.Queue, so a module can add a Steam id, a Roblox
+    id, an email or an IP while the chain is still running. The seen set
+    stops a value from being searched twice, and depth/max_nodes keep the
+    run bounded.
+    """
     if target_type not in TRACE_NODE_KINDS:
         return [], []
     depth = max(1, min(4, int(depth or 2)))
-    max_nodes = 80 if deep else 40
-    queue = [(1, target_type, target, "target", None, False)]
-    head = 0
+    max_nodes = 120 if deep else 60
+    queue: "asyncio.Queue" = asyncio.Queue()
+    await queue.put((1, target_type, target, "target", None, False))
     seen = {(target_type, _trace_key(target_type, target))}
     steps: List[dict] = []
     hits: List[Hit] = []
-    while head < len(queue) and len(steps) < max_nodes:
-        level, kind, value, via, parent, weak = queue[head]
-        head += 1
+    while not queue.empty() and len(steps) < max_nodes:
+        level, kind, value, via, parent, weak = await queue.get()
         stream.phase = f"trace:{kind}"
         if not CFG.quiet:
             print(f"\n  {c('36', '→')} {kind} {_clip(value, 60)}"
@@ -7393,16 +7756,16 @@ async def trace_chain(session, target, target_type, stream, limiter=None,
         if level >= depth:
             continue
         found = trace_candidates(ranked, target)
-        for child_kind in ("email", "username", "domain", "ip", "url"):
-            allowed = TRACE_LIMITS[child_kind][1 if deep else 0]
-            for item in found[child_kind][:allowed]:
+        for child_kind in TRACE_NODE_KINDS:
+            allowed = TRACE_LIMITS.get(child_kind, (2, 4))[1 if deep else 0]
+            for item in found.get(child_kind, [])[:allowed]:
                 key = (child_kind, _trace_key(child_kind, item["value"]))
                 if key in seen or len(seen) >= max_nodes:
                     continue
                 seen.add(key)
-                queue.append((level + 1, child_kind, item["value"],
-                              item["via"], index,
-                              bool(item.get("lead"))))
+                await queue.put((level + 1, child_kind, item["value"],
+                                 item["via"], index,
+                                 bool(item.get("lead"))))
     return hits, steps
 
 
@@ -9779,10 +10142,12 @@ TOOLKIT: Dict[str, dict] = {
     "openpgp": {"kinds": ("email",),
                 "help": "verified email in a published PGP key",
                 "func": lambda s, t, st, l: openpgp_check(s, t, st, l)},
-    "steam": {"kinds": ("username",), "help": "Steam vanity and id64",
-              "func": lambda s, t, st, l: steam_vanity(s, t, st, l)},
-    "roblox": {"kinds": ("username",), "help": "Roblox user id and profile",
-               "func": lambda s, t, st, l: roblox_username(s, t, st, l)},
+    "steam": {"kinds": ("username", "steam"),
+              "help": "profile, old names, friends, emails",
+              "func": lambda s, t, st, l: steam_full(s, t, st, l)},
+    "roblox": {"kinds": ("username", "roblox"),
+               "help": "Roblox user id and public profile",
+               "func": lambda s, t, st, l: roblox_any(s, t, st, l)},
     "keybase": {"kinds": ("username",), "help": "Keybase proofs",
                 "func": lambda s, t, st, l: keybase_proofs(s, t, st)},
     "mastodon": {"kinds": ("username",), "help": "Mastodon webfinger",
@@ -10141,6 +10506,18 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                             "alone cannot search other sites. add a token: "
                             "tdox --save-token\n")
 
+            elif target_type == "steam":
+                if not CFG.offline:
+                    stream.phase = "steam"
+                    hits.extend(await steam_full(
+                        session, target, stream, limiter))
+
+            elif target_type == "roblox":
+                if not CFG.offline:
+                    stream.phase = "roblox"
+                    hits.extend(await roblox_any(
+                        session, target, stream, limiter))
+
             elif target_type == "phone":
                 stream.phase = "phone"
                 hits.extend(await phone_full(
@@ -10464,6 +10841,13 @@ def next_steps(target: str, target_type: str) -> List[str]:
     elif target_type == "ip" and target:
         steps.append(f"reputation:      tdox {target} --tool dnsbl")
         steps.append(f"chain:           tdox {target} --trace --deep")
+    elif target_type == "steam" and target:
+        steps.append(f"old names:      tdox {target} --tool steam")
+        steps.append(f"chain:          tdox {target} --trace --deep")
+        steps.append("friends need a free STEAM_API_KEY")
+    elif target_type == "roblox" and target:
+        steps.append(f"profile:        tdox {target} --tool roblox")
+        steps.append(f"chain:          tdox {target} --trace --deep")
     elif target_type == "phone" and target:
         steps.append(f"number and carrier:  tdox {target} --tool phone")
         steps.append(f"telegram by number:  "
@@ -11209,7 +11593,7 @@ def summary_line(case: Case, stream: Optional[Stream] = None) -> str:
 
 TARGET_TYPES = {"1": "username", "2": "email", "3": "discord_id",
                 "4": "phone", "5": "ip", "6": "domain", "7": "wallet",
-                "8": "url"}
+                "8": "url", "9": "steam", "10": "roblox"}
 
 
 def _pause(text: str = "\n  press enter…") -> None:
@@ -11363,6 +11747,7 @@ def _new_investigation(conn) -> None:
     _screen("new investigation")
     print("  1 username   2 email   3 discord   4 phone")
     print("  5 ip         6 domain  7 wallet    8 url")
+    print("  9 steam      10 roblox")
     choice = _ask("  type [enter=auto] › ") or ""
     target = _ask("  target › ")
     if not target:
@@ -11442,6 +11827,7 @@ def _monitor(conn) -> None:
     _screen("monitor a target")
     print("  1 username   2 email   3 discord   4 phone")
     print("  5 ip         6 domain  7 wallet    8 url")
+    print("  9 steam      10 roblox")
     choice = _ask("  type [enter=auto] › ") or ""
     target = _ask("  target › ")
     if not target:

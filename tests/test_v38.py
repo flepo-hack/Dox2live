@@ -94,7 +94,7 @@ class ToolkitTests(unittest.TestCase):
     def test_registry_is_sane(self):
         self.assertGreaterEqual(len(Tdox.TOOLKIT), 30)
         allowed = {"username", "email", "discord_id", "phone", "ip",
-                   "domain", "wallet", "url"}
+                   "domain", "wallet", "url", "steam", "roblox"}
         for name, spec in Tdox.TOOLKIT.items():
             self.assertEqual(name, name.lower())
             self.assertTrue(callable(spec["func"]), name)
