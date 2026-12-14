@@ -2746,6 +2746,14 @@ def _urlopen_page(method: str, url: str, *, headers=None, data=None,
         return Page(error=type(exc).__name__, elapsed=0.0)
 
 
+def _timeout_pair(timeout) -> Tuple[aiohttp.ClientTimeout, float]:
+    """Accept seconds or a ready ClientTimeout; always return seconds too."""
+    if isinstance(timeout, aiohttp.ClientTimeout):
+        return timeout, float(timeout.total or CFG.timeout)
+    secs = float(timeout or CFG.timeout)
+    return aiohttp.ClientTimeout(total=secs), secs
+
+
 async def fetch_page(session, method: str, url: str, *,
                      headers: Optional[dict] = None,
                      data: Any = None,
@@ -2756,7 +2764,9 @@ async def fetch_page(session, method: str, url: str, *,
                      timeout: Optional[float] = None,
                      use_cache: bool = True) -> Page:
     retries = CFG.retries if retries is None else retries
-    timeout_cfg = aiohttp.ClientTimeout(total=timeout or CFG.timeout)
+    # Callers pass either seconds or a ready aiohttp.ClientTimeout. The
+    # urllib fallback below needs plain seconds in both cases.
+    timeout_cfg, timeout_secs = _timeout_pair(timeout)
     method = method.upper()
     if method != "GET":
         retries = 0
@@ -2821,7 +2831,7 @@ async def fetch_page(session, method: str, url: str, *,
             if attempt >= retries:
                 fallback = await asyncio.to_thread(
                     _urlopen_page, method, url, headers=headers, data=data,
-                    params=params, json_body=json_body, timeout=timeout)
+                    params=params, json_body=json_body, timeout=timeout_secs)
                 if not fallback.error:
                     if cache_key and fallback.status in (200, 404, 410):
                         cache_put(cache_key, fallback)
@@ -3910,7 +3920,7 @@ async def roblox_lookup(session, userid, stream, limiter=None):
     hits = []
     page = await fetch_page(
         session, "GET", f"https://users.roblox.com/v1/users/{userid}",
-        limiter=limiter, timeout=NORMAL)
+        limiter=limiter, timeout=10, retries=0)
     if page.error or page.status != 200:
         return hits
     try:
@@ -7559,6 +7569,16 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             seen["steam"].add(value)
         elif done.kind == "roblox":
             seen["roblox"].add(value)
+        # A resolved profile hit already read this account. Its id must not
+        # start a second lookup of the same profile.
+        for key in ("steam_id", "steamid"):
+            seen_id = str(done.extra.get(key) or "").strip().lower()
+            if seen_id:
+                seen["steam"].add(seen_id)
+        for key in ("roblox_id", "roblox_user_id"):
+            seen_id = str(done.extra.get(key) or "").strip().lower()
+            if seen_id:
+                seen["roblox"].add(seen_id)
     counts = {"email": 0, "name": 0, "ip": 0, "domain": 0,
               "steam": 0, "roblox": 0}
     caps = PIVOT_CAPS_DEEP if CFG.deep else PIVOT_CAPS
@@ -8023,6 +8043,17 @@ async def trace_chain(session, target, target_type, stream, limiter=None,
         node_hits = await trace_node(session, kind, value, stream, limiter,
                                      deep)
         ranked = sort_hits(dedupe_hits(node_hits))
+        # The node's own profile hit carries the canonical account id. That
+        # account was just read, so its id must not become a second hop.
+        own_source = {"steam": "steam-pivot",
+                      "roblox": "roblox-pivot"}.get(kind)
+        if own_source:
+            for done in ranked:
+                if done.source != own_source:
+                    continue
+                own_id = str((done.extra or {}).get(f"{kind}_id") or "").strip()
+                if own_id:
+                    seen.add((kind, _trace_key(kind, own_id)))
         index = len(steps)
         step = {"depth": level, "kind": kind, "value": value,
                 "from": via, "parent": parent, "lead": bool(weak),
@@ -10428,7 +10459,7 @@ TOOLKIT: Dict[str, dict] = {
                 "help": "verified email in a published PGP key",
                 "func": lambda s, t, st, l: openpgp_check(s, t, st, l)},
     "steam": {"kinds": ("username", "steam"),
-              "help": "profile, old names, friends, emails",
+              "help": "profile, old names, groups, commenters, friends, emails",
               "func": lambda s, t, st, l: steam_full(s, t, st, l)},
     "roblox": {"kinds": ("username", "roblox"),
                "help": "Roblox user id and public profile",

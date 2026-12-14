@@ -89,6 +89,60 @@ class SteamParserTests(unittest.TestCase):
         self.assertEqual(Tdox.parse_steam_comments(body), [])
 
 
+class TimeoutTests(unittest.TestCase):
+
+    def test_timeout_accepts_seconds_and_client_timeout(self):
+        try:
+            import aiohttp
+        except ImportError:  # pragma: no cover
+            self.skipTest("aiohttp is required by Tdox")
+        cfg, secs = Tdox._timeout_pair(7)
+        self.assertEqual(secs, 7.0)
+        self.assertEqual(cfg.total, 7.0)
+        ready = aiohttp.ClientTimeout(total=5)
+        cfg, secs = Tdox._timeout_pair(ready)
+        self.assertIs(cfg, ready)
+        self.assertEqual(secs, 5.0)
+
+
+class TraceProfileIdTests(unittest.IsolatedAsyncioTestCase):
+
+    async def test_resolved_roblox_profile_is_not_a_second_hop(self):
+        async def fake_node(session, kind, value, stream, limiter=None,
+                            deep=False):
+            if kind != "roblox":
+                return []
+            return [Tdox.Hit("roblox-pivot", "profile:gaming", "Roblox",
+                             extra={"roblox_id": "1", "name": "Roblox"})]
+
+        old = Tdox.CFG
+        Tdox.CFG = Tdox.Config(quiet=True, deep=False, concurrency=1)
+        try:
+            with mock.patch.object(Tdox, "trace_node", side_effect=fake_node):
+                hits, steps = await Tdox.trace_chain(
+                    None, "Roblox", "roblox", Tdox.Stream(), depth=2)
+        finally:
+            Tdox.CFG = old
+        self.assertEqual([step["value"] for step in steps], ["Roblox"])
+        self.assertEqual(len(hits), 1)
+
+
+class AutoPivotTests(unittest.IsolatedAsyncioTestCase):
+
+    async def test_resolved_profile_is_not_searched_again(self):
+        hit = Tdox.Hit("roblox-pivot", "profile:gaming", "Roblox",
+                       extra={"roblox_id": "123", "name": "Roblox"})
+
+        async def fail(*args, **kwargs):
+            raise AssertionError("the same profile was searched twice")
+
+        with mock.patch.object(Tdox, "roblox_any", side_effect=fail), \
+                mock.patch.object(Tdox, "steam_full", side_effect=fail):
+            result = await Tdox.auto_pivot(
+                None, [hit], Tdox.Stream(), target="Roblox")
+        self.assertEqual(result, [])
+
+
 class SteamFullNoKeyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_groups_comments_and_vanity_without_key(self):
