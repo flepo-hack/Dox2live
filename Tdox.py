@@ -3426,20 +3426,143 @@ def _steam_tag(xml: str, tag: str) -> str:
     return strip_tags(match.group(1)).strip() if match else ""
 
 
+STEAM_LINKFILTER_RE = re.compile(
+    r"https?://steamcommunity\.com/linkfilter/\?u=([^\"'<>\s&]+)")
+STEAM_COMMENT_BLOCK_RE = re.compile(
+    r'<div[^>]*class="commentthread_comment(?:\s[^"]*)?"[^>]*>(.*?)'
+    r'(?=<div[^>]*class="commentthread_comment(?:\s[^"]*)?"|\Z)', re.S)
+STEAM_COMMENT_AUTHOR_RE = re.compile(
+    r'class="[^"]*commentthread_author_link[^"]*"[^>]*href="([^"]+)"'
+    r'[^>]*>\s*<bdi>(.*?)</bdi>', re.S)
+STEAM_COMMENT_TEXT_RE = re.compile(
+    r'<div[^>]*class="[^"]*\bcommentthread_comment_text\b[^"]*"[^>]*>'
+    r'(.*?)</div>', re.S)
+
+
+def _steam_clean_name(value: Any) -> str:
+    """Drop the placeholders and broken runs that Steam stores as names."""
+    name = " ".join(strip_tags(html.unescape(str(value or ""))).split())
+    if not name or len(name) > 40:
+        return ""
+    if "%s" in name or "%1$s" in name or "\ufffd" in name:
+        return ""
+    if len(set(name)) == 1:
+        return ""
+    return name
+
+
 def parse_steam_aliases(data: Any) -> List[dict]:
     """Old Steam display names from the public ajaxaliases JSON."""
     out: List[dict] = []
+    seen = set()
     for row in data if isinstance(data, list) else []:
         if not isinstance(row, dict):
             continue
-        name = str(row.get("newname") or "").strip()
-        if not name:
+        name = _steam_clean_name(row.get("newname"))
+        if not name or name.lower() in seen:
             continue
+        seen.add(name.lower())
         out.append({"name": name[:60],
                     "changed": str(row.get("timechanged") or "")[:40]})
         if len(out) >= 20:
             break
     return out
+
+
+def parse_steam_groups(xml: Any) -> List[dict]:
+    """Public Steam groups from the profile XML. No key is needed."""
+    out: List[dict] = []
+    for block in re.findall(r"<group\b.*?</group>", str(xml or ""), re.S):
+        group_id = _steam_tag(block, "groupID64")
+        name = _steam_clean_name(_steam_tag(block, "groupName"))
+        if not group_id or not name:
+            continue
+        vanity = _steam_tag(block, "groupURL")
+        path = vanity if USERNAME_RE.fullmatch(vanity) else group_id
+        out.append({"id": group_id, "name": name, "vanity": vanity,
+                    "url": "https://steamcommunity.com/groups/" + path,
+                    "members": _steam_tag(block, "memberCount")})
+        if len(out) >= 12:
+            break
+    return out
+
+
+def parse_steam_games(xml: Any) -> List[dict]:
+    """Most played games when the XML carries them."""
+    out: List[dict] = []
+    for block in re.findall(r"<mostPlayedGame>.*?</mostPlayedGame>",
+                            str(xml or ""), re.S):
+        name = _steam_clean_name(_steam_tag(block, "gameName"))
+        if not name:
+            continue
+        hours = (_steam_tag(block, "hoursOnRecord")
+                 or _steam_tag(block, "hoursPlayed"))
+        out.append({"name": name, "hours": hours})
+        if len(out) >= 8:
+            break
+    return out
+
+
+def steam_bio_links(text: Any, limit: int = 8) -> List[str]:
+    """Real links in a Steam bio. linkfilter wraps every external URL."""
+    body = html.unescape(str(text or ""))
+    out: List[str] = []
+    for raw in STEAM_LINKFILTER_RE.findall(body):
+        url = unquote(raw).strip()
+        if URL_RE.fullmatch(url) and url not in out:
+            out.append(url)
+    for url in re.findall(r"https?://[^\s<>\"')]+", body):
+        url = url.rstrip(".,;")
+        if "linkfilter" in url or url in out:
+            continue
+        if URL_RE.fullmatch(url):
+            out.append(url)
+    return out[:limit]
+
+
+def parse_steam_comments(body: Any, limit: int = 20) -> List[dict]:
+    """Comment authors on a public Steam profile, without a login."""
+    rows: List[dict] = []
+    seen = set()
+    for block in STEAM_COMMENT_BLOCK_RE.findall(str(body or "")):
+        author = STEAM_COMMENT_AUTHOR_RE.search(block)
+        if not author:
+            continue
+        link = html.unescape(author.group(1)).strip()
+        if link.startswith("/"):
+            link = "https://steamcommunity.com" + link
+        if not link.startswith("https://steamcommunity.com/"):
+            continue
+        if link in seen:
+            continue
+        seen.add(link)
+        match = STEAM_COMMENT_TEXT_RE.search(block)
+        text = (" ".join(strip_tags(html.unescape(match.group(1))).split())
+                if match else "")
+        stamp = re.search(r'data-timestamp="(\d+)"', block)
+        date = ""
+        if stamp:
+            try:
+                date = datetime.fromtimestamp(
+                    int(stamp.group(1)), timezone.utc).strftime("%Y-%m-%d")
+            except (ValueError, OverflowError, OSError):
+                date = ""
+        parts = [part for part in urlparse(link).path.split("/") if part]
+        steam_id = ""
+        vanity = ""
+        if len(parts) >= 2 and parts[0] == "profiles" \
+                and STEAM_ID_RE.fullmatch(parts[1]):
+            steam_id = parts[1]
+        elif len(parts) >= 2 and parts[0] == "id":
+            vanity = parts[1]
+        if not steam_id and not vanity:
+            continue
+        rows.append({"name": _steam_clean_name(author.group(2)),
+                     "profile": link, "steam_id": steam_id,
+                     "vanity": vanity, "text": text[:300], "date": date})
+        if len(rows) >= limit:
+            break
+    return rows
 
 
 def parse_steam_players(data: Any) -> List[dict]:
@@ -3472,49 +3595,39 @@ async def steam_profile_page(session, target: str, limiter=None):
         f"https://steamcommunity.com/{kind}/{quote(target, safe='')}/?xml=1",
         headers=HEADERS, limiter=limiter, timeout=20)
     if page.error or page.status != 200 or "<profile" not in page.body:
-        return {}, {}
+        return {}, {"xml": page.body, "status": page.status,
+                    "error": page.error}
     tags = ("steamID64", "steamID", "realname", "location", "summary",
             "onlineState", "stateMessage", "privacyState", "memberSince",
-            "vacBanned", "tradeBanState", "avatarFull")
-    return {tag: _steam_tag(page.body, tag) for tag in tags}, {
-        "xml": page.body}
+            "vacBanned", "tradeBanState", "isLimitedAccount", "customURL",
+            "avatarFull")
+    info = {tag: _steam_tag(page.body, tag) for tag in tags}
+    info["groups"] = parse_steam_groups(page.body)
+    info["games"] = parse_steam_games(page.body)
+    # The text form has no hrefs, so keep the raw bio for its links.
+    summary_match = re.search(r"<summary>(.*?)</summary>", page.body, re.S)
+    if summary_match:
+        info["summary_html"] = summary_match.group(1).strip()
+    return info, {"xml": page.body, "status": page.status,
+                  "error": page.error}
 
 
-async def steam_friends(session, steam_id: str, stream, limiter=None):
-    """Friends need STEAM_API_KEY. Without it Steam keeps the list private."""
-    key = os.environ.get("STEAM_API_KEY")
-    if not key:
-        return []
-    data = await _json_page(
-        session, "https://api.steampowered.com/IPlayerService/"
-                 "GetFriendList/v1/",
-        params={"key": key, "steamid": steam_id, "relationship": "friend"},
-        limiter=limiter, timeout=20, use_cache=False)
-    rows = (((data.get("friendslist") or {}).get("friends") or [])
-            if isinstance(data, dict) else [])
-    friend_ids: List[str] = []
-    for row in rows if isinstance(rows, list) else []:
-        if isinstance(row, dict):
-            value = str(row.get("steamid") or "")
-            if STEAM_ID_RE.fullmatch(value) and value not in friend_ids:
-                friend_ids.append(value)
-    limit = 12 if CFG.deep else 6
-    friend_ids = friend_ids[:limit]
-    if not friend_ids:
-        return []
-    summaries = await _json_page(
-        session, "https://api.steampowered.com/ISteamUser/"
-                 "GetPlayerSummaries/v2/",
-        params={"key": key, "steamids": ",".join(friend_ids)},
-        limiter=limiter, timeout=20, use_cache=False)
-    players = parse_steam_players(summaries)
+def _steam_note(message: str) -> None:
+    """Say why Steam returned nothing. Silent only with --quiet."""
+    if not CFG.quiet:
+        sys.stderr.write(f"  steam: {message}\n")
+
+
+async def _steam_friend_hits(session, players: List[dict], stream,
+                             limiter=None) -> List[Hit]:
+    """Friend rows become hits, plus any email in a friend profile."""
     hits: List[Hit] = []
     for row in players:
         parts = []
         if row["realname"]:
             parts.append(f"realname={row['realname']}")
         if row["country"]:
-            parts.append(f"country={row['country']}")
+            parts.append(f"location={row['country']}")
         if row["persona"]:
             parts.append(f"persona={row['persona']}")
         hit = Hit("steam-friend", "connection", row["persona"] or row["steam_id"],
@@ -3550,47 +3663,214 @@ async def steam_friends(session, steam_id: str, stream, limiter=None):
     return hits
 
 
+async def steam_friends(session, steam_id: str, stream, limiter=None):
+    """Friends need STEAM_API_KEY. Without it Steam keeps the list private."""
+    key = os.environ.get("STEAM_API_KEY")
+    if not key:
+        return []
+    data = await _json_page(
+        session, "https://api.steampowered.com/IPlayerService/"
+                 "GetFriendList/v1/",
+        params={"key": key, "steamid": steam_id, "relationship": "friend"},
+        limiter=limiter, timeout=20, use_cache=False)
+    rows = (((data.get("friendslist") or {}).get("friends") or [])
+            if isinstance(data, dict) else [])
+    friend_ids: List[str] = []
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict):
+            value = str(row.get("steamid") or "")
+            if STEAM_ID_RE.fullmatch(value) and value not in friend_ids:
+                friend_ids.append(value)
+    limit = 12 if CFG.deep else 6
+    friend_ids = friend_ids[:limit]
+    if not friend_ids:
+        return []
+    summaries = await _json_page(
+        session, "https://api.steampowered.com/ISteamUser/"
+                 "GetPlayerSummaries/v2/",
+        params={"key": key, "steamids": ",".join(friend_ids)},
+        limiter=limiter, timeout=20, use_cache=False)
+    players = parse_steam_players(summaries)
+    return await _steam_friend_hits(session, players, stream, limiter)
+
+
+async def steam_friends_public(session, steam_id: str, stream, limiter=None):
+    """Friends without a Web API key: the user's own steamcommunity cookie.
+
+    Steam shows the friends page to a logged-in browser. Set STEAM_COOKIE to
+    that browser cookie value and the page lists the same friend ids. The
+    request is never cached, so the session never leaks into the cache.
+    """
+    cookie = os.environ.get("STEAM_COOKIE", "").strip()
+    if not cookie:
+        return []
+    page = await fetch_page(
+        session, "GET",
+        f"https://steamcommunity.com/profiles/{steam_id}/friends/",
+        headers={**HEADERS, "Cookie": cookie}, limiter=limiter, timeout=20,
+        use_cache=False)
+    if page.error or page.status != 200:
+        return []
+    friend_ids: List[str] = []
+    for pattern in (r'data-steamid="(7656119\d{10})"',
+                    r'/profiles/(7656119\d{10})'):
+        for match in re.finditer(pattern, page.body):
+            value = match.group(1)
+            if value != steam_id and value not in friend_ids:
+                friend_ids.append(value)
+    if not friend_ids:
+        return []
+    limit = 12 if CFG.deep else 6
+    players: List[dict] = []
+    for friend_id in friend_ids[:limit]:
+        info, _meta = await steam_profile_page(session, friend_id, limiter)
+        if not info:
+            continue
+        players.append({
+            "steam_id": friend_id,
+            "persona": str(info.get("steamID") or ""),
+            "realname": str(info.get("realname") or ""),
+            "profile": f"https://steamcommunity.com/profiles/{friend_id}",
+            "country": str(info.get("location") or ""),
+            "state": str(info.get("onlineState") or ""),
+            "avatar": str(info.get("avatarFull") or ""),
+        })
+    return await _steam_friend_hits(session, players, stream, limiter)
+
+
+async def steam_comments(session, steam_id: str, stream, limiter=None):
+    """Public profile comments name the accounts that talk to the target."""
+    page = await fetch_page(
+        session, "GET",
+        f"https://steamcommunity.com/comment/Profile/render/{steam_id}/-1/",
+        params={"start": 0, "count": 20}, headers=HEADERS,
+        limiter=limiter, timeout=20)
+    if page.error or page.status != 200:
+        return []
+    try:
+        data = json.loads(page.body)
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    rows = parse_steam_comments(data.get("comments_html") or "")
+    limit = 12 if CFG.deep else 8
+    hits: List[Hit] = []
+    for row in rows[:limit]:
+        extra: Dict[str, Any] = {
+            "name": row["name"], "note": row["text"],
+            "links": [row["profile"]],
+            "usernames": ([row["vanity"]]
+                          if USERNAME_RE.fullmatch(row["vanity"]) else []),
+        }
+        if row["steam_id"]:
+            extra["steam_id"] = row["steam_id"]
+        emails = extract_emails(row["text"])
+        if emails:
+            extra["emails"] = emails[:3]
+        detail = row["text"] or "profile comment"
+        if row["date"]:
+            detail = f"{row['date']} · {detail}"
+        hit = Hit("steam-comment", "connection",
+                  row["name"] or row["profile"], detail=_clip(detail, 100),
+                  url=row["profile"], confidence=72, extra=extra)
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
+
+
 async def steam_full(session, target, stream, limiter=None):
     """Profile, old names, friends and any public email on Steam."""
     target = str(target or "").strip()
     if not target:
         return []
-    info, _meta = await steam_profile_page(session, target, limiter)
+    info, meta = await steam_profile_page(session, target, limiter)
+    if not info:
+        status = meta.get("status")
+        if status == 429:
+            _steam_note("HTTP 429 rate limit; wait a minute, then retry")
+        elif status in (401, 403):
+            _steam_note(f"HTTP {status}; Steam blocks this network, use --proxy")
+        elif status == 404:
+            _steam_note("no such Steam profile")
+        elif meta.get("error"):
+            _steam_note("profile request failed: " + str(meta.get("error")))
+        else:
+            _steam_note("no public profile XML; bad vanity or private profile")
+        return []
     steam_id = str(info.get("steamID64") or "")
-    if not steam_id and STEAM_ID_RE.fullmatch(target):
-        steam_id = target
     if not STEAM_ID_RE.fullmatch(steam_id):
         return []
     persona = str(info.get("steamID") or "")
     real = str(info.get("realname") or "")
+    vanity = str(info.get("customURL") or "")
     location = str(info.get("location") or "")
     summary = str(info.get("summary") or "")
+    groups = info.get("groups") if isinstance(info.get("groups"), list) else []
+    games = info.get("games") if isinstance(info.get("games"), list) else []
     profile_url = f"https://steamcommunity.com/profiles/{steam_id}"
     emails = extract_emails(" ".join((real, summary,
                                       str(info.get("stateMessage") or ""))))
+    links = [profile_url]
+    if vanity and USERNAME_RE.fullmatch(vanity):
+        vanity_url = f"https://steamcommunity.com/id/{vanity}"
+        if vanity_url not in links:
+            links.append(vanity_url)
+    for link in steam_bio_links(info.get("summary_html") or summary):
+        if link not in links:
+            links.append(link)
+    handles = [name for name in (persona, vanity)
+               if name and USERNAME_RE.fullmatch(name)]
     parts = []
     if persona:
         parts.append(f"persona={persona}")
     if real:
         parts.append(f"realname={real}")
+    if vanity and vanity != persona:
+        parts.append(f"vanity={vanity}")
     if location:
         parts.append(f"location={location}")
+    if info.get("memberSince"):
+        parts.append("member since " + str(info["memberSince"]))
+    if str(info.get("vacBanned") or "") == "1":
+        parts.append("VAC ban")
+    trade = str(info.get("tradeBanState") or "")
+    if trade and trade.lower() not in ("none", "0"):
+        parts.append("trade ban=" + trade)
+    if str(info.get("isLimitedAccount") or "") == "1":
+        parts.append("limited account")
+    if groups:
+        parts.append(f"groups={len(groups)}")
+    if games:
+        parts.append("games: " + ", ".join(
+            row["name"] for row in games[:4] if row.get("name")))
     if summary:
         parts.append("summary=" + _clip(summary, 90))
     if info.get("privacyState"):
         parts.append("privacy=" + str(info["privacyState"]))
     extra = {"bio": summary, "name": real, "location": location,
-             "steam_id": steam_id, "steam_vanity": persona,
-             "usernames": [persona] if USERNAME_RE.fullmatch(persona) else [],
-             "links": [profile_url], "emails": emails,
+             "steam_id": steam_id, "steam_vanity": vanity,
+             "usernames": handles, "links": links, "emails": emails,
              "avatar": info.get("avatarFull"),
              "vac_banned": info.get("vacBanned"),
-             "trade_ban": info.get("tradeBanState")}
+             "trade_ban": info.get("tradeBanState"),
+             "groups": groups, "games": games}
     hit = Hit("steam-pivot", "profile:gaming", persona or real or steam_id,
               detail="  ".join(parts) or "steam profile",
               url=profile_url, confidence=92, extra=extra)
     await stream.emit(hit)
     hits = [hit]
+
+    for group in groups[:6]:
+        detail = group["name"]
+        if group.get("members"):
+            detail += f"  members={group['members']}"
+        group_hit = Hit("steam-group", "affiliation", group["name"],
+                        detail=detail, url=group["url"], confidence=68,
+                        extra={"group_id": group["id"], "name": group["name"],
+                               "links": [group["url"]]})
+        await stream.emit(group_hit)
+        hits.append(group_hit)
 
     alias_page = await fetch_page(
         session, "GET",
@@ -3613,7 +3893,12 @@ async def steam_full(session, target, stream, limiter=None):
         await stream.emit(alias_hit)
         hits.append(alias_hit)
         extra["aliases"] = aliases
-    hits.extend(await steam_friends(session, steam_id, stream, limiter))
+    hits.extend(await steam_comments(session, steam_id, stream, limiter))
+    friends = await steam_friends(session, steam_id, stream, limiter)
+    if not friends:
+        friends = await steam_friends_public(session, steam_id, stream,
+                                             limiter)
+    hits.extend(friends)
     return hits
 
 
@@ -10842,9 +11127,10 @@ def next_steps(target: str, target_type: str) -> List[str]:
         steps.append(f"reputation:      tdox {target} --tool dnsbl")
         steps.append(f"chain:           tdox {target} --trace --deep")
     elif target_type == "steam" and target:
-        steps.append(f"old names:      tdox {target} --tool steam")
+        steps.append(f"profile:        tdox {target} --tool steam")
         steps.append(f"chain:          tdox {target} --trace --deep")
-        steps.append("friends need a free STEAM_API_KEY")
+        steps.append("friends: set STEAM_COOKIE from a logged-in browser, "
+                     "or STEAM_API_KEY")
     elif target_type == "roblox" and target:
         steps.append(f"profile:        tdox {target} --tool roblox")
         steps.append(f"chain:          tdox {target} --trace --deep")
@@ -12467,6 +12753,10 @@ def doctor_command() -> int:
                         ("spotify token", SPOTIFY_TOKEN_FILE),
                         ("spotify key", SPOTIFY_KEY_FILE)):
         row(label, True, "saved" if path.exists() else "not saved (optional)")
+    row("steam key", True, "set" if os.environ.get("STEAM_API_KEY")
+        else "not set (optional; friends need it or STEAM_COOKIE)")
+    row("steam cookie", True, "set" if os.environ.get("STEAM_COOKIE")
+        else "not set (optional; reads the friends page)")
     for label, url, extra in (
             ("github", "https://api.github.com/zen", {}),
             ("discord", "https://discord.com/api/v10/gateway", {}),

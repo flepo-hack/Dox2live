@@ -72,8 +72,17 @@ wget -qO- https://raw.githubusercontent.com/flepo-hack/Dox2live/main/update.sh |
 ```
 
 The script keeps the venv, installs the current `requirements.txt` and
-refreshes the `tdox` command. It prints the old and the new commit. To use
-another folder, start it with `TDOX_DIR=~/tools/tdox sh update.sh`.
+refreshes the `tdox` command. It prints the old and the new commit, saves
+local edits to `~/.tdox/backups` before it replaces them, and runs
+`--doctor` at the end. To use another folder, start it with
+`TDOX_DIR=~/tools/tdox sh update.sh`.
+
+Check for a new version without changing anything:
+
+```sh
+sh update.sh --check
+```
+
 `sh install.sh` still does a fresh install.
 
 ## Menu
@@ -144,7 +153,7 @@ python3 Tdox.py --list-tools
 | username | `alice` | grid hits, identity card, pivots, clusters |
 | email | `me@example.com` | MX, mail server IPs, Gravatar, GitHub login, breach sources, same name on other sites |
 | discord_id | 17-20 digits | profile, connections, risk score, leaks, same name on other sites |
-| steam | 17-digit id64 or vanity | profile, real name, old names, friends and public emails |
+| steam | 17-digit id64 or vanity | profile, real name, old names, groups, commenters, friends and public emails |
 | roblox | user id or username | profile, display name, bio, account age |
 | phone | `+14155550100` | validity, country, carrier, line type, timezones, LeakCheck records |
 | ip | `8.8.8.8` | geo, ISP, ASN, ports, vulns, PTR plus the PTR domain DNS, Spamhaus and SpamCop |
@@ -319,8 +328,9 @@ python3 Tdox.py me@example.com --trace     # email -> mail domain -> IP
 
 The node types are username, email, domain, IP, phone, URL, wallet,
 Discord id, Steam and Roblox. A Discord connection to Steam is followed at
-once, and the Steam node reads the profile, old names, friends and any
-public email.
+once, and the Steam node reads the profile, old names, groups, profile
+commenters, friends and any public email. Commenters and group names add
+new handles to the queue.
 From a username it reads the public profile sources: GitHub, Telegram,
 Keybase, Mastodon, Chess.com and the rest. From a Telegram profile it
 reads the public name, bio, subscriber count, photo, linked channel,
@@ -482,8 +492,12 @@ Eleven read-only modules, all without an API key or an account:
   error title still rejects the page.
 - **Steam graph.** `--tool steam` reads the public XML profile, the real
   name, the location, the bio, the old names from `ajaxaliases` and any
-  public email in the profile. With `STEAM_API_KEY` it also reads the
-  friends list, their public summaries and the first friend emails.
+  public email in the profile. It also reads the public groups, decodes
+  the `linkfilter` links in the bio, and reads the commenters on the
+  profile: their names, dates, comments and any email they wrote. With
+  `STEAM_API_KEY` it reads the friends list, their public summaries and
+  the first friend emails. Without a key, `STEAM_COOKIE` from your own
+  logged-in browser reads the same friends page.
   `76561197972495328` returned persona `Spitko`, real name `FireSlash` and
   old names `Chris`, `ChrisK` and `FireSlash`.
 - **GreyNoise and Shodan.** `ip` now adds the GreyNoise classification
@@ -503,7 +517,8 @@ Eleven read-only modules, all without an API key or an account:
 - **Identity card.** The new sources feed the same card, weights and pivot
   rules. `--tool identity` runs them together.
 
-The limits stay the same: no private data, no login, no paid index. A
+The limits stay the same: no private data, no paid index. The optional
+`STEAM_COOKIE` uses your own browser session for the friends page only. A
 profile name is still a claim that the owner typed, not proof of a person.
 
 ## What v43 adds
@@ -791,8 +806,11 @@ Precedence: command line, then environment, then the file. Environment:
 `TDOX_CATEGORIES`, `TDOX_INCLUDE`, `TDOX_EXCLUDE`, `TDOX_DATA_DIR`,
 `TDOX_WEBHOOK`, `TDOX_OFFLINE`, `TDOX_QUIET`, `TDOX_VERBOSE`,
 `TDOX_STRICT`, `DISCORD_USER_TOKEN`, `SPOTIFY_TOKEN`, `GITHUB_TOKEN`,
-`HIBP_API_KEY`, `EMAILREP_API_KEY`, `STEAM_API_KEY`. The Steam key is free
-and only unlocks the friends list; the profile and old names need no key.
+`HIBP_API_KEY`, `EMAILREP_API_KEY`, `STEAM_API_KEY`, `STEAM_COOKIE`.
+The Steam key is free and only unlocks the friends list. The profile, old
+names, groups and commenters need no key. `STEAM_COOKIE` is your own
+`steamcommunity.com` cookie; it reads the friends page that Steam shows to
+a logged-in browser.
 
 ## Batch and filters
 
