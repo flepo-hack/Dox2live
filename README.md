@@ -10,11 +10,12 @@ Every run now builds an **identity card**: real name, location, email,
 phone and links, each with the source that gave it. `--dossier` shows the
 card alone in a few seconds. An **exposure block** shows leaked records,
 breach sources, exposed data classes and infostealer logs. `--tool leaks`
-runs only the leak checks.
+runs only the leak checks. `--trace` follows a chain from one clue to the
+next: username -> Telegram -> email -> mail domain -> IP.
 
 - 143 bundled sites, fast first run.
 - 4,869 unique sites with `--full` (4,579 without WhatsMyName).
-- 40 single-run modules with `--tool`.
+- 42 single-run modules with `--tool`.
 - 8 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
@@ -99,6 +100,8 @@ python3 Tdox.py +14155550100 --type phone
 python3 Tdox.py 0x742d35Cc6634C0532925a3b844Bc454e4438f44e --json eth.json
 python3 Tdox.py https://example.com --type url
 python3 Tdox.py alice --dossier
+python3 Tdox.py alice --trace
+python3 Tdox.py alice --trace --deep
 python3 Tdox.py alice --tool leaks
 python3 Tdox.py me@example.com --tool leaks
 python3 Tdox.py alice --tool identity
@@ -251,7 +254,60 @@ Modules: `identity`, `leaks`, `hibp`, `github`, `gitlab`, `codeberg`,
 `mastodon`, `bluesky`, `youtube`, `wayback`, `gravatar`, `emailrep`,
 `xposedornot`, `leakcheck`, `hudsonrock`, `mx`, `dns`, `rdap`, `crtsh`,
 `ip`, `dnsbl`, `ptr`, `phone`, `wallet`, `url`, `spotify`, `tiktok`,
-`dmarc`. The menu has the same list under `t`.
+`dmarc`, `trace`, `headers`. The menu has the same list under `t`.
+
+## Trace: one clue into the next
+
+`--trace` starts from one target and follows only leads that a source
+actually published. Every hop keeps the source that produced it.
+
+```sh
+python3 Tdox.py alice --trace              # depth 2
+python3 Tdox.py alice --trace --deep       # depth 3, more sources
+python3 Tdox.py me@example.com --trace     # email -> mail domain -> IP
+```
+
+The node types are username, email, domain, IP, phone, URL and wallet.
+From a username it reads the public profile sources: GitHub, Telegram,
+Keybase, Mastodon, Chess.com and the rest. From a Telegram profile it
+reads the public name, bio, subscriber count, photo, linked channel,
+contact emails in the bio and contacts in the public channel feed. From
+an email it reads Gravatar, EmailRep, LeakCheck, XposedOrNot, Hudson Rock,
+the author of public GitHub commits and the mail domain's DNS and
+SPF/DMARC. From a domain it reads DNS, RDAP, certificate names and the
+first archive snapshot. From an IP it reads geo, ASN, ports,
+vulnerabilities, PTR and four blocklists.
+
+Sample shape (values replaced):
+
+```
+  TRACE  4 steps · 21 hits
+  [1] username alice  from target
+     · [telegram] Alice — profile bio=... email=alice@example.org
+     → email alice@example.org  via telegram
+  [2] email alice@example.org  from telegram
+     → domain example.org  via email
+  [3] domain example.org  from email
+     → ip 93.184.216.34  via dns
+  [4] ip 93.184.216.34  from dns
+     · [ipwhois] 93.184.216.34 — Amsterdam, NL
+  CHAIN
+    username alice → email alice@example.org? → domain example.org? → ip 93.184.216.34
+```
+
+`?` marks a hop that came from a weak source: same handle, not proof.
+The JSON `trace` array carries the same `lead` flag for each step.
+
+`--deep` raises the trace depth to 3, doubles every hop limit and adds
+the slower sources. It also makes a normal scan pivot more emails, crawl
+up to five profile links and add GitHub email search.
+
+A Telegram profile does not publish an email address. The trace reports
+an email only when the public bio or the public channel feed contains
+one. A mail server IP belongs to the mail service, not to the person. The
+chain shows the origin so you can tell the difference. `--tool telegram`
+runs only the Telegram profile and feed check; `--tool headers` shows the
+HTTP status, server, redirects, cookies and six security headers of a URL.
 
 ## Exposure
 
@@ -297,6 +353,15 @@ address is a much stronger key than a handle.
   proof`. The headline counts only data that belongs to the target.
 - **GitHub budget guard.** Before it reads repo commits, it checks the
   hourly budget. It never burns the last 12 calls on extra work.
+- **Trace chain.** `--trace` follows username -> Telegram -> email ->
+  domain -> IP with the source of every hop, up to depth 4. `--deep`
+  raises the default depth, the hop limits and the pivot sources.
+- **Telegram truth.** Public name, bio, subscriber count, photo, linked
+  channel and contacts from the public feed, with boilerplate dropped.
+- **GitHub email search.** A public commit author email resolves back to
+  the GitHub login, so an email can start a chain.
+- **HTTP header scan.** `--tool headers` reports server, redirects,
+  cookie flags and missing security headers.
 
 ## Identity card
 
@@ -322,6 +387,8 @@ The card reads these fields from the sources that publish them:
   location, company, website and signed cross-links.
 - **Mastodon**: display name, bio and profile fields such as location.
 - **Gravatar, EmailRep**: name and linked accounts for an email target.
+- **Telegram**: public name, bio, subscriber or member count, photo, linked
+  channel, contact emails in the bio and contacts in the public feed.
 - **Bios everywhere**: emails and phone numbers found in profile text are
   collected and re-checked.
 
@@ -608,7 +675,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-176 tests cover signal parsing, verification, bot walls, catch-all probes,
+197 tests cover signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
@@ -616,5 +683,6 @@ alias variants, clusters, evidence, alerts, config, filtering, database
 round-trips, pruning, report escaping, RDAP and DNS parsing. They also cover
 the target types, phone parsing, the tool registry, the doctor flag, the
 identity card, SSH fingerprints, phone extraction, stealer records,
-LeakCheck and XposedOrNot parsing, Spamhaus codes, exposure summaries and
-the installer text.
+LeakCheck and XposedOrNot parsing, Spamhaus codes, exposure summaries,
+the Telegram page parser, trace candidates, lead marks, chain paths, the
+trace depth flags and the installer text.
