@@ -285,7 +285,7 @@ python3 Tdox.py +14155550100 --tool phone --json phone.json
 ```
 
 Modules: `identity`, `leaks`, `hibp`, `github`, `gitlab`, `codeberg`,
-`dockerhub`, `npm`, `pypi`, `telegram`, `hackernews`, `reddit`,
+`dockerhub`, `npm`, `pypi`, `telegram`, `tsearch`, `hackernews`, `reddit`,
 `stackoverflow`, `lichess`, `chesscom`, `steam`, `roblox`, `keybase`,
 `mastodon`, `bluesky`, `youtube`, `wayback`, `gravatar`, `emailrep`,
 `xposedornot`, `leakcheck`, `hudsonrock`, `mx`, `dns`, `rdap`, `crtsh`,
@@ -371,6 +371,13 @@ up to five profile links and add GitHub email search.
 
 Telegram has no separate public email field. It does show an email when
 the profile bio, the channel description or a public post contains one.
+The page shape tells the account type: `Contact @name` with a `@name`
+line is a personal account, `Launch @name` is a bot, and a subscriber or
+member count is a channel or a group. A personal page shows only the
+name, the handle, the bio and the photo. The name is chosen by the user,
+so it is a lead, not proof. When the display name is the handle itself
+and the handle has a separator, like `john_smith`, the hit adds a
+`name hint` and marks it as unconfirmed.
 TDOX reads every one of those places, including `mailto:` links, older
 feed pages and archived snapshots. The bio is also its own row in the
 identity card and its own Telegram identity hit, with the full text. If
@@ -379,11 +386,19 @@ leaving the field out. An email in the bio then goes to the automatic
 pivot, so GitHub, Gravatar, the breach services and the mail host IPs
 are checked in the same run.
 feed pages (two by default, five with `--deep`) and archived t.me
-snapshots. A mail server IP belongs
+snapshots. A separate `telegram-search` hit uses Lyzem, a free public
+index, to find channels and groups whose public text holds the exact
+email, phone number or handle. A fuzzy lookalike is dropped. The hit
+adds the address to the identity card with its channel source.
+`--tool tsearch` runs only this search. A phone number cannot be turned
+into a Telegram account from a public page: Telegram resolves a number
+only inside a logged-in app, and the web page shows the same placeholder
+for every number. A mail server IP belongs
 to the mail service, not to the person; the `mail-ip` hit says which mail
 host it came from. The chain
 shows the origin so you can tell the difference. `--tool telegram` runs
-only the Telegram profile and feed check; `--tool headers` shows the HTTP
+only the Telegram profile and feed check; `--tool tsearch` runs the
+public channel search; `--tool headers` shows the HTTP
 status, server, redirects, cookies and six security headers of a URL.
 
 ## Exposure
@@ -436,7 +451,13 @@ address is a much stronger key than a handle.
 - **Telegram truth.** Public name, bio, subscriber count, photo, linked
   channel, `mailto:` contacts, older feed pages and archived snapshots in
   `--deep`, with boilerplate dropped. The email is read where Telegram
-  shows it.
+  shows it. The page shape names the account: `Contact @name` with a
+  `@name` line is a personal account, `Launch @name` is a bot, and a
+  count is a channel or a group. A handle like `john_smith` adds a
+  `name hint`, marked as unconfirmed. `--tool tsearch` finds public
+  channels whose own text holds the exact email, phone or handle. In
+  `--deep`, an older archived snapshot that shows a different display
+  name or bio becomes a `telegram-history` hit with its date.
 - **GitHub email search.** A public commit author email resolves back to
   the GitHub login, so an email can start a chain.
 - **HTTP header scan.** `--tool headers` reports server, redirects,
@@ -770,7 +791,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-282 tests cover signal parsing, verification, bot walls, catch-all probes,
+298 tests cover signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
@@ -784,5 +805,6 @@ trace depth flags, the security.txt parser, urlscan parsing, Keybase
 proofs, hub page links, the Telegram site follow, the Kick and Minecraft
 parsers, the Discord name pivot, the connection URLs, the PTR record, the
 email local-part pivot, the phone leak lookup, the wallet counterparts, the
-automatic pivot rounds, the Telegram bio row, the next-step hints and
-both shell scripts.
+automatic pivot rounds, the Telegram bio row, the Telegram account types
+and name hint, the exact-text Telegram channel search, the next-step
+hints and both shell scripts.

@@ -6646,6 +6646,14 @@ def parse_telegram(body: str) -> dict:
             if context.startswith("/"):
                 context = "https://t.me" + context
             break
+    document_title = ""
+    match = re.search(r"<title>([^<]*)</title>", body or "", re.S)
+    if match:
+        document_title = html.unescape(match.group(1)).strip()
+    raw_title = _tg_div(body, "tgme_page_title")
+    verified = (bool(re.search(r'class="[^"]*verified-icon', body or ""))
+                or "✔" in raw_title or "✓" in raw_title)
+    page_handle = extra.strip().lstrip("@") if extra.strip().startswith("@") else ""
     lower = extra.lower()
     count_match = re.search(r"([\d][\d\s.,]*)", extra)
     count = (int(re.sub(r"\D", "", count_match.group(1)) or 0)
@@ -6656,12 +6664,18 @@ def parse_telegram(body: str) -> dict:
         kind = "channel"
     elif members:
         kind = "group"
-    elif "bot" in (action + " " + title).lower():
+    elif (document_title.startswith("Telegram: Launch")
+          or "start bot" in action.lower()):
         kind = "bot"
+    elif page_handle or document_title.startswith("Telegram: Contact"):
+        kind = "profile"
     elif title:
         kind = "profile"
     else:
         kind = ""
+    account = {"channel": "channel", "group": "group", "bot": "bot"}.get(kind)
+    if account is None:
+        account = "user" if kind == "profile" else ""
     links = [url.rstrip(".,;:)") for url in
              re.findall(r"https?://[^\s<>\"')]+", bio)][:10]
     emails = extract_emails(bio)
@@ -6675,8 +6689,28 @@ def parse_telegram(body: str) -> dict:
             handles.append(handle)
     return {"title": title, "extra": extra, "bio": bio, "photo": photo,
             "action": action, "context": context, "kind": kind,
+            "account": account, "verified": verified,
+            "username_line": page_handle, "document_title": document_title,
             "subscribers": subscribers, "members": members,
             "links": links, "emails": emails, "handles": handles}
+
+
+def telegram_name_hint(title: str, handle: str) -> str:
+    """`john_smith` is often a real name. A hint, never a fact."""
+    handle = str(handle or "").strip().lstrip("@")
+    title = str(title or "").strip()
+    parts = [part for part in re.split(r"[_.]+", handle) if part]
+    if len(parts) != 2:
+        return ""
+    if not all(part.isalpha() and 2 <= len(part) <= 20 for part in parts):
+        return ""
+    if " " in title:
+        # The display name already carries the full name.
+        return ""
+    flattened = re.sub(r"[_.]", "", handle.lower())
+    if title and re.sub(r"[_.]", "", title.lower()) != flattened:
+        return ""
+    return " ".join(part.capitalize() for part in parts)
 
 
 async def telegram_posts(session, handle, stream, limiter=None,
@@ -6757,14 +6791,113 @@ async def telegram_posts(session, handle, stream, limiter=None,
     return [hit]
 
 
-async def telegram_archive(session, handle, stream, limiter=None):
+LYZEM_MAX = 5
+
+
+def parse_lyzem(body: str, term: str) -> List[dict]:
+    """Public Telegram channels whose text really holds this exact value.
+
+    Lyzem matches loosely, so a row counts only when the page text has the
+    email, the full number or the @handle. A lookalike is dropped.
+    """
+    term = str(term or "").strip()
+    needle = term.lower()
+    digits = re.sub(r"\D", "", term) if term.startswith("+") else ""
+    is_email = bool(EMAIL_RE.fullmatch(needle))
+    found: List[dict] = []
+    blocks = re.findall(r'<li class="search-result">(.*?)</li>',
+                        body or "", re.S)
+    for block in blocks:
+        match = re.search(
+            r'class="search-result-title".*?<a[^>]*href="([^"]+)"[^>]*>'
+            r'(.*?)</a>', block, re.S)
+        if not match:
+            continue
+        link = html.unescape(match.group(1)).strip()
+        title = strip_tags(match.group(2))
+        if not link.startswith("https://t.me/"):
+            continue
+        text = strip_tags(block)
+        low = text.lower()
+        if is_email:
+            if needle not in low:
+                continue
+        elif digits:
+            if digits not in re.sub(r"\D", "", text):
+                continue
+        else:
+            handle = needle.lstrip("@")
+            linked = link.rstrip("/").rsplit("/", 1)[-1].lower()
+            if f"@{handle}" not in low and handle != linked:
+                continue
+        handle = link.rstrip("/").rsplit("/", 1)[-1]
+        if not handle or handle.lower() in ("joinchat", "addstickers"):
+            continue
+        kind = ""
+        kind_match = re.search(
+            r'search-result-type-wrapper[^>]*title="([^"]+)"', block, re.S)
+        if kind_match:
+            kind = kind_match.group(1).strip().lower()
+        row = {"handle": handle, "title": title, "kind": kind,
+               "url": f"https://t.me/{handle}", "text": _clip(text, 160)}
+        if all(row["handle"].lower() != other["handle"].lower()
+               for other in found):
+            found.append(row)
+        if len(found) >= LYZEM_MAX:
+            break
+    return found
+
+
+async def telegram_search(session, query, stream, limiter=None):
+    """Public Telegram channels that publish this email, phone or handle.
+
+    Telegram has no public search page. Lyzem indexes public channel and
+    group text, so it is the free way to see where an address or a number
+    is already public. Exact text only; no blocked or private content.
+    """
+    term = str(query or "").strip()
+    if len(term) < 3 or CFG.offline:
+        return []
+    page = await fetch_page(session, "GET", "https://lyzem.com/search",
+                            params={"q": term}, limiter=limiter, timeout=25)
+    if page.error or page.status != 200:
+        return []
+    rows = parse_lyzem(page.body, term)
+    if not rows:
+        return []
+    parts = [f"channels={len(rows)}"]
+    if EMAIL_RE.fullmatch(term):
+        parts.append("email=" + term)
+    parts.append(" ".join("@" + row["handle"] for row in rows[:3]))
+    hit = Hit("telegram-search", "mention",
+              f"{len(rows)} public Telegram "
+              f"{_plural(len(rows), 'channel')}",
+              detail="  ".join(parts),
+              url=rows[0]["url"],
+              confidence=85 if EMAIL_RE.fullmatch(term) or term.startswith("+")
+              else 70,
+              extra={"channels": rows, "match": term,
+                     "handles": [row["handle"] for row in rows]})
+    if EMAIL_RE.fullmatch(term):
+        hit.extra["emails"] = [term]
+    if term.startswith("+"):
+        hit.extra["phone"] = term
+    await stream.emit(hit)
+    return [hit]
+
+
+async def telegram_archive(session, handle, stream, limiter=None,
+                           current=None):
     """Older public snapshots of the same t.me page can still show an email
-    that the current page removed. One snapshot per URL, no crawling."""
+    that the current page removed, or an older display name. One snapshot
+    per URL, no crawling."""
     handle = str(handle or "").strip().lstrip("@")
     if not handle:
         return []
     emails: List[str] = []
     snapshots: List[Tuple[str, str]] = []
+    history: List[dict] = []
+    seen_history = set()
     bio = ""
     for target in (f"t.me/{handle}", f"t.me/s/{handle}"):
         page = await fetch_page(
@@ -6793,6 +6926,28 @@ async def telegram_archive(session, handle, stream, limiter=None):
         if snap.error or snap.status != 200:
             continue
         info = parse_telegram(snap.body)
+        date = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}"
+        if isinstance(current, dict):
+            old_title = str(info["title"] or "").strip()
+            now_title = str(current.get("title") or "").strip()
+            old_bio = str(info["bio"] or "").strip()
+            now_bio = str(current.get("bio") or "").strip()
+            if (old_title and now_title
+                    and old_title.lower() != now_title.lower()):
+                key = ("name", old_title.lower(), date)
+                if key not in seen_history:
+                    seen_history.add(key)
+                    history.append({"field": "name", "old": old_title,
+                                    "now": now_title, "date": date,
+                                    "url": archived})
+            if old_bio and old_bio != now_bio:
+                key = ("bio", old_bio.lower(), date)
+                if key not in seen_history:
+                    seen_history.add(key)
+                    history.append({"field": "bio",
+                                    "old": _clip(old_bio, 140),
+                                    "now": _clip(now_bio, 140),
+                                    "date": date, "url": archived})
         found = [email for email in info["emails"]
                  if "archive.org" not in email]
         if not found:
@@ -6805,24 +6960,34 @@ async def telegram_archive(session, handle, stream, limiter=None):
         for email in found:
             if email not in emails:
                 emails.append(email)
-        date = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}"
         snapshots.append((date, archived))
         if not bio:
             bio = info["bio"]
-    if not emails:
-        return []
-    latest_date, latest_url = max(snapshots)
-    detail = f"email={', '.join(emails[:2])}  snapshot={latest_date}"
-    if len(snapshots) > 1:
-        detail += f"  snapshots={len(snapshots)}"
-    hit = Hit("telegram-archive", "archive", f"@{handle}",
-              detail=detail, url=latest_url, confidence=80,
-              extra={"emails": emails[:5], "bio": bio,
-                     "snapshot": latest_date,
-                     "snapshots": [date for date, _url in snapshots],
-                     "telegram_kind": info["kind"]})
-    await stream.emit(hit)
-    return [hit]
+    hits: List[Hit] = []
+    if emails:
+        latest_date, latest_url = max(snapshots)
+        detail = f"email={', '.join(emails[:2])}  snapshot={latest_date}"
+        if len(snapshots) > 1:
+            detail += f"  snapshots={len(snapshots)}"
+        hit = Hit("telegram-archive", "archive", f"@{handle}",
+                  detail=detail, url=latest_url, confidence=80,
+                  extra={"emails": emails[:5], "bio": bio,
+                         "snapshot": latest_date,
+                         "snapshots": [date for date, _url in snapshots],
+                         "telegram_kind": info["kind"]})
+        await stream.emit(hit)
+        hits.append(hit)
+    if history:
+        row = max(history, key=lambda item: item["date"])
+        detail = (f"{row['field']} then: {_clip(row['old'], 70)}  "
+                  f"snapshot={row['date']}  the handle may have changed "
+                  f"owners")
+        hit = Hit("telegram-history", "archive", f"@{handle}",
+                  detail=detail, url=row["url"], confidence=75,
+                  extra={"changes": history[:5], "username": handle})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
 
 
 async def telegram_contact_site(session, handle, links, stream,
@@ -6872,8 +7037,22 @@ async def telegram_full(session, username, stream, limiter=None):
     if not title:
         return []
     parts = []
-    if info["kind"]:
+    if info["account"] == "user":
+        parts.append("user account")
+    elif info["account"]:
+        parts.append(info["account"])
+    elif info["kind"]:
         parts.append(info["kind"])
+    if (info["account"] == "user" and title.lower().lstrip("@")
+            != handle.lower()):
+        parts.append(f"username=@{handle}")
+    hint = ""
+    if info["account"] == "user":
+        hint = telegram_name_hint(title, handle)
+        if hint:
+            parts.append(f"name hint={hint} (from username, not confirmed)")
+    if info["verified"]:
+        parts.append("verified")
     if info["subscribers"]:
         parts.append(f"{info['subscribers']:,} subscribers".replace(",", " "))
     elif info["members"]:
@@ -6892,6 +7071,9 @@ async def telegram_full(session, username, stream, limiter=None):
               url=f"https://t.me/{handle}", confidence=92,
               extra={"title": title, "name": title, "username": handle,
                      "bio": info["bio"], "telegram_kind": info["kind"],
+                     "account": info["account"],
+                     "verified": info["verified"],
+                     "name_hint": hint,
                      "subscribers": info["subscribers"],
                      "members": info["members"], "photo": info["photo"],
                      "action": info["action"], "context": info["context"],
@@ -6906,6 +7088,7 @@ async def telegram_full(session, username, stream, limiter=None):
                       url=f"https://t.me/{handle}", confidence=90,
                       extra={"bio": info["bio"], "name": title,
                              "username": handle,
+                             "account": info["account"],
                              "emails": info["emails"][:5],
                              "links": info["links"][:5],
                              "handles": info["handles"][:5]})
@@ -6946,7 +7129,8 @@ async def telegram_full(session, username, stream, limiter=None):
             hits.append(hit)
             break
     if CFG.deep:
-        hits.extend(await telegram_archive(session, handle, stream, limiter))
+        hits.extend(await telegram_archive(session, handle, stream, limiter,
+                                           info))
     return hits
 
 
@@ -7466,7 +7650,8 @@ IDENTITY_NAME_KEYS = ("name", "display_name", "full_name", "realname",
 IDENTITY_WEIGHTS = {
     "keybase": 3, "keybase-proof": 2, "github": 3, "github-gpg": 3,
     "security-txt": 2, "urlscan": 2, "urlscan-ip": 2, "telegram-site": 3,
-    "telegram-contact": 2, "hn-mention": 1, "kick": 3, "minecraft": 3,
+    "telegram-contact": 2, "telegram-search": 3,
+    "hn-mention": 1, "kick": 3, "minecraft": 3,
     "bitcoin-peer": 2, "ethereum-peer": 2, "email-pivot": 2,
     "discord-pivot": 2,
     "github-commits": 3, "github-email": 3,
@@ -7486,7 +7671,8 @@ IDENTITY_PRIORITY = {
     "emailrep": 3, "mastodon": 3, "dockerhub": 3, "chesscom": 3,
     "spotify": 2, "spotify-pivot": 2, "tiktok": 2, "youtube": 2,
     "discord": 2, "steam": 1, "steam-pivot": 1, "roblox": 1,
-    "roblox-pivot": 1, "telegram": 2, "reddit": 1, "hackernews": 1,
+    "roblox-pivot": 1, "telegram": 2, "telegram-search": 3,
+    "reddit": 1, "hackernews": 1,
     "stackoverflow": 1, "lichess": 1, "npm": 1, "pypi": 1, "bluesky": 1,
 }
 IDENTITY_SKIP = {"unknown", "none", "null", "n/a", "na", "private",
@@ -7747,6 +7933,7 @@ async def identity_pass(session, username, stream, limiter=None):
         hackernews_full(session, username, stream, limiter),
         stackexchange_full(session, username, stream, limiter),
         telegram_full(session, username, stream, limiter),
+        telegram_search(session, username, stream, limiter),
         tiktok_lookup(session, username, stream, limiter),
         kick_profile(session, username, stream, limiter),
         minecraft_profile(session, username, stream, limiter),
@@ -7765,6 +7952,7 @@ async def identity_pass_email(session, email, stream, limiter=None):
     """Name, linked accounts and exposure for an email address."""
     jobs = [
         email_full(session, email, stream, limiter),
+        telegram_search(session, email, stream, limiter),
         mail_exchanger_ips(session, email, stream, limiter),
         github_email_search(session, email, stream, limiter),
         emailrep_check(session, email, stream, limiter),
@@ -7784,7 +7972,9 @@ async def identity_lookup(session, target, stream, limiter=None):
     if EMAIL_RE.fullmatch(target):
         return await identity_pass_email(session, target, stream, limiter)
     if PHONE_RE.fullmatch(target):
-        return await phone_full(session, target, stream, limiter)
+        hits = await phone_full(session, target, stream, limiter)
+        hits.extend(await telegram_search(session, target, stream, limiter))
+        return hits
     return await identity_pass(session, target, stream, limiter)
 
 
@@ -8227,6 +8417,9 @@ TOOLKIT: Dict[str, dict] = {
              "func": lambda s, t, st, l: pypi_full(s, t, st, l)},
     "telegram": {"kinds": ("username",), "help": "public Telegram profile",
                  "func": lambda s, t, st, l: telegram_full(s, t, st, l)},
+    "tsearch": {"kinds": ("username", "email", "phone"),
+                "help": "public Telegram channels that name this value",
+                "func": lambda s, t, st, l: telegram_search(s, t, st, l)},
     "kick": {"kinds": ("username",),
              "help": "channel: followers, bio, social handles",
              "func": lambda s, t, st, l: kick_profile(s, t, st, l)},
@@ -8921,8 +9114,10 @@ def next_steps(target: str, target_type: str) -> List[str]:
         steps.append(f"chain:           tdox {target} --trace --deep")
     elif target_type == "phone" and target:
         steps.append(f"number and carrier:  tdox {target} --tool phone")
-        steps.append("carrier and line type come from the offline number "
-                     "parser")
+        steps.append(f"telegram by number:  "
+                     f"https://t.me/+{re.sub(r'[^0-9]', '', target)}")
+        steps.append("Telegram shows the account only in a logged-in app; "
+                     "the public page never names it")
     elif target:
         steps.append(f"chain:           tdox {target} --trace --deep")
     return steps
