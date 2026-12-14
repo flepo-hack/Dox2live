@@ -4699,6 +4699,20 @@ async def _json_page(session, url, *, headers=None, limiter=None,
         return None
 
 
+async def _post_json(session, url, payload, *, headers=None, limiter=None,
+                     timeout=None):
+    """POST a JSON body and parse the JSON answer, or return None."""
+    page = await fetch_page(session, "POST", url, headers=headers or HEADERS,
+                            json_body=payload, limiter=limiter,
+                            timeout=timeout)
+    if page.error or page.status != 200:
+        return None
+    try:
+        return json.loads(page.body)
+    except Exception:
+        return None
+
+
 async def gitlab_full(session, username, stream, limiter=None):
     data = await _json_page(
         session,
@@ -4878,6 +4892,627 @@ async def chesscom_full(session, username, stream, limiter=None):
     hit = Hit("chesscom", "profile:gaming", data["username"],
               detail="  ".join(parts) or "profile",
               url=data.get("url", ""), confidence=88, extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+# --------------------------------------------------------------------------
+# public profiles: developer, study and social platforms with real fields
+# --------------------------------------------------------------------------
+
+
+def _social_links_from(info: dict) -> List[str]:
+    """Website, GitHub, X, LinkedIn or Instagram links from a profile dict."""
+    links: List[str] = []
+    website = str(info.get("website") or "").strip()
+    if website:
+        links.append(website if "://" in website
+                     else "https://" + website.lstrip("/"))
+    for key, template in (("github", "https://github.com/{}"),
+                          ("twitter", "https://x.com/{}"),
+                          ("linkedin", "{}"), ("instagram", "{}")):
+        value = str(info.get(key) or "").strip()
+        if not value:
+            continue
+        url = (value if value.startswith("http")
+               else template.format(value.lstrip("@")))
+        if url.startswith("http") and url not in links:
+            links.append(url)
+    return links
+
+
+def _iso_date(value: Any) -> str:
+    """YYYY-MM-DD from an epoch number or an ISO timestamp."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.isdigit():
+        try:
+            return datetime.fromtimestamp(
+                int(text), tz=timezone.utc).strftime("%Y-%m-%d")
+        except (ValueError, OSError, OverflowError):
+            return ""
+    for fmt in ("%b %d, %Y", "%B %d, %Y"):
+        try:
+            return datetime.strptime(text, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return text[:10]
+
+
+def parse_devto(data: Any) -> dict:
+    """Dev.to user: real name, location, blog, GitHub and X handle."""
+    if not isinstance(data, dict) or not data.get("username"):
+        return {}
+    return {
+        "username": str(data.get("username") or ""),
+        "name": str(data.get("name") or ""),
+        "bio": str(data.get("summary") or ""),
+        "location": str(data.get("location") or ""),
+        "website": str(data.get("website_url") or ""),
+        "twitter": str(data.get("twitter_username") or ""),
+        "github": str(data.get("github_username") or ""),
+        "joined": _iso_date(data.get("joined_at")),
+        "avatar": str(data.get("profile_image") or ""),
+    }
+
+
+async def devto_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session, "https://dev.to/api/users/by_username",
+        params={"url": username}, limiter=limiter, timeout=15)
+    info = parse_devto(data)
+    if not info:
+        return []
+    parts = [f"{label}={value[:60]}" for label, value in
+             (("name", info["name"]), ("location", info["location"]),
+              ("website", info["website"]), ("github", info["github"]),
+              ("twitter", info["twitter"])) if value]
+    if info["joined"]:
+        parts.append(f"joined={info['joined']}")
+    extra = {"name": info["name"] or None, "bio": info["bio"],
+             "location": info["location"] or None,
+             "website": info["website"] or None,
+             "twitter_username": info["twitter"] or None,
+             "github_username": info["github"] or None,
+             "joined": info["joined"], "links": _social_links_from(info)}
+    if info["avatar"]:
+        extra["avatar"] = info["avatar"]
+    hit = Hit("devto", "profile:code", info["username"],
+              detail="  ".join(parts) or "profile",
+              url=f"https://dev.to/{info['username']}", confidence=92,
+              extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+def parse_codeforces(data: Any) -> dict:
+    """Codeforces user.info: real name, city, country, organisation, rating."""
+    if not isinstance(data, dict) or data.get("status") != "OK":
+        return {}
+    rows = data.get("result")
+    row = rows[0] if isinstance(rows, list) and rows else None
+    if not isinstance(row, dict) or not row.get("handle"):
+        return {}
+    name = " ".join(str(part) for part in
+                    (row.get("firstName"), row.get("lastName")) if part)
+    location = ", ".join(str(part) for part in
+                         (row.get("city"), row.get("country")) if part)
+    joined = ""
+    if row.get("registrationTimeSeconds"):
+        try:
+            joined = datetime.fromtimestamp(
+                float(row["registrationTimeSeconds"]),
+                tz=timezone.utc).strftime("%Y-%m-%d")
+        except (TypeError, ValueError, OSError):
+            joined = ""
+    return {
+        "username": str(row.get("handle") or ""),
+        "name": name.strip(), "location": location,
+        "organization": str(row.get("organization") or ""),
+        "rating": row.get("rating"), "max_rating": row.get("maxRating"),
+        "rank": str(row.get("rank") or ""), "joined": joined,
+        "avatar": str(row.get("titlePhoto") or ""),
+    }
+
+
+async def codeforces_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session, "https://codeforces.com/api/user.info",
+        params={"handles": username}, limiter=limiter, timeout=15)
+    info = parse_codeforces(data)
+    if not info:
+        return []
+    parts = []
+    for label, key in (("name", "name"), ("location", "location"),
+                       ("org", "organization"), ("rating", "rating"),
+                       ("max", "max_rating"), ("rank", "rank")):
+        if info.get(key):
+            parts.append(f"{label}={info[key]}")
+    if info["joined"]:
+        parts.append(f"joined={info['joined']}")
+    extra = {"name": info["name"] or None,
+             "location": info["location"] or None,
+             "organization": info["organization"] or None,
+             "rating": info["rating"], "max_rating": info["max_rating"],
+             "joined": info["joined"]}
+    if info["avatar"]:
+        extra["avatar"] = info["avatar"]
+    hit = Hit("codeforces", "profile:code", info["username"],
+              detail="  ".join(parts) or "profile",
+              url=f"https://codeforces.com/profile/{info['username']}",
+              confidence=92, extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+LEETCODE_QUERY = ("query($u:String!){matchedUser(username:$u){username "
+                  "profile{realName userAvatar countryName company school "
+                  "aboutMe} githubUrl twitterUrl linkedinUrl}}")
+
+
+def parse_leetcode(data: Any) -> dict:
+    """LeetCode GraphQL profile: real name, country, company, school, links."""
+    if not isinstance(data, dict):
+        return {}
+    user = (data.get("data") or {}).get("matchedUser")
+    if not isinstance(user, dict) or not user.get("username"):
+        return {}
+    profile = user.get("profile") if isinstance(user.get("profile"), dict) else {}
+    return {
+        "username": str(user.get("username") or ""),
+        "name": str(profile.get("realName") or ""),
+        "location": str(profile.get("countryName") or ""),
+        "organization": str(profile.get("company") or ""),
+        "school": str(profile.get("school") or ""),
+        "bio": str(profile.get("aboutMe") or ""),
+        "github": str(user.get("githubUrl") or ""),
+        "twitter": str(user.get("twitterUrl") or ""),
+        "linkedin": str(user.get("linkedinUrl") or ""),
+        "avatar": str(profile.get("userAvatar") or ""),
+    }
+
+
+async def leetcode_full(session, username, stream, limiter=None):
+    data = await _post_json(
+        session, "https://leetcode.com/graphql",
+        {"query": LEETCODE_QUERY, "variables": {"u": username}},
+        headers=dict(HEADERS, Referer="https://leetcode.com/",
+                     Origin="https://leetcode.com"),
+        limiter=limiter, timeout=20)
+    info = parse_leetcode(data)
+    if not info:
+        return []
+    parts = [f"{label}={value[:60]}" for label, value in
+             (("name", info["name"]), ("country", info["location"]),
+              ("company", info["organization"]), ("school", info["school"]))
+             if value]
+    if info["bio"]:
+        parts.append(f"about={info['bio'][:60]}")
+    extra = {"name": info["name"] or None,
+             "location": info["location"] or None,
+             "organization": info["organization"] or None,
+             "bio": info["bio"],
+             "links": _social_links_from(info)}
+    if info["avatar"]:
+        extra["avatar"] = info["avatar"]
+    hit = Hit("leetcode", "profile:code", info["username"],
+              detail="  ".join(parts) or "profile",
+              url=f"https://leetcode.com/{info['username']}/", confidence=90,
+              extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+def parse_huggingface(data: Any) -> dict:
+    """Hugging Face user overview: full name, orgs and model counts."""
+    if not isinstance(data, dict) or not data.get("user"):
+        return {}
+    orgs = [str(row.get("name")) for row in data.get("orgs") or []
+            if isinstance(row, dict) and row.get("name")]
+    return {
+        "username": str(data.get("user") or ""),
+        "name": str(data.get("fullname") or ""),
+        "orgs": orgs, "models": data.get("numModels"),
+        "datasets": data.get("numDatasets"), "spaces": data.get("numSpaces"),
+        "followers": data.get("numFollowers"),
+        "joined": str(data.get("createdAt") or "")[:10],
+        "avatar": str(data.get("avatarUrl") or ""),
+    }
+
+
+async def huggingface_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session,
+        f"https://huggingface.co/api/users/{quote(username, safe='')}/overview",
+        limiter=limiter, timeout=15)
+    info = parse_huggingface(data)
+    if not info:
+        return []
+    parts = []
+    if info["name"]:
+        parts.append(f"name={info['name'][:60]}")
+    if info["orgs"]:
+        parts.append(f"orgs={','.join(info['orgs'][:4])}")
+    for label, key in (("models", "models"), ("datasets", "datasets"),
+                       ("spaces", "spaces")):
+        if info.get(key):
+            parts.append(f"{label}={info[key]}")
+    if info["joined"]:
+        parts.append(f"joined={info['joined']}")
+    extra = {"name": info["name"] or None, "orgs": info["orgs"],
+             "models": info["models"], "datasets": info["datasets"],
+             "spaces": info["spaces"], "joined": info["joined"]}
+    if info["avatar"]:
+        extra["avatar"] = info["avatar"]
+    hit = Hit("huggingface", "profile:code", info["username"],
+              detail="  ".join(parts) or "profile",
+              url=f"https://huggingface.co/{info['username']}", confidence=90,
+              extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+def parse_crates(data: Any) -> dict:
+    """crates.io user: display name, GitHub login and join date."""
+    user = data.get("user") if isinstance(data, dict) else None
+    if not isinstance(user, dict) or not user.get("login"):
+        return {}
+    return {
+        "username": str(user.get("login") or ""),
+        "name": str(user.get("name") or ""),
+        "website": str(user.get("url") or ""),
+        "joined": str(user.get("created_at") or "")[:10],
+        "avatar": str(user.get("avatar") or ""),
+    }
+
+
+async def crates_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session, f"https://crates.io/api/v1/users/{quote(username, safe='')}",
+        limiter=limiter, timeout=15)
+    info = parse_crates(data)
+    if not info:
+        return []
+    parts = []
+    if info["name"]:
+        parts.append(f"name={info['name'][:60]}")
+    if info["website"]:
+        parts.append(f"github={info['website'][:60]}")
+    if info["joined"]:
+        parts.append(f"joined={info['joined']}")
+    extra = {"name": info["name"] or None,
+             "website": info["website"] or None,
+             "joined": info["joined"],
+             "links": _social_links_from(info)}
+    if info["avatar"]:
+        extra["avatar"] = info["avatar"]
+    hit = Hit("crates", "profile:code", info["username"],
+              detail="  ".join(parts) or "profile",
+              url=f"https://crates.io/users/{info['username']}", confidence=90,
+              extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+TWITCH_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
+TWITCH_QUERY = ("query($l:String!){user(login:$l){displayName description "
+                "createdAt followers{totalCount} profileImageURL(width:300)}}")
+
+
+def parse_twitch(data: Any) -> dict:
+    """Twitch public GQL user: display name, bio, followers, join date."""
+    if not isinstance(data, dict):
+        return {}
+    user = (data.get("data") or {}).get("user")
+    if not isinstance(user, dict) or not user.get("displayName"):
+        return {}
+    followers = user.get("followers")
+    return {
+        "username": str(user.get("displayName") or ""),
+        "bio": str(user.get("description") or ""),
+        "followers": (followers or {}).get("totalCount")
+        if isinstance(followers, dict) else None,
+        "joined": str(user.get("createdAt") or "")[:10],
+        "avatar": str(user.get("profileImageURL") or ""),
+    }
+
+
+async def twitch_full(session, username, stream, limiter=None):
+    data = await _post_json(
+        session, "https://gql.twitch.tv/gql",
+        {"query": TWITCH_QUERY, "variables": {"l": username}},
+        headers=dict(HEADERS, **{"Client-ID": TWITCH_CLIENT_ID}),
+        limiter=limiter, timeout=15)
+    info = parse_twitch(data)
+    if not info:
+        return []
+    parts = []
+    if info["followers"]:
+        parts.append(f"followers={info['followers']}")
+    if info["joined"]:
+        parts.append(f"joined={info['joined']}")
+    if info["bio"]:
+        parts.append(f"bio={info['bio'][:70]}")
+    extra = {"bio": info["bio"], "followers": info["followers"],
+             "joined": info["joined"]}
+    if info["avatar"]:
+        extra["avatar"] = info["avatar"]
+    hit = Hit("twitch", "profile:gaming", info["username"],
+              detail="  ".join(parts) or "profile",
+              url=f"https://www.twitch.tv/{username}", confidence=90,
+              extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+def parse_duolingo(data: Any, username: str = "") -> dict:
+    """Duolingo public user: display name, bio, country, streak and courses."""
+    users = data.get("users") if isinstance(data, dict) else None
+    if not isinstance(users, list) or not users:
+        return {}
+    rows = [row for row in users if isinstance(row, dict)]
+    row = next((item for item in rows
+                if str(item.get("username", "")).lower() == username.lower()),
+               None)
+    if row is None and len(rows) == 1:
+        row = rows[0]
+    if not isinstance(row, dict) or not row.get("username"):
+        return {}
+    courses = [str(course.get("learningLanguage"))
+               for course in row.get("courses") or []
+               if isinstance(course, dict) and course.get("learningLanguage")]
+    country = str(row.get("profileCountry") or "")
+    if len(country) <= 1:
+        country = ""
+    return {
+        "username": str(row.get("username") or ""),
+        "name": str(row.get("name") or ""),
+        "bio": str(row.get("bio") or ""), "location": country,
+        "streak": row.get("streak"), "xp": row.get("totalXp"),
+        "courses": courses[:6], "joined": _iso_date(row.get("creationDate")),
+        "avatar": str(row.get("picture") or ""),
+    }
+
+
+async def duolingo_full(session, username, stream, limiter=None):
+    data = await _json_page(
+        session, "https://www.duolingo.com/2017-06-30/users",
+        params={"username": username}, limiter=limiter, timeout=15)
+    info = parse_duolingo(data, username)
+    if not info:
+        return []
+    parts = [f"{label}={value[:60]}" for label, value in
+             (("name", info["name"]), ("country", info["location"]))
+             if value]
+    if info["courses"]:
+        parts.append(f"courses={','.join(info['courses'][:4])}")
+    if info["streak"]:
+        parts.append(f"streak={info['streak']}")
+    if info["xp"]:
+        parts.append(f"xp={info['xp']}")
+    if info["joined"]:
+        parts.append(f"joined={info['joined']}")
+    extra = {"name": info["name"] or None, "bio": info["bio"],
+             "location": info["location"] or None,
+             "streak": info["streak"], "xp": info["xp"],
+             "joined": info["joined"]}
+    if info["avatar"]:
+        extra["avatar"] = info["avatar"]
+    hit = Hit("duolingo", "profile:social", info["username"],
+              detail="  ".join(parts) or "profile",
+              url=f"https://www.duolingo.com/profile/{info['username']}",
+              confidence=88, extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+THREADS_TITLE_RE = re.compile(r"^(.+?)\s*\(@([A-Za-z0-9._]+)\)")
+
+
+def parse_threads(body: str, username: str = "") -> dict:
+    """Threads page meta: display name, followers, thread count and bio."""
+    signals = parse_signals(body)
+    title = signals.meta.get("og:title") or signals.title
+    match = THREADS_TITLE_RE.match(title.strip())
+    if not match:
+        return {}
+    name, handle = match.group(1).strip(), match.group(2)
+    if username and handle.lower() != username.lower():
+        return {}
+    desc = signals.meta.get("og:description") or ""
+    followers = ""
+    count = re.search(r"([\d.,]+[KMB]?)\s+Followers", desc, re.I)
+    if count:
+        followers = count.group(1)
+    parts = [part.strip() for part in desc.split("\u2022")]
+    bio = " \u2022 ".join(parts[2:]).strip() if len(parts) >= 3 else ""
+    bio = re.sub(r"\s*See the latest conversations.*$", "", bio).strip()
+    return {"username": handle, "name": name, "bio": bio,
+            "followers": followers}
+
+
+async def threads_full(session, username, stream, limiter=None):
+    page = await fetch_page(
+        session, "GET", f"https://www.threads.net/@{quote(username, safe='')}",
+        limiter=limiter, timeout=15)
+    if page.error or page.status != 200:
+        return []
+    info = parse_threads(page.body, username)
+    if not info:
+        return []
+    parts = []
+    if info["followers"]:
+        parts.append(f"followers={info['followers']}")
+    if info["bio"]:
+        parts.append(f"bio={info['bio'][:70]}")
+    hit = Hit("threads", "profile:social", info["name"],
+              detail="  ".join(parts) or "profile",
+              url=f"https://www.threads.net/@{info['username']}",
+              confidence=90,
+              extra={"name": info["name"], "bio": info["bio"],
+                     "followers": info["followers"]})
+    await stream.emit(hit)
+    return [hit]
+
+
+def parse_soundcloud(body: str) -> dict:
+    """SoundCloud page: display name and any contact email in the bio."""
+    signals = parse_signals(body)
+    title = (signals.meta.get("og:title") or signals.title).strip()
+    if not title or title.lower() == "soundcloud":
+        return {}
+    desc = signals.meta.get("og:description") or ""
+    text = " ".join((desc, signals.visible[:4000]))
+    emails = extract_emails(text)[:3]
+    return {"name": title, "bio": desc[:240], "emails": emails}
+
+
+async def soundcloud_full(session, username, stream, limiter=None):
+    page = await fetch_page(
+        session, "GET", f"https://soundcloud.com/{quote(username, safe='')}",
+        limiter=limiter, timeout=15)
+    if page.error or page.status != 200:
+        return []
+    info = parse_soundcloud(page.body)
+    if not info:
+        return []
+    parts = []
+    if info["emails"]:
+        parts.append("email=" + ", ".join(info["emails"][:2]))
+    if info["bio"]:
+        parts.append(f"bio={info['bio'][:60]}")
+    hit = Hit("soundcloud", "profile:social", info["name"],
+              detail="  ".join(parts) or "profile",
+              url=f"https://soundcloud.com/{username}", confidence=88,
+              extra={"name": info["name"], "bio": info["bio"],
+                     "emails": info["emails"]})
+    await stream.emit(hit)
+    return [hit]
+
+
+def parse_snapchat(body: str) -> dict:
+    """Snapchat public page: the display name the owner set."""
+    signals = parse_signals(body)
+    title = (signals.meta.get("og:title") or signals.title).strip()
+    match = re.match(r"^(.+?)\s+on Snapchat$", title, re.I)
+    if not match:
+        return {}
+    name = match.group(1).strip()
+    if not name or name.lower() in ("snapchat", "someone"):
+        return {}
+    return {"name": name,
+            "bio": (signals.meta.get("og:description") or "")[:240]}
+
+
+async def snapchat_full(session, username, stream, limiter=None):
+    page = await fetch_page(
+        session, "GET",
+        f"https://www.snapchat.com/add/{quote(username, safe='')}",
+        limiter=limiter, timeout=15)
+    if page.error or page.status != 200:
+        return []
+    info = parse_snapchat(page.body)
+    if not info:
+        return []
+    hit = Hit("snapchat", "profile:social", info["name"],
+              detail="public display name",
+              url=f"https://www.snapchat.com/add/{username}", confidence=86,
+              extra={"name": info["name"], "bio": info["bio"]})
+    await stream.emit(hit)
+    return [hit]
+
+
+def _pgp_packet_body(raw: bytes) -> Tuple[int, bytes]:
+    """Tag and body of the first OpenPGP packet, or (0, b'')."""
+    if len(raw) < 2 or not raw[0] & 0x80:
+        return 0, b""
+    tag = raw[0]
+    if tag & 0x40:
+        tag_id = tag & 0x3f
+        first = raw[1]
+        pos = 2
+        if first < 192:
+            length = first
+        elif first < 224:
+            if len(raw) < 3:
+                return 0, b""
+            length = ((first - 192) << 8) + raw[2] + 192
+            pos = 3
+        elif first == 255:
+            if len(raw) < 6:
+                return 0, b""
+            length = int.from_bytes(raw[2:6], "big")
+            pos = 6
+        else:
+            return 0, b""
+    else:
+        tag_id = (tag >> 2) & 0x0f
+        length_type = tag & 3
+        if length_type == 0:
+            length, pos = raw[1], 2
+        elif length_type == 1:
+            if len(raw) < 3:
+                return 0, b""
+            length, pos = int.from_bytes(raw[1:3], "big"), 3
+        elif length_type == 2:
+            if len(raw) < 5:
+                return 0, b""
+            length, pos = int.from_bytes(raw[1:5], "big"), 5
+        else:
+            return 0, b""
+    return tag_id, raw[pos:pos + length]
+
+
+def pgp_fingerprint(armor: str) -> str:
+    """SHA-1 fingerprint of a v4 public key block, uppercase hex."""
+    text = str(armor or "")
+    start = text.find("-----BEGIN PGP PUBLIC KEY BLOCK-----")
+    end = text.find("-----END PGP PUBLIC KEY BLOCK-----")
+    if start < 0 or end <= start:
+        return ""
+    lines = text[start:end].splitlines()
+    index = 1
+    while index < len(lines) and lines[index].strip():
+        index += 1
+    payload = "".join(line.strip() for line in lines[index:] if line.strip())
+    if not payload:
+        return ""
+    try:
+        raw = base64.b64decode(payload, validate=False)
+    except Exception:
+        return ""
+    tag, body = _pgp_packet_body(raw)
+    if tag != 6 or len(body) < 6 or body[0] != 4:
+        return ""
+    digest = hashlib.sha1(b"\x99" + len(body).to_bytes(2, "big")
+                          + body).hexdigest().upper()
+    return digest
+
+
+async def openpgp_check(session, email, stream, limiter=None):
+    """keys.openpgp.org publishes only keys whose email the owner verified."""
+    if not EMAIL_RE.fullmatch(email):
+        return []
+    page = await fetch_page(
+        session, "GET",
+        "https://keys.openpgp.org/vks/v1/by-email/"
+        + quote(email, safe="@"),
+        headers=dict(HEADERS, Accept="application/pgp-keys"),
+        limiter=limiter, timeout=15)
+    if page.error or page.status != 200:
+        return []
+    if "BEGIN PGP PUBLIC KEY BLOCK" not in page.body:
+        return []
+    fingerprint = pgp_fingerprint(page.body)
+    detail = "email verified by a published PGP key"
+    if fingerprint:
+        detail += f"  fingerprint={fingerprint}"
+    hit = Hit("openpgp", "contact", email, detail=detail,
+              url="https://keys.openpgp.org/search?q=" + quote(email),
+              confidence=90,
+              extra={"email": email, "verified_email": email,
+                     "fingerprint": fingerprint})
     await stream.emit(hit)
     return [hit]
 
@@ -5654,14 +6289,42 @@ async def ip_full(session, ip, stream, limiter=None):
             data = json.loads(page.body)
         except Exception:
             data = None
-        if isinstance(data, dict) and (data.get("ports") or data.get("vulns")):
+        if isinstance(data, dict) and (data.get("ports") or data.get("vulns")
+                                       or data.get("hostnames")
+                                       or data.get("tags")):
             hit = Hit("shodan", "ip", ip,
                       detail=f"ports={data.get('ports', [])}  "
+                             f"hostnames={data.get('hostnames', [])[:3]}  "
+                             f"tags={data.get('tags', [])}  "
                              f"vulns={data.get('vulns', [])}",
                       confidence=85,
                       extra={"ports": data.get("ports"),
                              "vulns": data.get("vulns"),
-                             "hostnames": data.get("hostnames")})
+                             "hostnames": data.get("hostnames"),
+                             "tags": data.get("tags")})
+            await stream.emit(hit)
+            hits.append(hit)
+
+    page = await fetch_page(
+        session, "GET",
+        f"https://api.greynoise.io/v3/community/{quote(ip, safe='')}",
+        limiter=limiter, timeout=10)
+    if page.status == 200:
+        try:
+            data = json.loads(page.body)
+        except Exception:
+            data = None
+        # A 404 means GreyNoise never saw the host scan the internet.
+        if isinstance(data, dict) and data.get("ip"):
+            detail = (f"classification={data.get('classification') or 'unknown'}"
+                      f"  noise={data.get('noise')}  riot={data.get('riot')}")
+            if data.get("name"):
+                detail += f"  name={data['name']}"
+            hit = Hit("greynoise", "ip", ip, detail=detail, confidence=85,
+                      extra={"classification": data.get("classification"),
+                             "noise": data.get("noise"),
+                             "riot": data.get("riot"),
+                             "last_seen": data.get("last_seen")})
             await stream.emit(hit)
             hits.append(hit)
     ptr_hits = await reverse_dns(session, ip, stream, limiter)
@@ -5866,6 +6529,8 @@ TRACE_PLATFORM_HOSTS = {
     "chess.com", "pypi.org", "npmjs.com", "npmjs.org", "hub.docker.com",
     "ycombinator.com", "hn.algolia.com", "urlscan.io", "xposedornot.com",
     "emailrep.io", "hackerone.com", "bugcrowd.com", "spotify.link",
+    "dev.to", "codeforces.com", "leetcode.com", "huggingface.co",
+    "crates.io", "duolingo.com", "soundcloud.com", "snapchat.com",
 }
 TRACE_SKIP_NAMES = {"profile", "user", "users", "search", "login",
                     "signin", "signup", "settings", "about", "home",
@@ -7661,6 +8326,9 @@ IDENTITY_WEIGHTS = {
     "gravatar": 3, "emailrep": 3, "telegram": 2, "bluesky": 1,
     "hackernews": 1, "stackoverflow": 1, "roblox": 1, "roblox-pivot": 1,
     "lichess": 1, "reddit": 1, "pypi": 1, "npm": 1, "discord": 2,
+    "devto": 3, "codeforces": 3, "leetcode": 3, "huggingface": 3,
+    "crates": 2, "twitch": 2, "duolingo": 2, "threads": 2,
+    "soundcloud": 3, "snapchat": 3, "openpgp": 3,
 }
 IDENTITY_PRIORITY = {
     "security-txt": 3, "telegram-site": 3, "urlscan": 2, "kick": 3,
@@ -7674,6 +8342,9 @@ IDENTITY_PRIORITY = {
     "roblox-pivot": 1, "telegram": 2, "telegram-search": 3,
     "reddit": 1, "hackernews": 1,
     "stackoverflow": 1, "lichess": 1, "npm": 1, "pypi": 1, "bluesky": 1,
+    "devto": 4, "codeforces": 3, "leetcode": 3, "huggingface": 3,
+    "crates": 2, "twitch": 2, "duolingo": 2, "threads": 3,
+    "soundcloud": 3, "snapchat": 2, "openpgp": 4,
 }
 IDENTITY_SKIP = {"unknown", "none", "null", "n/a", "na", "private",
                  "hidden", "not set", "unnamed organization", "profile",
@@ -7927,6 +8598,16 @@ async def identity_pass(session, username, stream, limiter=None):
         keybase_proofs(session, username, stream),
         steam_vanity(session, username, stream, limiter),
         chesscom_full(session, username, stream, limiter),
+        devto_full(session, username, stream, limiter),
+        codeforces_full(session, username, stream, limiter),
+        leetcode_full(session, username, stream, limiter),
+        huggingface_full(session, username, stream, limiter),
+        crates_full(session, username, stream, limiter),
+        twitch_full(session, username, stream, limiter),
+        duolingo_full(session, username, stream, limiter),
+        threads_full(session, username, stream, limiter),
+        soundcloud_full(session, username, stream, limiter),
+        snapchat_full(session, username, stream, limiter),
         codeberg_full(session, username, stream, limiter),
         gitlab_full(session, username, stream, limiter),
         dockerhub_full(session, username, stream, limiter),
@@ -7956,6 +8637,7 @@ async def identity_pass_email(session, email, stream, limiter=None):
         mail_exchanger_ips(session, email, stream, limiter),
         github_email_search(session, email, stream, limiter),
         emailrep_check(session, email, stream, limiter),
+        openpgp_check(session, email, stream, limiter),
         xposedornot(session, email, stream),
         leakcheck(session, email, stream),
         hudson_rock(session, email, stream),
@@ -8436,6 +9118,36 @@ TOOLKIT: Dict[str, dict] = {
                 "func": lambda s, t, st, l: lichess_full(s, t, st, l)},
     "chesscom": {"kinds": ("username",), "help": "Chess.com profile",
                  "func": lambda s, t, st, l: chesscom_full(s, t, st, l)},
+    "devto": {"kinds": ("username",),
+              "help": "name, location, blog, GitHub, X",
+              "func": lambda s, t, st, l: devto_full(s, t, st, l)},
+    "codeforces": {"kinds": ("username",),
+                   "help": "real name, city, country, rating",
+                   "func": lambda s, t, st, l: codeforces_full(s, t, st, l)},
+    "leetcode": {"kinds": ("username",),
+                 "help": "real name, country, company, school",
+                 "func": lambda s, t, st, l: leetcode_full(s, t, st, l)},
+    "huggingface": {"kinds": ("username",),
+                    "help": "full name, orgs, models, datasets",
+                    "func": lambda s, t, st, l: huggingface_full(s, t, st, l)},
+    "crates": {"kinds": ("username",), "help": "name and GitHub link",
+               "func": lambda s, t, st, l: crates_full(s, t, st, l)},
+    "twitch": {"kinds": ("username",), "help": "name, bio, followers, joined",
+               "func": lambda s, t, st, l: twitch_full(s, t, st, l)},
+    "duolingo": {"kinds": ("username",),
+                 "help": "name, country, streak and courses",
+                 "func": lambda s, t, st, l: duolingo_full(s, t, st, l)},
+    "threads": {"kinds": ("username",),
+                "help": "name, followers and bio",
+                "func": lambda s, t, st, l: threads_full(s, t, st, l)},
+    "soundcloud": {"kinds": ("username",),
+                   "help": "name, bio and contact email",
+                   "func": lambda s, t, st, l: soundcloud_full(s, t, st, l)},
+    "snapchat": {"kinds": ("username",), "help": "public display name",
+                 "func": lambda s, t, st, l: snapchat_full(s, t, st, l)},
+    "openpgp": {"kinds": ("email",),
+                "help": "verified email in a published PGP key",
+                "func": lambda s, t, st, l: openpgp_check(s, t, st, l)},
     "steam": {"kinds": ("username",), "help": "Steam vanity and id64",
               "func": lambda s, t, st, l: steam_vanity(s, t, st, l)},
     "roblox": {"kinds": ("username",), "help": "Roblox user id and profile",

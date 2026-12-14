@@ -15,7 +15,7 @@ next: username -> Telegram -> email -> mail domain -> IP.
 
 - 143 bundled sites, fast first run.
 - 4,869 unique sites with `--full` (4,579 without WhatsMyName).
-- 47 single-run modules with `--tool`.
+- 59 single-run modules with `--tool`.
 - 8 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
@@ -291,7 +291,9 @@ Modules: `identity`, `leaks`, `hibp`, `github`, `gitlab`, `codeberg`,
 `xposedornot`, `leakcheck`, `hudsonrock`, `mx`, `dns`, `rdap`, `crtsh`,
 `ip`, `dnsbl`, `ptr`, `phone`, `wallet`, `url`, `spotify`, `tiktok`,
 `dmarc`, `trace`, `headers`, `securitytxt`, `urlscan`, `mentions`, `kick`,
-`minecraft`. The menu has the same list under `t`.
+`minecraft`, `devto`, `codeforces`, `leetcode`, `huggingface`, `crates`,
+`twitch`, `duolingo`, `threads`, `soundcloud`, `snapchat`, `openpgp`.
+The menu has the same list under `t`.
 
 ## Trace: one clue into the next
 
@@ -426,6 +428,32 @@ Sources and what they give:
 A handle can belong to more than one person. Username leak hits are marked
 `same handle, not proof` and their confidence is capped at 65. An email
 address is a much stronger key than a handle.
+
+## What the public-source pass adds
+
+Eleven read-only modules, all without an API key or an account:
+
+- **Real names from developer sites.** `devto`, `codeforces`, `leetcode`,
+  `huggingface` and `crates` return the name, city, country, company and
+  school that the owner published. `tourist` on Codeforces returned
+  `Gennady Korotkevich · Gomel, Belarus · ITMO University`.
+- **Social display names.** `threads`, `soundcloud` and `snapchat` read the
+  page metadata. SoundCloud often shows a booking email in the bio.
+  `twitch` reads the public web GraphQL and returns the bio, followers and
+  join date.
+- **Duolingo.** `duolingo` returns the first name, country, streak and the
+  courses. It is a weak identity source, and the card marks it as one.
+- **PGP proof.** `openpgp` checks `keys.openpgp.org` for an email. That
+  server publishes a key only after the owner confirms the address, so a
+  hit is strong evidence. The module also prints the v4 fingerprint.
+- **GreyNoise and Shodan.** `ip` now adds the GreyNoise classification
+  (benign, malicious, scanner), and the Shodan InternetDB hit also reports
+  hostnames and tags.
+- **Identity card.** The new sources feed the same card, weights and pivot
+  rules. `--tool identity` runs them together.
+
+The limits stay the same: no private data, no login, no paid index. A
+profile name is still a claim that the owner typed, not proof of a person.
 
 ## What v43 adds
 
