@@ -142,21 +142,24 @@ python3 Tdox.py --list-tools
 | type | input | what you get |
 | --- | --- | --- |
 | username | `alice` | grid hits, identity card, pivots, clusters |
-| email | `me@example.com` | MX, Gravatar, breach sources, exposed data classes, reputation |
+| email | `me@example.com` | MX, mail server IPs, Gravatar, GitHub login, breach sources, same name on other sites |
 | discord_id | 17-20 digits | profile, connections, risk score, leaks, same name on other sites |
-| phone | `+14155550100` | validity, country, carrier, line type, timezones |
-| ip | `8.8.8.8` | geo, ISP, ASN, ports, vulns, PTR, Spamhaus and SpamCop |
-| domain | `example.com` | DNS, RDAP, certificates, first archive snapshot |
-| wallet | BTC or ETH address | balance, transaction count, contracts, ENS |
+| phone | `+14155550100` | validity, country, carrier, line type, timezones, LeakCheck records |
+| ip | `8.8.8.8` | geo, ISP, ASN, ports, vulns, PTR plus the PTR domain DNS, Spamhaus and SpamCop |
+| domain | `example.com` | DNS, RDAP, certificates, security.txt, urlscan, first archive snapshot |
+| wallet | BTC or ETH address | balance, transaction count, contracts, ENS, counterpart addresses |
 | url | `https://...` | title, metadata, contacts, robots and sitemap |
 
-Phone checks are offline. With `phonenumbers` installed you get carrier,
+Phone parsing is offline. With `phonenumbers` installed you get carrier,
 line type and timezone. Without it you still get the E.164 form, a validity
 check and the country for common dialling codes. Use `--phone-region XX` for
-a local number.
+a local number. The digits then go to the free LeakCheck public API, so a
+number that appears in a public breach source shows the record count and the
+source names. Those hits say `same number, not proof`.
 
-Wallet checks read public chain data from mempool.space and Blockscout. They
-report the address balance and volume only. They never claim who owns it.
+Wallet checks read public chain data from mempool.space, Blockscout and
+Ethplorer. They report the balance, the volume and the newest counterpart
+addresses. They never claim who owns it.
 
 ## False hits: how they are stopped
 
@@ -747,7 +750,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-249 tests cover signal parsing, verification, bot walls, catch-all probes,
+265 tests cover signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
@@ -759,5 +762,6 @@ LeakCheck and XposedOrNot parsing, Spamhaus codes, exposure summaries,
 the Telegram page parser, trace candidates, lead marks, chain paths, the
 trace depth flags, the security.txt parser, urlscan parsing, Keybase
 proofs, hub page links, the Telegram site follow, the Kick and Minecraft
-parsers, the Discord name pivot, the connection URLs, the next-step hints
-and both shell scripts.
+parsers, the Discord name pivot, the connection URLs, the PTR record, the
+email local-part pivot, the phone leak lookup, the wallet counterparts, the
+next-step hints and both shell scripts.

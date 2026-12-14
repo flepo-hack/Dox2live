@@ -1267,6 +1267,34 @@ def extract_emails(text: str) -> List[str]:
     return out
 
 
+EMAIL_GENERIC_LOCAL = {
+    "info", "admin", "administrator", "support", "contact", "sales",
+    "security", "team", "hello", "office", "jobs", "careers", "privacy",
+    "abuse", "postmaster", "noreply", "no-reply", "donotreply", "webmaster",
+    "billing", "press", "marketing", "dev", "developer", "mail", "me",
+    "github", "git", "root", "hostmaster", "help", "feedback", "service",
+    "enquiries", "inquiries", "legal", "newsletter", "notifications",
+    "ops", "it", "hr", "finance", "accounts", "orders", "shop", "store",
+    "media", "social", "events", "research", "recruiting", "payments",
+}
+
+
+def email_local_handles(email: str) -> List[str]:
+    """The name before @ when it can stand as a handle on other sites."""
+    local = str(email or "").strip().lower().split("@")[0]
+    local = local.split("+")[0]
+    if not local or local in EMAIL_GENERIC_LOCAL:
+        return []
+    out: List[str] = []
+    for candidate in (local, local.replace(".", ""),
+                      local.replace(".", "_")):
+        if len(candidate) < 3 or candidate in out:
+            continue
+        if USERNAME_RE.fullmatch(candidate):
+            out.append(candidate)
+    return out[:2]
+
+
 def extract_ips(text: str) -> List[str]:
     out: List[str] = []
     for match in IPV4_RE.finditer(text or ""):
@@ -4920,8 +4948,8 @@ async def avatar_correlation(session, hits, stream, limiter=None):
 
 
 def parse_dns(data: dict) -> Dict[str, List[str]]:
-    names = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 15: "MX", 16: "TXT",
-             28: "AAAA"}
+    names = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX",
+             16: "TXT", 28: "AAAA"}
     out: Dict[str, List[str]] = {}
     if not isinstance(data, dict):
         return out
@@ -5636,7 +5664,12 @@ async def ip_full(session, ip, stream, limiter=None):
                              "hostnames": data.get("hostnames")})
             await stream.emit(hit)
             hits.append(hit)
-    hits.extend(await reverse_dns(session, ip, stream, limiter))
+    ptr_hits = await reverse_dns(session, ip, stream, limiter)
+    hits.extend(ptr_hits)
+    if ptr_hits:
+        host = str(((ptr_hits[0].extra or {}).get("ptr") or [""])[0])
+        if host and DOMAIN_RE.fullmatch(host) and not host.endswith(".arpa"):
+            hits.extend(await dns_full(session, host, stream, limiter))
     hits.extend(await dnsbl_check(session, ip, stream, limiter))
     return hits
 
@@ -5923,6 +5956,8 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
                 _trace_key("domain", domain),
                 {"value": domain, "via": "email",
                  "lead": bool(email.get("lead"))})
+        for handle in email_local_handles(email["value"]):
+            put("username", handle, f"{email['via']} local", True)
     return {kind: list(values.values()) for kind, values in found.items()}
 
 
@@ -6113,6 +6148,51 @@ async def phone_full(session, phone, stream, limiter=None):
               extra={**info, "engine": ("phonenumbers" if phonenumbers
                                         else "builtin")})
     await stream.emit(hit)
+    hits = [hit]
+    digits = re.sub(r"\D", "", info["e164"] or phone)
+    if digits and not CFG.offline:
+        for leak in await leakcheck(session, digits, stream):
+            leak.confidence = min(leak.confidence, 65)
+            leak.extra["same_number"] = True
+            leak.extra["term"] = digits
+            if "same number, not proof" not in leak.detail:
+                leak.detail = (leak.detail +
+                               "  same number, not proof").strip()
+            hits.append(leak)
+    return hits
+
+
+async def bitcoin_peers(session, address, stream, limiter=None):
+    """The addresses on the other side of the newest transactions."""
+    txs = await _json_page(
+        session,
+        f"https://mempool.space/api/address/{quote(address, safe='')}/txs",
+        limiter=limiter, timeout=25)
+    if not isinstance(txs, list) or not txs:
+        return []
+    counts: Dict[str, int] = {}
+    for tx in txs[:25]:
+        if not isinstance(tx, dict):
+            continue
+        for out in tx.get("vout") or []:
+            peer = str((out or {}).get("scriptpubkey_address") or "").strip()
+            if not peer or peer == address:
+                continue
+            counts[peer] = counts.get(peer, 0) + 1
+    if not counts:
+        return []
+    peers = sorted(counts.items(), key=lambda row: (-row[1], row[0]))[:5]
+    hit = Hit("bitcoin-peer", "wallet",
+              f"{len(peers)} counterpart addresses",
+              detail="  ".join(f"{peer[:12]}… x{count}"
+                                for peer, count in peers),
+              url=f"https://mempool.space/address/{address}",
+              confidence=85,
+              extra={"peers": [peer for peer, _count in peers],
+                     "counts": dict(peers),
+                     "links": [f"https://mempool.space/address/{peer}"
+                               for peer, _count in peers]})
+    await stream.emit(hit)
     return [hit]
 
 
@@ -6135,6 +6215,45 @@ async def _btc_address(session, address, stream, limiter=None):
               confidence=92,
               extra={"chain": "btc", "balance": balance, "tx_count": txs,
                      "funded_sat": funded, "spent_sat": spent})
+    await stream.emit(hit)
+    hits = [hit]
+    hits.extend(await bitcoin_peers(session, address, stream, limiter))
+    return hits
+
+
+async def ethereum_peers(session, address, stream, limiter=None):
+    """The addresses on the other side of the newest ETH operations."""
+    data = await _json_page(
+        session,
+        "https://api.ethplorer.io/getAddressHistory/"
+        f"{quote(address, safe='')}",
+        params={"apiKey": "freekey", "limit": 25},
+        limiter=limiter, timeout=25)
+    items = data.get("operations") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not items:
+        return []
+    counts: Dict[str, int] = {}
+    for tx in items[:25]:
+        if not isinstance(tx, dict):
+            continue
+        for key in ("from", "to"):
+            peer = str(tx.get(key) or "").strip().lower()
+            if not peer or peer == address.lower() or not ETH_RE.fullmatch(peer):
+                continue
+            counts[peer] = counts.get(peer, 0) + 1
+    if not counts:
+        return []
+    peers = sorted(counts.items(), key=lambda row: (-row[1], row[0]))[:5]
+    hit = Hit("ethereum-peer", "wallet",
+              f"{len(peers)} counterpart addresses",
+              detail="  ".join(f"{peer[:10]}… x{count}"
+                                for peer, count in peers),
+              url=f"https://eth.blockscout.com/address/{address}",
+              confidence=85,
+              extra={"peers": [peer for peer, _count in peers],
+                     "counts": dict(peers),
+                     "links": [f"https://eth.blockscout.com/address/{peer}"
+                               for peer, _count in peers]})
     await stream.emit(hit)
     return [hit]
 
@@ -6173,7 +6292,9 @@ async def _eth_address(session, address, stream, limiter=None):
                   detail=detail, url=f"https://eth.blockscout.com/address/{address}",
                   confidence=92, extra=extra)
         await stream.emit(hit)
-        return [hit]
+        hits = [hit]
+        hits.extend(await ethereum_peers(session, address, stream, limiter))
+        return hits
     fallback = await _json_page(
         session,
         f"https://api.ethplorer.io/getAddressInfo/{quote(address, safe='')}",
@@ -6192,7 +6313,9 @@ async def _eth_address(session, address, stream, limiter=None):
               extra={"chain": "eth", "balance": balance, "tx_count": txs,
                      "tokens": tokens})
     await stream.emit(hit)
-    return [hit]
+    hits = [hit]
+    hits.extend(await ethereum_peers(session, address, stream, limiter))
+    return hits
 
 
 async def wallet_full(session, address, stream, limiter=None):
@@ -6873,11 +6996,15 @@ async def minecraft_profile(session, username, stream, limiter=None):
 
 async def reverse_dns(session, ip, stream, limiter=None):
     reverse = ".".join(reversed(ip.split("."))) + ".in-addr.arpa"
-    names = await doh_query(session, reverse, "PTR", limiter)
+    names = [str(name).strip().rstrip(".")
+             for name in await doh_query(session, reverse, "PTR", limiter)
+             if str(name).strip()]
     if not names:
         return []
+    links = [f"https://{name}" for name in names[:3]
+             if DOMAIN_RE.fullmatch(name)]
     hit = Hit("dns", "ptr", ip, detail=f"ptr={', '.join(names[:3])}",
-              confidence=80, extra={"ptr": names})
+              confidence=80, extra={"ptr": names, "links": links})
     await stream.emit(hit)
     return [hit]
 
@@ -7241,6 +7368,8 @@ IDENTITY_WEIGHTS = {
     "keybase": 3, "keybase-proof": 2, "github": 3, "github-gpg": 3,
     "security-txt": 2, "urlscan": 2, "urlscan-ip": 2, "telegram-site": 3,
     "telegram-contact": 2, "hn-mention": 1, "kick": 3, "minecraft": 3,
+    "bitcoin-peer": 2, "ethereum-peer": 2, "email-pivot": 2,
+    "discord-pivot": 2,
     "github-commits": 3, "github-email": 3,
     "steam": 3, "steam-pivot": 3, "codeberg": 2,
     "gitlab": 2, "dockerhub": 2, "chesscom": 2, "spotify": 2,
@@ -7281,6 +7410,8 @@ def extract_phones(text: str) -> List[str]:
     for match in PHONE_RE.finditer(str(text or "")):
         raw = match.group(1).strip()
         # An address is not a number, even when it is written with dots.
+        if re.fullmatch(r"\d+\.\d{4,}", raw.replace(" ", "")):
+            continue
         if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", raw):
             try:
                 ipaddress.ip_address(raw)
@@ -7535,6 +7666,7 @@ async def identity_pass_email(session, email, stream, limiter=None):
     jobs = [
         email_full(session, email, stream, limiter),
         mail_exchanger_ips(session, email, stream, limiter),
+        github_email_search(session, email, stream, limiter),
         emailrep_check(session, email, stream, limiter),
         xposedornot(session, email, stream),
         leakcheck(session, email, stream),
@@ -8000,7 +8132,8 @@ TOOLKIT: Dict[str, dict] = {
                  "func": lambda s, t, st, l: emailrep_check(s, t, st, l)},
     "xposedornot": {"kinds": ("email",), "help": "Breach analytics",
                     "func": lambda s, t, st, l: xposedornot(s, t, st)},
-    "leakcheck": {"kinds": ("email",), "help": "Leakcheck public sources",
+    "leakcheck": {"kinds": ("email", "username", "phone"),
+                  "help": "Leakcheck public sources",
                   "func": lambda s, t, st, l: leakcheck(s, t, st)},
     "hudsonrock": {"kinds": ("email", "username"),
                    "help": "Infostealer exposure",
@@ -8251,15 +8384,42 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                         hudson_rock(session, target, stream),
                         emailrep_check(session, target, stream, limiter),
                         email_full(session, target, stream, limiter),
+                        mail_exchanger_ips(session, target, stream, limiter),
+                        github_email_search(session, target, stream, limiter),
                     ]
                     if CFG.deep:
-                        email_jobs.append(github_email_search(
+                        email_jobs.append(hn_mentions(
                             session, target, stream, limiter))
                     results = await asyncio.gather(
                         *email_jobs, return_exceptions=True)
                     for result in results:
                         if isinstance(result, list):
                             hits.extend(result)
+                    if not CFG.fast:
+                        for name in email_local_handles(target):
+                            stream.phase = f"email-name:{name}"
+                            if not CFG.quiet:
+                                print(f"\n  {c('36', 'email name')} {name}"
+                                      f"  search other sites",
+                                      file=sys.stderr)
+                            name_hits = await username_grid(
+                                session, name, sem, stream, limiter, full,
+                                no_bundle, top or 60, stats, None)
+                            name_hits.extend(await identity_pass(
+                                session, name, stream, limiter))
+                            for hit in name_hits:
+                                hit.extra["via"] = f"email:{name}"
+                            hits.extend(name_hits)
+                            summary = Hit(
+                                "email-pivot", "pivot",
+                                f"searched '{name}' from the email",
+                                detail=f"{len(name_hits)} hit(s)  same local "
+                                       f"part, not proof",
+                                confidence=75,
+                                extra={"username": name,
+                                       "usernames": [name]})
+                            await stream.emit(summary)
+                            hits.append(summary)
 
             elif target_type == "discord_id":
                 if not CFG.offline:
@@ -8613,6 +8773,10 @@ def next_steps(target: str, target_type: str) -> List[str]:
     elif target_type == "ip" and target:
         steps.append(f"reputation:      tdox {target} --tool dnsbl")
         steps.append(f"chain:           tdox {target} --trace --deep")
+    elif target_type == "phone" and target:
+        steps.append(f"number and carrier:  tdox {target} --tool phone")
+        steps.append("carrier and line type come from the offline number "
+                     "parser")
     elif target:
         steps.append(f"chain:           tdox {target} --trace --deep")
     return steps
