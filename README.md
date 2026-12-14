@@ -319,7 +319,8 @@ channel feed. It reads two feed pages by default, up to five with
 removed. When the bio names a website, TDOX opens the site and reads the
 email there; it also reads the bio of a listed contact handle.
 From
-an email it reads Gravatar, EmailRep, LeakCheck, XposedOrNot, Hudson Rock,
+an email it reads Gravatar, EmailRep (with a key), LeakCheck, XposedOrNot,
+Hudson Rock,
 the author of public GitHub commits, the GitHub user search by email and
 the mail domain's DNS and
 SPF/DMARC. From a domain it reads DNS, RDAP, certificate names, the
@@ -449,6 +450,25 @@ Eleven read-only modules, all without an API key or an account:
 - **PGP proof.** `openpgp` checks `keys.openpgp.org` for an email. That
   server publishes a key only after the owner confirms the address, so a
   hit is strong evidence. The module also prints the v4 fingerprint.
+- **PGP names and dates.** The Ubuntu keyserver machine index returns the
+  real name in each UID and the key creation date. `tj@kernel.org`
+  returned `Tejun Heo`, `teheo@suse.de` and `htejun@gmail.com`. Proton's
+  PKS confirms a Proton-hosted address with a key and fingerprint.
+- **ORCID and Duolingo by email.** ORCID search returns the researcher ID
+  and public name. Duolingo's public user endpoint returns the username,
+  first name and country when the address is attached to an account.
+- **SPF sender IPs.** `email_policy` now reads `ip4:` and `ip6:` tokens and
+  follows `include:` up to three levels. `kernel.org` returned
+  `52.25.139.140`, `172.105.4.254` and `172.234.252.31` as authorized
+  senders. These are server addresses, not the person's home address.
+- **Link-hub hop.** A Telegram bio link to Linktree, Beacons, Carrd or a
+  similar hub is followed one step further, so the email behind the hub
+  is found.
+- **Verified fixes.** The User-Agent is a complete Chrome string, a
+  username may start with `_`, the two phone regexes have separate jobs,
+  `fosstodon.org` is spelled right, and profile verification accepts a
+  handle in the subdomain, canonical URL, path or long visible text. An
+  error title still rejects the page.
 - **GreyNoise and Shodan.** `ip` now adds the GreyNoise classification
   (benign, malicious, scanner), and the Shodan InternetDB hit also reports
   hostnames and tags.
@@ -500,8 +520,9 @@ profile name is still a claim that the owner typed, not proof of a person.
   channels whose own text holds the exact email, phone or handle. In
   `--deep`, an older archived snapshot that shows a different display
   name or bio becomes a `telegram-history` hit with its date.
-- **GitHub email search.** A public commit author email resolves back to
-  the GitHub login, so an email can start a chain.
+- **GitHub email search.** The public user index resolves an email to a
+  GitHub login, name, company and location. The old commit search was
+  removed: without a token it could credit a commit to the wrong person.
 - **HTTP header scan.** `--tool headers` reports server, redirects,
   cookie flags and missing security headers.
 
@@ -543,7 +564,8 @@ The card reads these fields from the sources that publish them:
 - **GitLab, Codeberg, Docker Hub, Keybase, Chess.com, Steam**: name,
   location, company, website and signed cross-links.
 - **Mastodon**: display name, bio and profile fields such as location.
-- **Gravatar, EmailRep**: name and linked accounts for an email target.
+- **Gravatar, EmailRep**: name, location and linked accounts for an
+  email target. EmailRep needs `EMAILREP_API_KEY` now.
 - **Telegram**: public name, bio, subscriber or member count, photo, linked
   channel, contact emails in the bio, `mailto:` links, contacts in the public
   feed (two pages by default, five with `--deep`) and archived snapshots.

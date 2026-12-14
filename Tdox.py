@@ -823,7 +823,9 @@ def forget_token_command() -> int:
 # constants
 # --------------------------------------------------------------------------
 
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+      "AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/131.0.0.0 Safari/537.36")
 HEADERS = {
     "User-Agent": UA, "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9",
     "Cookie": "CONSENT=YES+cb; SOCS=CAI",
@@ -831,7 +833,10 @@ HEADERS = {
 
 
 def apply_runtime_headers() -> None:
-    HEADERS["User-Agent"] = CFG.user_agent or UA
+    global UA
+    if CFG.user_agent:
+        UA = CFG.user_agent
+    HEADERS["User-Agent"] = UA
 
 # Legacy timeouts used by the per-service lookups.
 FAST = aiohttp.ClientTimeout(total=10)
@@ -920,7 +925,7 @@ DIAL_CODES = {
 }
 DISCORD_INVITE_RE = re.compile(
     r"discord(?:app)?\.(?:gg|com/invite)/([a-zA-Z0-9-]{2,32})", re.I)
-USERNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62})$")
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,62})$")
 DOMAIN_RE = re.compile(
     r"^(?=.{1,253}$)(?!-)(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}$")
 FILE_TLDS = {
@@ -934,7 +939,7 @@ MAIGRET_URLS = [
     "https://api.github.com/repos/soxoj/maigret/contents/maigret/resources/data.json",
 ]
 MASTODON_INSTANCES = [
-    "mastodon.social", "fosfodon.org", "hachyderm.io", "mstdn.social",
+    "mastodon.social", "fosstodon.org", "hachyderm.io", "mstdn.social",
     "infosec.exchange", "mastodon.online", "techhub.social",
     "mastodon.world", "mas.to", "toot.community",
 ]
@@ -1155,8 +1160,10 @@ def detect_target_type(value: str) -> str:
         return "email"
     if ETH_RE.fullmatch(v) or BTC_RE.fullmatch(v):
         return "wallet"
-    # A bare number only counts as a phone with an explicit plus sign.
-    if v.startswith("+") and PHONE_RE.fullmatch(v):
+    # A bare number needs an explicit plus sign. A national number that
+    # starts with 0 is a phone only when the user set --phone-region.
+    if PHONE_RE.fullmatch(v) and (v.startswith("+") or
+                                  (v.startswith("0") and CFG.phone_region)):
         return "phone"
     try:
         ipaddress.ip_address(v)
@@ -1504,8 +1511,23 @@ def verify_profile(body: str, username: str, target_url: str,
     h1_ok = _name_in(username, signals.h1)
     og_ok = _name_in(username, signals.meta.get("og:title", ""))
     tw_ok = _name_in(username, signals.meta.get("twitter:title", ""))
+    # The handle is also proof when the service puts it in the subdomain
+    # (user.tumblr.com), the canonical URL, the path or a long visible text.
+    # A negative title still wins, so an error page is not accepted.
+    negative = _contains_any(identity_low, NEG_TITLE)
+    final_host = _host_key(final.netloc)
+    subdomain_ok = bool(username) and not negative \
+        and final_host == _host_key(target.netloc) \
+        and final_host.startswith(username.lower() + ".")
+    canonical_ok = not negative and _name_in(
+        username, signals.meta.get("canonical", ""))
+    path_ok = not negative and _name_in(username, final.path) \
+        and len(signals.visible) >= 200
+    text_ok = not negative and len(signals.visible) >= 400 \
+        and _name_in(username, signals.visible[:4000])
 
-    if not (title_ok or h1_ok or og_ok or tw_ok):
+    if not (title_ok or h1_ok or og_ok or tw_ok or subdomain_ok
+            or canonical_ok or path_ok or text_ok):
         if not identity_low and len(signals.visible) < 200:
             return False, "no-identity", 0
         return False, "no-identity-signal", 0
@@ -1519,7 +1541,8 @@ def verify_profile(body: str, username: str, target_url: str,
     if tw_ok and _contains_any(signals.meta.get("twitter:title", ""), NEG_TITLE):
         tw_ok = False
 
-    if not (title_ok or h1_ok or og_ok or tw_ok):
+    if not (title_ok or h1_ok or og_ok or tw_ok or subdomain_ok
+            or canonical_ok or path_ok or text_ok):
         return False, "negative-title", 0
 
     if len(signals.visible) < 600 and _contains_any(signals.visible, SOFT_404_WEAK):
@@ -1532,6 +1555,12 @@ def verify_profile(body: str, username: str, target_url: str,
     confidence += 6 if tw_ok else 0
     if _name_in(username, target.path):
         confidence += 6
+    if subdomain_ok or canonical_ok:
+        confidence += 10
+    elif path_ok:
+        confidence += 5
+    if text_ok:
+        confidence += 4
     description = signals.meta.get("description", "") + " " + \
         signals.meta.get("og:description", "")
     if _name_in(username, signals.visible) or _name_in(username, description):
@@ -1666,7 +1695,7 @@ ameblo|https://ameblo.jp/{u}/|blog
 livedoor|https://{u}.blog.jp|blog
 gist|https://gist.github.com/{u}|code
 pastebin|https://pastebin.com/u/{u}|other
-fosfodon|https://fosfodon.org/@{u}|social
+fosstodon|https://fosstodon.org/@{u}|social
 hachyderm|https://hachyderm.io/@{u}|social
 mstdn|https://mstdn.social/@{u}|social
 infosec|https://infosec.exchange/@{u}|social
@@ -5652,8 +5681,70 @@ def parse_dmarc(record: str) -> dict:
     return out
 
 
+def parse_spf_ips(record: str) -> List[str]:
+    """Authorized sender addresses inside one SPF record."""
+    out: List[str] = []
+    for token in str(record or "").split():
+        low = token.lower()
+        if not low.startswith(("ip4:", "ip6:")):
+            continue
+        candidate = token.split(":", 1)[1].split("/", 1)[0].strip()
+        try:
+            ip = ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        if ip.is_global and str(ip) not in out:
+            out.append(str(ip))
+    return out
+
+
+def spf_includes(record: str) -> List[str]:
+    """Domains that one SPF record includes or redirects to."""
+    out: List[str] = []
+    for token in str(record or "").split():
+        low = token.lower()
+        if low.startswith("include:"):
+            value = token.split(":", 1)[1]
+        elif low.startswith("redirect="):
+            value = token.split("=", 1)[1]
+        else:
+            continue
+        value = value.strip().rstrip(".").lower()
+        # SPF include hosts often start with an underscore (_spf.google.com).
+        if value and re.fullmatch(
+                r"(?=.{1,253}$)(?!-)[A-Za-z0-9_-]{1,63}"
+                r"(?:\.[A-Za-z0-9_-]{1,63})+", value) and value not in out:
+            out.append(value)
+    return out
+
+
+async def collect_spf_ips(session, record: str, limiter=None, depth: int = 0,
+                          seen: Optional[set] = None) -> List[str]:
+    """Follow include: up to 3 levels and collect the real sender IPs."""
+    ips = parse_spf_ips(record)
+    seen = seen if seen is not None else set()
+    if depth >= 3:
+        return ips[:8]
+    for host in spf_includes(record)[:4]:
+        if host in seen:
+            continue
+        seen.add(host)
+        for raw in await doh_query(session, host, "TXT", limiter):
+            text = str(raw).strip().strip('"')
+            if "v=spf1" not in text.lower():
+                continue
+            for ip in await collect_spf_ips(session, text, limiter,
+                                            depth + 1, seen):
+                if ip not in ips:
+                    ips.append(ip)
+            break
+        if len(ips) >= 8:
+            break
+    return ips[:8]
+
+
 async def email_policy(session, domain, stream, limiter=None):
-    """SPF and DMARC records: the domain's mail anti-spoof policy."""
+    """SPF and DMARC records: policy, includes and authorized sender IPs."""
     txt, dmarc = await asyncio.gather(
         doh_query(session, domain, "TXT", limiter),
         doh_query(session, f"_dmarc.{domain}", "TXT", limiter))
@@ -5676,13 +5767,25 @@ async def email_policy(session, domain, stream, limiter=None):
             parts.append("rua=yes")
     if spf:
         parts.append(f"spf={spf_all or 'present'}")
+    spf_ips = await collect_spf_ips(session, spf, limiter) if spf else []
+    if spf_ips:
+        parts.append("ips=" + ", ".join(spf_ips[:3]))
     hit = Hit("email-policy", "domain", domain,
-              detail="  ".join(parts), confidence=80,
+              detail="  ".join(parts), confidence=82,
               extra={"dmarc": record, "policy": policy.get("p"),
                      "rua": policy.get("rua"), "spf": spf,
-                     "spf_all": spf_all})
+                     "spf_all": spf_all, "A": spf_ips[:6],
+                     "spf_ips": spf_ips[:6]})
     await stream.emit(hit)
-    return [hit]
+    hits = [hit]
+    for ip in spf_ips[:3]:
+        ip_hit = Hit("spf-ip", "ip", ip,
+                     detail=f"authorized sender IP in {domain} SPF",
+                     confidence=85,
+                     extra={"A": [ip], "ip": ip, "domain": domain})
+        await stream.emit(ip_hit)
+        hits.append(ip_hit)
+    return hits
 
 
 def parse_rdap(data: dict) -> dict:
@@ -6013,29 +6116,92 @@ def parse_orcid_name(data: Any) -> str:
     return " ".join(part for part in (given, family) if part)
 
 
+def parse_keyserver_mr(text: str) -> dict:
+    """Names and key dates from the GnuPG machine-readable index."""
+    out = {"uids": [], "names": [], "keyids": [], "created": []}
+    for line in str(text or "").splitlines():
+        fields = line.split(":")
+        if line.startswith("pub:") and len(fields) > 4:
+            keyid = fields[1].upper()[-16:] if len(fields[1]) >= 8 else ""
+            if keyid and keyid not in out["keyids"]:
+                out["keyids"].append(keyid)
+            if fields[4].isdigit():
+                created = _iso_date(fields[4])
+                if created and created not in out["created"]:
+                    out["created"].append(created)
+        elif line.startswith("uid:") and len(fields) > 1:
+            uid = unquote(fields[1]).strip()
+            if uid and uid not in out["uids"]:
+                out["uids"].append(uid)
+            name = uid.split("<", 1)[0].strip().strip('"')
+            if name and name not in out["names"]:
+                out["names"].append(name)
+    return out
+
+
 async def keyserver_email(session, email, stream, limiter=None):
     """Names in keyserver UIDs. These are not verified; openpgp_check is."""
     if not EMAIL_RE.fullmatch(email):
         return []
+    info = {"uids": [], "names": [], "keyids": [], "created": []}
     page = await fetch_page(
         session, "GET", "https://keyserver.ubuntu.com/pks/lookup",
-        params={"op": "index", "search": email},
+        params={"op": "index", "options": "mr", "search": email},
         limiter=limiter, timeout=20)
-    if page.error or page.status != 200:
-        return []
-    info = parse_keyserver_uids(page.body)
+    if page.status == 200:
+        info = parse_keyserver_mr(page.body)
+    if not info["uids"]:
+        page = await fetch_page(
+            session, "GET", "https://keyserver.ubuntu.com/pks/lookup",
+            params={"op": "index", "search": email},
+            limiter=limiter, timeout=20)
+        if page.status == 200:
+            html_info = parse_keyserver_uids(page.body)
+            for key in ("uids", "names", "keyids"):
+                info[key] = html_info[key]
+    names = [name for name in info["names"]
+             if _identity_clean(name, email.split("@")[0])]
     if not info["uids"]:
         return []
     detail = "uids=" + " | ".join(info["uids"][:3])
+    if info["created"]:
+        detail += "  key_created=" + min(info["created"])
     if info["keyids"]:
         detail += "  keyid=" + info["keyids"][0]
     detail = detail[:180] + "  not verified"
-    hit = Hit("pgp-keyserver", "identity", email, detail=detail,
-              url="https://keyserver.ubuntu.com/", confidence=75,
+    hit = Hit("pgp-keyserver", "identity", names[0] if names else email,
+              detail=detail, url="https://keyserver.ubuntu.com/",
+              confidence=80,
               extra={"email": email,
-                     "name": info["names"][0] if info["names"] else "",
+                     "name": names[0] if names else "", "names": names[:4],
                      "uids": info["uids"][:6],
-                     "keyids": info["keyids"][:3], "verified": False})
+                     "keyids": info["keyids"][:3],
+                     "created": min(info["created"]) if info["created"] else "",
+                     "verified": False})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def proton_pks_check(session, email, stream, limiter=None):
+    """Proton publishes a key for an address that it hosts."""
+    if not EMAIL_RE.fullmatch(email):
+        return []
+    page = await fetch_page(
+        session, "GET", "https://api.protonmail.ch/pks/lookup",
+        params={"op": "get", "search": email},
+        limiter=limiter, timeout=15)
+    if page.error or page.status != 200 \
+            or "BEGIN PGP PUBLIC KEY BLOCK" not in page.body:
+        return []
+    fingerprint = pgp_fingerprint(page.body)
+    detail = "Proton-hosted PGP key"
+    if fingerprint:
+        detail += f"  fingerprint={fingerprint}"
+    hit = Hit("proton-pgp", "identity", email, detail=detail,
+              url="https://api.protonmail.ch/pks/lookup?op=get&search="
+                  + quote(email), confidence=92,
+              extra={"email": email, "verified_email": email,
+                     "fingerprint": fingerprint, "proton": True})
     await stream.emit(hit)
     return [hit]
 
@@ -6067,6 +6233,41 @@ async def orcid_email(session, email, stream, limiter=None):
     return hits
 
 
+async def duolingo_email_search(session, email, stream, limiter=None):
+    """A Duolingo account that publishes this address."""
+    if not EMAIL_RE.fullmatch(email):
+        return []
+    data = await _json_page(
+        session, "https://www.duolingo.com/2017-06-30/users",
+        params={"email": email}, limiter=limiter, timeout=15)
+    users = data.get("users") if isinstance(data, dict) else None
+    row = users[0] if isinstance(users, list) and users \
+        and isinstance(users[0], dict) else {}
+    username = str(row.get("username") or "").strip()
+    name = str(row.get("name") or "").strip()
+    country = str(row.get("profileCountry") or "").strip()
+    if not username and not name:
+        return []
+    parts = []
+    if username:
+        parts.append(f"user={username}")
+    if name:
+        parts.append(f"name={name}")
+    if len(country) > 1:
+        parts.append(f"country={country}")
+    hit = Hit("duolingo-email", "identity", name or username,
+              detail="  ".join(parts),
+              url=(f"https://www.duolingo.com/profile/{username}"
+                   if username else ""),
+              confidence=88,
+              extra={"username": username,
+                     "usernames": [username] if username else [],
+                     "name": name, "location": country if len(country) > 1 else "",
+                     "email": email})
+    await stream.emit(hit)
+    return [hit]
+
+
 async def gravatar_check(session, email, stream, limiter=None):
     """Gravatar profile JSON: display name, bio, linked accounts."""
     digest = hashlib.md5(email.strip().lower().encode("utf-8")).hexdigest()
@@ -6089,11 +6290,22 @@ async def gravatar_check(session, email, stream, limiter=None):
             accounts.append({"site": account.get("shortname"),
                              "username": account.get("username"),
                              "url": account.get("url")})
-    name = str(profile.get("displayName") or "").strip()
+    name_obj = profile.get("name") if isinstance(profile.get("name"), dict) else {}
+    name = str(profile.get("displayName")
+               or name_obj.get("formatted") or "").strip()
     about = str(profile.get("aboutMe") or "").strip()
+    location = str(profile.get("currentLocation") or "").strip()
+    links: List[str] = []
+    for row in profile.get("urls") or []:
+        value = str((row or {}).get("value") or "").strip() \
+            if isinstance(row, dict) else ""
+        if value.startswith("http") and value not in links:
+            links.append(value[:120])
     parts = [f"hash={digest[:16]}"]
     if name:
         parts.append(f"name={name}")
+    if location:
+        parts.append(f"location={location}")
     if about:
         parts.append(f"bio={about[:80]}")
     if accounts:
@@ -6104,6 +6316,9 @@ async def gravatar_check(session, email, stream, limiter=None):
               url=profile.get("profileUrl") or f"https://gravatar.com/{digest}",
               confidence=90,
               extra={"md5": digest, "display_name": name, "name": name,
+                     "location": location, "urls": links,
+                     "preferred_username": str(
+                         profile.get("preferredUsername") or ""),
                      "bio": about, "accounts": accounts,
                      "avatar": profile.get("thumbnailUrl")})
     await stream.emit(hit)
@@ -6126,7 +6341,9 @@ async def email_full(session, email, stream, limiter=None):
     jobs = [
         gravatar_check(session, email, stream, limiter),
         keyserver_email(session, email, stream, limiter),
+        proton_pks_check(session, email, stream, limiter),
         orcid_email(session, email, stream, limiter),
+        duolingo_email_search(session, email, stream, limiter),
         email_policy(session, domain, stream, limiter),
     ]
     # A free mailbox says nothing about the person. A company domain does.
@@ -6361,38 +6578,21 @@ async def github_email_search(session, email, stream, limiter=None):
     token = os.environ.get("GITHUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    data = await _json_page(
-        session, "https://api.github.com/search/commits",
-        params={"q": f"author-email:{email}", "per_page": 5},
-        headers=headers, limiter=limiter)
+    # GitHub no longer matches author-email reliably without a token, and a
+    # loose match can credit a commit to the wrong person. The public user
+    # search index is exact enough and needs no key.
     logins: List[str] = []
     names: List[str] = []
     repos: List[str] = []
-    items = data.get("items") if isinstance(data, dict) else None
-    for item in items if isinstance(items, list) else []:
-        if not isinstance(item, dict):
-            continue
-        author = item.get("author") or {}
-        login = str(author.get("login") or "").strip()
+    found = await _json_page(
+        session, "https://api.github.com/search/users",
+        params={"q": f"{email} in:email", "per_page": 5},
+        headers=headers, limiter=limiter)
+    found_items = found.get("items") if isinstance(found, dict) else None
+    for item in found_items if isinstance(found_items, list) else []:
+        login = str((item or {}).get("login") or "").strip()
         if login and login not in logins:
             logins.append(login)
-        commit = item.get("commit") or {}
-        name = str((commit.get("author") or {}).get("name") or "").strip()
-        if name and name not in names:
-            names.append(name)
-        repo = str((item.get("repository") or {}).get("full_name") or "")
-        if repo and repo not in repos:
-            repos.append(repo)
-    if not logins:
-        found = await _json_page(
-            session, "https://api.github.com/search/users",
-            params={"q": f"{email} in:email", "per_page": 5},
-            headers=headers, limiter=limiter)
-        found_items = found.get("items") if isinstance(found, dict) else None
-        for item in found_items if isinstance(found_items, list) else []:
-            login = str((item or {}).get("login") or "").strip()
-            if login and login not in logins:
-                logins.append(login)
     links: List[str] = []
     company = ""
     location = ""
@@ -7091,6 +7291,14 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
                         put("ip", ip, hit.source)
                 except ValueError:
                     continue
+        # Infostealer records keep the victim IP in extra["ip"].
+        single_ip = extra.get("ip")
+        if isinstance(single_ip, str):
+            try:
+                if ipaddress.ip_address(single_ip).is_global:
+                    put("ip", single_ip, hit.source)
+            except ValueError:
+                pass
     for email in list(found["email"].values()):
         domain = email["value"].rsplit("@", 1)[-1].lower()
         if domain and domain not in TRACE_FREE_MAIL and DOMAIN_RE.fullmatch(domain):
@@ -7568,9 +7776,15 @@ async def url_full(session, url, stream, limiter=None):
 
 
 async def emailrep_check(session, email, stream, limiter=None):
+    # EmailRep needs a key now. Without one, skip the call instead of
+    # showing a silent 404 as a clean result.
+    key = os.environ.get("EMAILREP_API_KEY")
+    if not key:
+        return []
     data = await _json_page(
         session, f"https://emailrep.io/{quote(email, safe='')}",
-        headers={**HEADERS, "Accept": "application/json"}, limiter=limiter)
+        headers={**HEADERS, "Accept": "application/json", "Key": key},
+        limiter=limiter)
     if not isinstance(data, dict) or data.get("status") == "fail":
         return []
     details = data.get("details") or {}
@@ -7579,8 +7793,7 @@ async def emailrep_check(session, email, stream, limiter=None):
     for label, key in (("profiles", "profiles"),
                        ("breach", "data_breach"),
                        ("domain_exists", "domain_exists"),
-                       ("disposable", "disposable"),
-                       ("profiles", "profiles")):
+                       ("disposable", "disposable")):
         value = details.get(key)
         if value not in (None, [], ""):
             parts.append(f"{label}={value if not isinstance(value, list) else ','.join(map(str, value[:4]))}")
@@ -8046,27 +8259,43 @@ async def telegram_archive(session, handle, stream, limiter=None,
     return hits
 
 
+HUB_HOSTS = ("linktr.ee", "beacons.ai", "carrd.co", "about.me",
+             "bio.link", "taplink.cc", "linkin.bio", "allmylinks.com")
+
+
 async def telegram_contact_site(session, handle, links, stream,
                                 limiter=None):
-    """Telegram names a site, the site shows the email. Follow the link."""
+    """Telegram names a site; a link hub may lead one more step to email."""
     found: List[str] = []
     used = ""
+    queue = list(links)
+    visited: set = set()
     browsed = 0
-    for link in links:
-        if not _is_http_url(link):
+    max_pages = 4 if CFG.deep else 3
+    while queue and browsed < max_pages:
+        link = queue.pop(0)
+        if not _is_http_url(link) or link in visited:
             continue
+        visited.add(link)
         if any(marker in link for marker in
                ("t.me/", "telegram.org", "telegram.me", "telesco.pe",
                 "tg://", "instagram.com", "youtube.com")):
             continue
         page_hits = await url_full(session, link, stream, limiter)
         browsed += 1
+        host = (urlparse(link).hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
         for hit in page_hits:
             for email in _identity_emails(hit):
                 if email not in found:
                     found.append(email)
                     used = used or hit.url or link
-        if found or browsed >= (3 if CFG.deep else 2):
+            if host in HUB_HOSTS:
+                for sub_link in (hit.extra or {}).get("links") or []:
+                    if sub_link not in visited and sub_link not in queue:
+                        queue.append(sub_link)
+        if found:
             break
     if not found:
         return []
@@ -8699,7 +8928,8 @@ async def dnsbl_check(session, ip, stream, limiter=None):
 
 
 _TAG_RE = re.compile(r"<[^>]+>")
-PHONE_RE = re.compile(r"(?<![\w.])(\+?\d[\d\s().-]{6,17}\d)(?![\w.])")
+PHONE_EXTRACT_RE = re.compile(
+    r"(?<![\w.])(\+?\d[\d\s().-]{6,17}\d)(?![\w.])")
 
 IDENTITY_NAME_KEYS = ("name", "display_name", "full_name", "realname",
                       "real_name")
@@ -8720,6 +8950,8 @@ IDENTITY_WEIGHTS = {
     "devto": 3, "codeforces": 3, "leetcode": 3, "huggingface": 3,
     "crates": 2, "twitch": 2, "duolingo": 2, "threads": 2,
     "soundcloud": 3, "snapchat": 3, "openpgp": 3,
+    "pgp-keyserver": 3, "proton-pgp": 3, "orcid": 3,
+    "duolingo-email": 3,
 }
 IDENTITY_PRIORITY = {
     "security-txt": 3, "telegram-site": 3, "urlscan": 2, "kick": 3,
@@ -8736,6 +8968,8 @@ IDENTITY_PRIORITY = {
     "devto": 4, "codeforces": 3, "leetcode": 3, "huggingface": 3,
     "crates": 2, "twitch": 2, "duolingo": 2, "threads": 3,
     "soundcloud": 3, "snapchat": 2, "openpgp": 4,
+    "pgp-keyserver": 4, "proton-pgp": 4, "orcid": 4,
+    "duolingo-email": 3,
 }
 IDENTITY_SKIP = {"unknown", "none", "null", "n/a", "na", "private",
                  "hidden", "not set", "unnamed organization", "profile",
@@ -8755,7 +8989,7 @@ def strip_tags(value: Any) -> str:
 def extract_phones(text: str) -> List[str]:
     """Conservative phone numbers: 9+ digits, or 7+ with an explicit +."""
     out: List[str] = []
-    for match in PHONE_RE.finditer(str(text or "")):
+    for match in PHONE_EXTRACT_RE.finditer(str(text or "")):
         raw = match.group(1).strip()
         # An address is not a number, even when it is written with dots.
         if re.fullmatch(r"\d+\.\d{4,}", raw.replace(" ", "")):
@@ -9778,10 +10012,18 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                         youtube_about(session, target, stream),
                         wayback_username(session, target, stream),
                         username_leaks(session, target, stream),
+                        devto_full(session, target, stream, limiter),
+                        codeforces_full(session, target, stream, limiter),
+                        leetcode_full(session, target, stream, limiter),
+                        huggingface_full(session, target, stream, limiter),
+                        crates_full(session, target, stream, limiter),
+                        twitch_full(session, target, stream, limiter),
+                        duolingo_full(session, target, stream, limiter),
+                        threads_full(session, target, stream, limiter),
+                        soundcloud_full(session, target, stream, limiter),
+                        snapchat_full(session, target, stream, limiter),
+                        tiktok_lookup(session, target, stream, limiter),
                     ])
-                    if CFG.deep:
-                        tasks.append(tiktok_lookup(
-                            session, target, stream, limiter))
                     if discord_token():
                         tasks.append(discord_username_search(
                             session, target, stream))
