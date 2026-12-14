@@ -136,8 +136,12 @@ class DossierFlagTests(unittest.TestCase):
     def test_dossier_is_not_default(self):
         self.assertFalse(Tdox.parse_args(["octocat"]).dossier)
 
-    def test_dossier_rejects_other_types(self):
-        self.assertEqual(Tdox.dossier_command("example.com", "domain"), 2)
+    def test_dossier_accepts_every_target_type(self):
+        self.assertIn("domain", Tdox.DOSSIER_TYPES)
+        self.assertIn("steam", Tdox.DOSSIER_TYPES)
+
+    def test_dossier_rejects_an_unknown_type(self):
+        self.assertEqual(Tdox.dossier_command("example.com", "nonsense"), 2)
 
 
 class VersionTests(unittest.TestCase):

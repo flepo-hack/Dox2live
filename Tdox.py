@@ -3645,7 +3645,8 @@ async def _steam_friend_hits(session, players: List[dict], stream,
                   url=row["profile"] or (
                       "https://steamcommunity.com/profiles/" + row["steam_id"]),
                   confidence=80,
-                  extra={"steam_id": row["steam_id"], "name": row["realname"],
+                  extra={"steam_id": row["steam_id"],
+                         "person": row["realname"],
                          "location": row["country"],
                          "usernames": ([row["persona"]]
                                        if USERNAME_RE.fullmatch(row["persona"])
@@ -3667,6 +3668,8 @@ async def _steam_friend_hits(session, players: List[dict], stream,
                   detail="email=" + ", ".join(emails[:2]) + "  in friend profile",
                   url=row["profile"], confidence=80,
                   extra={"emails": emails[:5], "steam_id": row["steam_id"],
+                         "related": True,
+                         "person": row["persona"] or row["steam_id"],
                          "links": [row["profile"]] if row["profile"] else []})
         await stream.emit(hit)
         hits.append(hit)
@@ -3768,7 +3771,7 @@ async def steam_comments(session, steam_id: str, stream, limiter=None):
     hits: List[Hit] = []
     for row in rows[:limit]:
         extra: Dict[str, Any] = {
-            "name": row["name"], "note": row["text"],
+            "person": row["name"], "note": row["text"],
             "links": [row["profile"]],
             "usernames": ([row["vanity"]]
                           if USERNAME_RE.fullmatch(row["vanity"]) else []),
@@ -3877,7 +3880,8 @@ async def steam_full(session, target, stream, limiter=None):
             detail += f"  members={group['members']}"
         group_hit = Hit("steam-group", "affiliation", group["name"],
                         detail=detail, url=group["url"], confidence=68,
-                        extra={"group_id": group["id"], "name": group["name"],
+                        extra={"group_id": group["id"],
+                               "group": group["name"],
                                "links": [group["url"]]})
         await stream.emit(group_hit)
         hits.append(group_hit)
@@ -3908,12 +3912,69 @@ async def steam_full(session, target, stream, limiter=None):
     if not friends:
         friends = await steam_friends_public(session, steam_id, stream,
                                              limiter)
+    if not friends and not (os.environ.get("STEAM_API_KEY")
+                            or os.environ.get("STEAM_COOKIE")):
+        _steam_note("friend list needs STEAM_API_KEY or STEAM_COOKIE; "
+                    "the rest of the profile is public")
     hits.extend(friends)
     return hits
 
 
 async def steam_lookup(session, steamid, stream):
     return await steam_full(session, steamid, stream)
+
+
+def parse_roblox_groups(data: Any) -> List[dict]:
+    """Group name, role and member count from the public groups endpoint."""
+    rows = data.get("data") if isinstance(data, dict) else None
+    out: List[dict] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        group = row.get("group") if isinstance(row.get("group"), dict) else {}
+        role = row.get("role") if isinstance(row.get("role"), dict) else {}
+        name = str(group.get("name") or "").strip()
+        if not name:
+            continue
+        group_id = group.get("id")
+        members = group.get("memberCount")
+        out.append({"name": name,
+                    "role": str(role.get("name") or "").strip(),
+                    "members": members if isinstance(members, int) else 0,
+                    "owner": role.get("rank") == 255,
+                    "url": (f"https://www.roblox.com/groups/{group_id}"
+                            if group_id else "")})
+    out.sort(key=lambda row: (not row["owner"], -row["members"]))
+    return out
+
+
+async def roblox_groups(session, userid: str, stream, limiter=None):
+    """Public group roles. A failed call is silent; the card stays useful."""
+    page = await fetch_page(
+        session, "GET",
+        f"https://groups.roblox.com/v1/users/{userid}/groups/roles",
+        limiter=limiter, timeout=10, retries=0)
+    if page.error or page.status != 200:
+        return []
+    try:
+        rows = parse_roblox_groups(json.loads(page.body))
+    except Exception:
+        return []
+    hits: List[Hit] = []
+    for row in rows[:8]:
+        detail = row["role"] or "member"
+        if row["owner"]:
+            detail += "  owner"
+        if row["members"]:
+            detail += f"  members={row['members']}"
+        hit = Hit("roblox-group", "affiliation", row["name"], detail=detail,
+                  url=row["url"], confidence=65,
+                  extra={"group": row["name"], "role": row["role"],
+                         "members": row["members"],
+                         "links": [row["url"]] if row["url"] else []})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
 
 
 async def roblox_lookup(session, userid, stream, limiter=None):
@@ -3937,12 +3998,13 @@ async def roblox_lookup(session, userid, stream, limiter=None):
     h = Hit("roblox-pivot", "profile:gaming", name or userid,
             detail=f"display={display}  created={created[:10]}  bio={desc[:60]}",
             url=profile_url, confidence=90,
-            extra={"bio": desc, "display": display,
+            extra={"bio": desc, "display": display, "created": created,
                    "roblox_id": str(userid), "name": display,
                    "usernames": [name] if USERNAME_RE.fullmatch(name) else [],
                    "links": [profile_url]})
     await stream.emit(h)
     hits.append(h)
+    hits.extend(await roblox_groups(session, str(userid), stream, limiter))
     return hits
 
 
@@ -7794,6 +7856,10 @@ def _discord_from_url(url: str) -> str:
     return ""
 
 
+TRACE_RELATED_SOURCES = {"steam-comment", "steam-group", "steam-friend",
+                         "steam-friend-contact", "roblox-group"}
+
+
 def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
     """New leads from hits, each with the source that produced it."""
     found: Dict[str, Dict[str, dict]] = {
@@ -7843,6 +7909,10 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
             existing["via"] = via
 
     for hit in hits:
+        if hit.source in TRACE_RELATED_SOURCES or hit.source == "steam-alias":
+            # A commenter, a group, a friend or an old alias is not a handle
+            # for the target account. Following those scans a stranger.
+            continue
         extra = hit.extra or {}
         weak = (hit.source not in TRACE_TECH_SOURCES
                 and (IDENTITY_WEIGHTS.get(hit.source, 1) < 3
@@ -9967,6 +10037,7 @@ async def identity_lookup(session, target, stream, limiter=None):
 def _identity_clean(value: Any, handle: str = "") -> str:
     """A short human value, or empty. Rejects handles, URLs and placeholders."""
     text = " ".join(str(value or "").split()).strip(" ,;|·-")
+    text = text.lstrip("@").strip()
     if not 2 <= len(text) <= 80:
         return ""
     low = text.lower()
@@ -9999,6 +10070,8 @@ def _identity_emails(hit: Hit) -> List[str]:
         if "@" not in email or not 6 <= len(email) <= 80:
             continue
         if any(skip in email for skip in IDENTITY_EMAIL_SKIP):
+            continue
+        if email.split("@", 1)[0] in IDENTITY_ROLE_EMAILS:
             continue
         if email not in out:
             out.append(email)
@@ -10095,6 +10168,10 @@ def build_identity(case: Case) -> dict:
             entry["weight"] += weight
 
     for hit in case.hits:
+        # A commenter, a friend, a group affiliate or a group is someone else
+        # or an organisation. Their names must never land on this card.
+        if hit.source in IDENTITY_RELATED_SOURCES:
+            continue
         # Server locations belong to the host, not to the person.
         if case.target_type != "ip" and hit.source in IDENTITY_TECH_SOURCES:
             continue
@@ -10155,6 +10232,12 @@ def build_identity(case: Case) -> dict:
             score += points
     if names and names[0]["sources"] and len(names[0]["sources"]) > 1:
         score = min(97, score + 5)
+    strong_names = {row["value"].lower() for row in names
+                    if row["priority"] >= 3}
+    if len(strong_names) > 2:
+        # Three firm, different names are three people or a nickname pile.
+        # Say so with a lower score instead of selling one identity.
+        score = min(score, 80)
     summary_bits = []
     if names:
         summary_bits.append(names[0]["value"])
@@ -10175,9 +10258,15 @@ def build_identity(case: Case) -> dict:
 
 
 IDENTITY_TECH_SOURCES = {"dns", "mx", "ptr", "dnsbl", "ipwhois",
-                         "ip-api", "ipinfo", "shodan", "rdap", "urlscan",
-                         "urlscan-ip", "crt.sh", "mail-ip", "headers",
-                         "wayback", "email-policy"}
+                         "ip-api", "ipinfo", "shodan", "rdap", "rdap-ip",
+                         "urlscan", "urlscan-ip", "crt.sh", "mail-ip",
+                         "headers", "wayback", "email-policy", "rapiddns",
+                         "ipapi.is", "ipapi"}
+IDENTITY_RELATED_SOURCES = {"steam-comment", "steam-group", "steam-friend",
+                            "steam-friend-contact", "roblox-group"}
+IDENTITY_ROLE_EMAILS = {"abuse", "hostmaster", "postmaster", "webmaster",
+                        "dmarc", "whois", "cert", "security", "spam",
+                        "soc", "dns", "phishing"}
 IDENTITY_ROWS = (("name", "names"), ("bio", "bios"),
                  ("location", "locations"), ("email", "emails"),
                  ("phone", "phones"), ("link", "links"))
@@ -10249,9 +10338,39 @@ def render_dossier(case: Case) -> None:
     print()
 
 
+DOSSIER_TYPES = ("username", "email", "phone", "ip", "domain", "url",
+                 "discord_id", "steam", "roblox", "wallet")
+
+
+async def dossier_lookup(session, target, target_type, stream, limiter=None):
+    """The full module for a target type, shared by --dossier."""
+    if target_type == "email":
+        return await identity_pass_email(session, target, stream, limiter)
+    if target_type == "phone":
+        hits = await phone_full(session, target, stream, limiter)
+        hits.extend(await telegram_search(session, target, stream, limiter))
+        return hits
+    if target_type == "ip":
+        return await ip_full(session, target, stream, limiter)
+    if target_type == "domain":
+        return await domain_full(session, target, stream, limiter)
+    if target_type == "url":
+        return await url_full(session, target, stream, limiter)
+    if target_type == "steam":
+        return await steam_full(session, target, stream, limiter)
+    if target_type == "roblox":
+        return await roblox_any(session, target, stream, limiter)
+    if target_type == "discord_id":
+        return await discord_id_full(session, target, stream)
+    if target_type == "wallet":
+        return await wallet_full(session, target, stream, limiter)
+    return await identity_pass(session, target, stream, limiter)
+
+
 def dossier_command(target: str, target_type: str) -> int:
-    if target_type not in ("username", "email", "phone"):
-        sys.stderr.write("  --dossier works on a username, email or phone\n")
+    if target_type not in DOSSIER_TYPES:
+        sys.stderr.write("  --dossier takes: "
+                         + ", ".join(DOSSIER_TYPES) + "\n")
         return 2
     if CFG.offline and target_type != "phone":
         sys.stderr.write("  --dossier needs network access; drop --offline\n")
@@ -10264,7 +10383,8 @@ def dossier_command(target: str, target_type: str) -> int:
         timeout = aiohttp.ClientTimeout(total=max(30.0, CFG.timeout * 3))
         async with aiohttp.ClientSession(headers=HEADERS,
                                          timeout=timeout) as session:
-            return await identity_lookup(session, target, stream, limiter)
+            return await dossier_lookup(session, target, target_type, stream,
+                                        limiter)
 
     if not CFG.quiet:
         print(f"\n  identity card · {target}", file=sys.stderr)
@@ -10291,7 +10411,7 @@ def dossier_command(target: str, target_type: str) -> int:
     render_dossier(case)
     render_exposure(case)
     if not case.dossier.get("found"):
-        print(f"  {c('33', 'no public identity fields for this username')}\n")
+        print(f"  {c('33', 'no public identity fields for this ' + target_type)}\n")
         return 0
     print(f"  {c('90', 'raw hits:')}")
     for hit in case.hits[:12]:
