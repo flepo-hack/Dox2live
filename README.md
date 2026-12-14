@@ -351,6 +351,20 @@ Sample shape (values replaced):
 `?` marks a hop that came from a weak source: same handle, not proof.
 The JSON `trace` array carries the same `lead` flag for each step.
 
+Every scan that finds a clue then follows it without a second command.
+The pivot runs two bounded rounds on all types:
+
+- an email gives GitHub, Gravatar, EmailRep, LeakCheck, XposedOrNot, Hudson
+  Rock and the mail host IPs;
+- a published name gives the identity sources;
+- an IP gives geo, ASN, open ports, vulnerabilities and a PTR domain;
+- a domain gives DNS and the `security.txt` mailbox.
+
+A `auto-pivot` hit lists the number of clues it searched. The caps are 4
+emails, 2 names, 4 IPs and 4 domains per run; `--deep` doubles them. A
+value the scan already checked is not checked again. `--fast` switches
+the pivot off.
+
 `--deep` raises the trace depth to 3, doubles every hop limit and adds
 the slower sources. It also makes a normal scan pivot more emails, crawl
 up to five profile links and add GitHub email search.
@@ -750,7 +764,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-265 tests cover signal parsing, verification, bot walls, catch-all probes,
+272 tests cover signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
@@ -764,4 +778,4 @@ trace depth flags, the security.txt parser, urlscan parsing, Keybase
 proofs, hub page links, the Telegram site follow, the Kick and Minecraft
 parsers, the Discord name pivot, the connection URLs, the PTR record, the
 email local-part pivot, the phone leak lookup, the wallet counterparts, the
-next-step hints and both shell scripts.
+automatic pivot rounds, the next-step hints and both shell scripts.

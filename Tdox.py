@@ -5162,7 +5162,7 @@ async def email_full(session, email, stream, limiter=None):
     hits = []
     mx = await doh_query(session, domain, "MX", limiter)
     if mx:
-        hit = Hit("dns", "email", domain, detail=f"MX={', '.join(mx[:3])}",
+        hit = Hit("dns", "mx", domain, detail=f"MX={', '.join(mx[:3])}",
                   confidence=85, extra={"mx": mx})
         await stream.emit(hit)
         hits.append(hit)
@@ -5674,7 +5674,63 @@ async def ip_full(session, ip, stream, limiter=None):
     return hits
 
 
-async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0):
+PIVOT_CAPS = {"email": 4, "name": 2, "ip": 4, "domain": 4}
+PIVOT_CAPS_DEEP = {"email": 8, "name": 3, "ip": 8, "domain": 6}
+
+
+def _pivot_buckets(hits: Iterable[Hit]) -> dict:
+    """Emails, names, IPs and domains that a hit set already published."""
+    buckets: Dict[str, List[str]] = {"email": [], "name": [], "ip": [],
+                                     "domain": []}
+    for hit in hits:
+        extra = hit.extra or {}
+        text = " ".join((hit.detail or "", hit.title or "",
+                         str(extra.get("bio") or "")))
+        for email in extract_emails(text):
+            if email not in buckets["email"]:
+                buckets["email"].append(email)
+        for key in ("emails", "post_emails"):
+            values = extra.get(key)
+            for email in values if isinstance(values, list) else []:
+                if isinstance(email, str) and "@" in email \
+                        and email not in buckets["email"]:
+                    buckets["email"].append(email)
+        for ip in extract_ips(text):
+            if ip not in buckets["ip"]:
+                buckets["ip"].append(ip)
+        # A name that already went through the grid is not searched again.
+        searched = bool(extra.get("via")) or hit.source.endswith("-pivot")
+        if not searched:
+            for key in ("username", "usernames"):
+                values = extra.get(key)
+                for value in values if isinstance(values, list) else [values]:
+                    handle = _clean_handle(value)
+                    if handle and handle not in buckets["name"]:
+                        buckets["name"].append(handle)
+        links = list(_identity_links(hit))
+        for url in re.findall(r"https?://[^\s<>\"')]+", text):
+            if url not in links:
+                links.append(url)
+        for url in links:
+            host = (urlparse(url).hostname or "").lower()
+            if host.startswith("www."):
+                host = host[4:]
+            if not host or host in TRACE_PLATFORM_HOSTS or " " in host:
+                continue
+            if not DOMAIN_RE.fullmatch(host) or host in buckets["domain"]:
+                continue
+            buckets["domain"].append(host)
+    return buckets
+
+
+async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
+                     target=""):
+    """Search every clue the scan already found. Two rounds, bounded.
+
+    An email gives Gravatar, breach sources, GitHub and the mail hosts. A
+    name gives the identity sources. An IP gives geo, ports and a PTR domain.
+    A domain gives DNS and the security.txt mailbox.
+    """
     pivot_hits: List[Hit] = []
     if crawl:
         links: List[str] = []
@@ -5691,57 +5747,83 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0):
                       file=sys.stderr)
             pivot_hits.extend(await url_full(session, link, stream, limiter))
 
-    emails: List[str] = []
-    ips: List[str] = []
-    for hit in list(hits) + pivot_hits:
-        text = " ".join((
-            hit.detail or "", hit.title or "",
-            str((hit.extra or {}).get("bio", "")),
-        ))
-        for email in extract_emails(text):
-            if email not in emails:
-                emails.append(email)
-        for key in ("emails", "post_emails"):
-            values = (hit.extra or {}).get(key)
-            for email in values if isinstance(values, list) else []:
-                if isinstance(email, str) and "@" in email \
-                        and email not in emails:
-                    emails.append(email)
-        for ip in extract_ips(text):
-            if ip not in ips:
-                ips.append(ip)
-
-    if not emails and not ips:
-        return pivot_hits
-
-    pivot_sem = asyncio.Semaphore(4)
-
-    async def email_job(email: str):
-        jobs = [
-            xposedornot(session, email, stream),
-            leakcheck(session, email, stream),
-            hudson_rock(session, email, stream),
-            gravatar_check(session, email, stream, limiter),
-            emailrep_check(session, email, stream, limiter),
-        ]
-        if crawl:
-            jobs.append(github_email_search(session, email, stream, limiter))
-        async with pivot_sem:
-            return await asyncio.gather(*jobs, return_exceptions=True)
-
-    for email in emails[:cap]:
-        if not CFG.quiet:
-            print(f"\n  {c('33', '⟳ pivot email=' + email)}", file=sys.stderr)
-        stream.phase = "pivot:email"
-        results = await email_job(email)
-        for result in results:
-            if isinstance(result, list):
-                pivot_hits.extend(result)
-
-    for ip in ips[:cap]:
-        stream.phase = "pivot:ip"
-        pivot_hits.extend(await ip_full(session, ip, stream, limiter))
-
+    target_low = str(target or "").strip().lower()
+    seen = {"email": {target_low} if "@" in target_low else set(),
+            "name": {target_low}, "ip": {target_low}, "domain": {target_low}}
+    for name in email_local_handles(target_low):
+        seen["name"].add(name.lower())
+    # A value that already has its own hit was searched by the scan itself.
+    for done in hits:
+        value = str(done.title or "").strip().lower()
+        if not value:
+            continue
+        if done.kind == "email":
+            seen["email"].add(value)
+        elif done.kind == "ip":
+            seen["ip"].add(value)
+        elif done.kind == "domain":
+            seen["domain"].add(value)
+    counts = {"email": 0, "name": 0, "ip": 0, "domain": 0}
+    caps = PIVOT_CAPS_DEEP if CFG.deep else PIVOT_CAPS
+    current: List[Hit] = list(hits)
+    for _round in range(2):
+        found = _pivot_buckets(current)
+        work: Dict[str, List[str]] = {}
+        for kind, values in found.items():
+            fresh = [value for value in values
+                     if str(value).lower() not in seen[kind]]
+            if fresh:
+                work[kind] = fresh[:caps[kind]]
+        if not work:
+            break
+        batch: List[Hit] = []
+        for email in work.get("email", []):
+            seen["email"].add(email.lower())
+            counts["email"] += 1
+            stream.phase = "pivot:email"
+            if not CFG.quiet:
+                print(f"\n  {c('33', '⟳ pivot email=' + email)}",
+                      file=sys.stderr)
+            batch.extend(await identity_pass_email(session, email, stream,
+                                                   limiter))
+        for name in work.get("name", []):
+            seen["name"].add(name.lower())
+            counts["name"] += 1
+            stream.phase = "pivot:name"
+            if not CFG.quiet:
+                print(f"\n  {c('33', '⟳ pivot name=' + name)}",
+                      file=sys.stderr)
+            batch.extend(await identity_pass(session, name, stream, limiter))
+        for ip in work.get("ip", []):
+            seen["ip"].add(ip)
+            counts["ip"] += 1
+            stream.phase = "pivot:ip"
+            if not CFG.quiet:
+                print(f"\n  {c('33', '⟳ pivot ip=' + ip)}",
+                      file=sys.stderr)
+            batch.extend(await ip_full(session, ip, stream, limiter))
+        for domain in work.get("domain", []):
+            seen["domain"].add(domain.lower())
+            counts["domain"] += 1
+            stream.phase = "pivot:domain"
+            if not CFG.quiet:
+                print(f"\n  {c('33', '⟳ pivot domain=' + domain)}",
+                      file=sys.stderr)
+            batch.extend(await dns_full(session, domain, stream, limiter))
+            batch.extend(await security_txt(session, domain, stream, limiter))
+        for hit in batch:
+            hit.extra.setdefault("pivot", True)
+        pivot_hits.extend(batch)
+        current = batch
+    if not pivot_hits:
+        return []
+    parts = [f"{kind}={count}" for kind, count in counts.items() if count]
+    summary = Hit("auto-pivot", "pivot",
+                  f"{len(pivot_hits)} new hits from found clues",
+                  detail="searched " + ", ".join(parts),
+                  confidence=80, extra={"counts": counts})
+    await stream.emit(summary)
+    pivot_hits.append(summary)
     return pivot_hits
 
 
@@ -8368,12 +8450,6 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                     hits = dedupe_hits(hits)
                     hits.extend(await avatar_correlation(
                         session, hits, stream, limiter))
-                    if hits:
-                        stream.phase = "pivot"
-                        hits.extend(await auto_pivot(
-                            session, hits, stream, limiter,
-                            cap=60 if CFG.deep else 20,
-                            crawl=5 if CFG.deep else 0))
 
             elif target_type == "email":
                 if not CFG.offline:
@@ -8494,6 +8570,17 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                     for result in results:
                         if isinstance(result, list):
                             hits.extend(result)
+
+            # Every type then follows what it found: an email, a published
+            # name, an IP or a domain. Two bounded rounds, no guessing.
+            if hits and not CFG.fast and not CFG.offline:
+                hits = dedupe_hits(hits)
+                stream.phase = "pivot"
+                hits.extend(await auto_pivot(
+                    session, hits, stream, limiter,
+                    cap=60 if CFG.deep else 20,
+                    crawl=5 if CFG.deep else 0, target=target))
+                hits = dedupe_hits(hits)
 
     finally:
         await stream.stop()
