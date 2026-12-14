@@ -143,7 +143,7 @@ python3 Tdox.py --list-tools
 | --- | --- | --- |
 | username | `alice` | grid hits, identity card, pivots, clusters |
 | email | `me@example.com` | MX, Gravatar, breach sources, exposed data classes, reputation |
-| discord_id | 17-20 digits | profile, connections, risk score, leaks |
+| discord_id | 17-20 digits | profile, connections, risk score, leaks, same name on other sites |
 | phone | `+14155550100` | validity, country, carrier, line type, timezones |
 | ip | `8.8.8.8` | geo, ISP, ASN, ports, vulns, PTR, Spamhaus and SpamCop |
 | domain | `example.com` | DNS, RDAP, certificates, first archive snapshot |
@@ -208,7 +208,18 @@ folders on Windows, macOS and Linux. Encrypted values need
   name, unverified links, no visible links;
 - leak sniff for the username and each linked name (Hudson Rock stealer
   records and LeakCheck source names);
+- the Discord name, then searched like a normal username: bundled sites,
+  GitHub, Telegram, Kick, Steam, YouTube, TikTok, Minecraft and the rest.
+  Each of those hits carries `via: discord:<name>` and one `discord-pivot`
+  hit counts them;
 - one `discord-audit` hit with a 0-100 risk score.
+
+A linked handle is a real profile, so the `discord-connection` hit carries
+its URL and `links`. A shared name is still a lead: the other sites are
+checked, but a hit there is not proof of the same person.
+
+`--trace` also takes a Discord id. With depth 2 it follows the name into
+the other sites.
 
 A shared username is a lead, not proof. Those hits say `same handle, not
 proof`, use confidence 65 and add at most 16 points to the score. Bot
@@ -736,7 +747,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-241 tests cover signal parsing, verification, bot walls, catch-all probes,
+249 tests cover signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
@@ -748,4 +759,5 @@ LeakCheck and XposedOrNot parsing, Spamhaus codes, exposure summaries,
 the Telegram page parser, trace candidates, lead marks, chain paths, the
 trace depth flags, the security.txt parser, urlscan parsing, Keybase
 proofs, hub page links, the Telegram site follow, the Kick and Minecraft
-parsers, the next-step hints and both shell scripts.
+parsers, the Discord name pivot, the connection URLs, the next-step hints
+and both shell scripts.

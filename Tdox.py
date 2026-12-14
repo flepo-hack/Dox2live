@@ -3849,6 +3849,56 @@ def snowflake_created(user_id: str) -> Optional[datetime]:
         return None
 
 
+DISCORD_CONNECTION_URLS = {
+    "github": "https://github.com/{}",
+    "twitter": "https://x.com/{}",
+    "steam": "https://steamcommunity.com/profiles/{}",
+    "youtube": "https://youtube.com/{}",
+    "twitch": "https://twitch.tv/{}",
+    "tiktok": "https://tiktok.com/@{}",
+    "reddit": "https://reddit.com/user/{}",
+    "facebook": "https://facebook.com/{}",
+    "instagram": "https://instagram.com/{}",
+}
+DISCORD_SEARCH_TYPES = {"github", "twitter", "tiktok", "twitch", "youtube",
+                        "reddit", "instagram", "facebook"}
+
+
+def connection_url(ctype: str, name: str, cid: str = "") -> str:
+    """The public profile page behind a linked Discord account."""
+    kind = str(ctype or "").strip().lower()
+    template = DISCORD_CONNECTION_URLS.get(kind)
+    if not template:
+        return ""
+    value = str(name or "").strip().lstrip("@")
+    if kind == "steam":
+        value = str(cid or "").strip() or value
+        if not re.fullmatch(r"\d{17,19}", value):
+            value = ""
+    if not value or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", value):
+        return ""
+    return template.format(value)
+
+
+def discord_handles(hits: Iterable[Hit]) -> List[str]:
+    """Names on a Discord account that can be searched on other sites."""
+    out: List[str] = []
+    for hit in hits:
+        extra = hit.extra or {}
+        if hit.source in ("discord-profile", "discord-lookup"):
+            value = str(extra.get("username") or hit.title or "").strip()
+            if value and USERNAME_RE.fullmatch(value) and value not in out:
+                out.append(value)
+        if hit.source != "discord-connection":
+            continue
+        kind = str(extra.get("type") or "").strip().lower()
+        name = str(extra.get("name") or "").strip().lstrip("@")
+        if kind in DISCORD_SEARCH_TYPES and name \
+                and USERNAME_RE.fullmatch(name) and name not in out:
+            out.append(name)
+    return out[:4]
+
+
 async def discord_profile_full(session, user_id, stream,
                                state: Optional[dict] = None):
     token = discord_token()
@@ -3903,7 +3953,9 @@ async def discord_profile_full(session, user_id, stream,
               or "discord profile",
               url=f"https://discord.com/users/{user_id}",
               confidence=95,
-              extra={"id": user_id, "global_name": gname, "bio": bio,
+              extra={"id": user_id, "username": uname,
+                     "usernames": [uname] if USERNAME_RE.fullmatch(uname)
+                     else [], "global_name": gname, "bio": bio,
                      "pronouns": pronouns, "badges": badges,
                      "premium_since": profile.get("premium_since"),
                      "mutual_guilds": len(mutual_guilds),
@@ -3922,11 +3974,13 @@ async def discord_profile_full(session, user_id, stream,
         ctype = conn.get("type", "?")
         name = conn.get("name", "?")
         verified = conn.get("verified", False)
+        link = connection_url(ctype, name, str(conn.get("id") or ""))
         hit2 = Hit("discord-connection", "connection", f"{ctype}: {name}",
                    detail=f"verified={verified}  id={conn.get('id', '?')}",
-                   confidence=95 if verified else 85,
+                   url=link, confidence=95 if verified else 85,
                    extra={"type": ctype, "name": name,
-                          "id": conn.get("id"), "verified": verified})
+                          "id": conn.get("id"), "verified": verified,
+                          "links": [link] if link else []})
         await stream.emit(hit2)
         hits.append(hit2)
 
@@ -4023,13 +4077,7 @@ def discord_risk_flags(user: dict, connections: List[dict],
 async def discord_public_lookup(session, user_id, stream) -> Tuple[dict, List[Hit]]:
     """Token-free public user lookup. japi.rest mirrors the public user."""
     url = f"https://japi.rest/discord/v1/user/{user_id}"
-    try:
-        async with session.get(url, headers=HEADERS, timeout=NORMAL) as r:
-            if r.status != 200:
-                return {}, []
-            data = await r.json()
-    except Exception:
-        return {}, []
+    data = await _json_page(session, url)
     user = data.get("data") if isinstance(data, dict) else None
     if not isinstance(user, dict) or not user.get("id"):
         return {}, []
@@ -4047,6 +4095,10 @@ async def discord_public_lookup(session, user_id, stream) -> Tuple[dict, List[Hi
               detail=detail, url=f"https://discord.com/users/{user_id}",
               confidence=90,
               extra={"id": user_id, "username": user.get("username"),
+                     "usernames": ([str(user.get("username"))]
+                                   if USERNAME_RE.fullmatch(
+                                       str(user.get("username") or ""))
+                                   else []),
                      "global_name": user.get("global_name"),
                      "bot": bool(user.get("bot")),
                      "created_at": user.get("createdAt"),
@@ -4080,11 +4132,13 @@ async def discord_public_connections(session, user_id,
         ctype = str(row.get("type") or "?")
         name = str(row.get("name") or "?")
         verified = bool(row.get("verified"))
+        link = connection_url(ctype, name, str(row.get("id") or ""))
         hit = Hit("discord-connection", "connection", f"{ctype}: {name}",
                   detail=f"verified={verified}  id={row.get('id', '?')}",
-                  confidence=95 if verified else 85,
+                  url=link, confidence=95 if verified else 85,
                   extra={"type": ctype, "name": name,
-                         "id": row.get("id"), "verified": verified})
+                         "id": row.get("id"), "verified": verified,
+                         "links": [link] if link else []})
         await stream.emit(hit)
         out.append(hit)
         connections.append(row)
@@ -5663,7 +5717,7 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0):
 # --------------------------------------------------------------------------
 
 TRACE_NODE_KINDS = ("username", "email", "domain", "ip", "phone", "url",
-                    "wallet")
+                    "wallet", "discord_id")
 TRACE_TECH_SOURCES = {"dns", "ptr", "dnsbl", "ipwhois", "ip-api",
                       "ipinfo", "shodan", "rdap", "email-policy",
                       "crt.sh", "headers", "wayback", "mail-ip",
@@ -5903,6 +5957,8 @@ async def trace_node(session, kind, value, stream, limiter=None, deep=False):
         jobs.append(url_full(session, value, stream, limiter))
     elif kind == "phone":
         jobs.append(phone_full(session, value, stream, limiter))
+    elif kind == "discord_id":
+        jobs.append(discord_id_full(session, value, stream))
     elif kind == "wallet":
         jobs.append(wallet_full(session, value, stream, limiter))
     hits: List[Hit] = []
@@ -8208,8 +8264,42 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
             elif target_type == "discord_id":
                 if not CFG.offline:
                     stream.phase = "discord"
-                    hits.extend(await discord_id_full(
-                        session, target, stream))
+                    discord_hits = await discord_id_full(
+                        session, target, stream)
+                    hits.extend(discord_hits)
+                    names = discord_handles(discord_hits)
+                    if names and not CFG.fast:
+                        for name in names[:2 if CFG.deep else 1]:
+                            stream.phase = f"discord-name:{name}"
+                            if not CFG.quiet:
+                                print(f"\n  {c('36', 'discord name')} {name}"
+                                      f"  search other sites",
+                                      file=sys.stderr)
+                            name_hits = await username_grid(
+                                session, name, sem, stream, limiter, full,
+                                no_bundle, top or 60, stats, None)
+                            name_hits.extend(await identity_pass(
+                                session, name, stream, limiter))
+                            for hit in name_hits:
+                                hit.extra["via"] = f"discord:{name}"
+                            hits.extend(name_hits)
+                            summary = Hit(
+                                "discord-pivot", "pivot",
+                                f"searched '{name}' on other sites",
+                                detail=f"{len(name_hits)} hit(s) from the "
+                                       f"Discord name",
+                                confidence=85,
+                                extra={"username": name,
+                                       "usernames": [name]})
+                            await stream.emit(summary)
+                            hits.append(summary)
+                        if not CFG.fast:
+                            hits = dedupe_hits(hits)
+                    elif not names:
+                        sys.stderr.write(
+                            "  discord: no username published, so the id "
+                            "alone cannot search other sites. add a token: "
+                            "tdox --save-token\n")
 
             elif target_type == "phone":
                 stream.phase = "phone"
