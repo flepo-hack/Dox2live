@@ -625,10 +625,15 @@ The card reads these fields from the sources that publish them:
   the registry metadata.
 - **Roblox**: profile name, bio, groups and previous usernames from the
   public username-history endpoint.
-- **Stricter values**: handle-like names, lowercase single tokens, digits
-  and underscores are rejected; locations must be short places, not
-  slogans or URLs; emails are syntax-checked and role or image-like
-  addresses are dropped; avatar and tracking links stay out.
+- **Stricter values**: locations must be short places, not slogans or
+  URLs; emails are syntax-checked and role or image-like addresses are
+  dropped; avatar and tracking links stay out. Placeholder names are
+  dropped.
+- **Similar handles**: a handle-like display name is compared with the
+  target handle. `larppaanchessia124` vs `larppaanchessia1234` (same
+  stem, other trailing digits) is kept and marked `similar handle` at
+  about 80% with its match percent, not proof. An unrelated handle-like
+  name stays visible as a weak lead.
 - **Telegram**: public name, bio, subscriber or member count, photo, linked
   channel, contact emails in the bio, `mailto:` links, contacts in the public
   feed (two pages by default, five with `--deep`) and archived snapshots.
@@ -924,8 +929,9 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-420 tests cover source paths, tiers, stricter value checks, the new
-sources, signal parsing, verification, bot walls, catch-all probes,
+423 tests cover source paths, tiers, similar-handle scoring, stricter
+value checks, the new sources, signal parsing, verification, bot walls,
+catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,

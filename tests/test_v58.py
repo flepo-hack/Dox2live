@@ -99,14 +99,61 @@ class SourcePathTests(unittest.TestCase):
 
 class ValidationTests(unittest.TestCase):
 
-    def test_handle_like_names_are_rejected(self):
-        self.assertEqual(Tdox._identity_name("spitko"), "")
-        self.assertEqual(Tdox._identity_name("user_123"), "")
-        self.assertEqual(Tdox._identity_name("John 2"), "")
+    def test_handle_like_names_are_kept_for_scoring(self):
+        self.assertEqual(Tdox._identity_name("spitko"), "spitko")
+        self.assertEqual(Tdox._identity_name("user_123"), "user_123")
+        self.assertEqual(Tdox._identity_name("John 2"), "John 2")
+        self.assertEqual(Tdox._identity_name("larppaanchessia1234"),
+                         "larppaanchessia1234")
         self.assertEqual(Tdox._identity_name("github"), "")
         self.assertEqual(Tdox._identity_name("a"), "")
+        self.assertEqual(Tdox._identity_name("bad|name"), "")
         self.assertEqual(Tdox._identity_name("Samuel Pitko"), "Samuel Pitko")
         self.assertEqual(Tdox._identity_name("Roblox"), "Roblox")
+
+    def test_similar_handle_with_other_digit_tail(self):
+        score = Tdox._handle_similarity("larppaanchessia124",
+                                        "larppaanchessia1234")
+        self.assertGreaterEqual(score, 0.80)
+        self.assertLess(score, 1.0)
+        self.assertEqual(Tdox._handle_similarity("larppaanchessia124",
+                                                 "larppaanchessia124"), 1.0)
+
+    def test_similar_handle_is_an_80_percent_match(self):
+        case = Tdox.Case(case_id="t", target="larppaanchessia124",
+                         target_type="username", created="")
+        case.hits = [Tdox.Hit(
+            "telegram", "profile", "Telegram", confidence=88,
+            extra={"name": "larppaanchessia1234",
+                   "username": "larppaanchessia1234"})]
+        card = Tdox.build_identity(case)
+        row = card["names"][0]
+        self.assertEqual(row["value"], "larppaanchessia1234")
+        self.assertTrue(row["similar_handle"])
+        self.assertGreaterEqual(row["confidence"], 80)
+        self.assertGreaterEqual(row["handle_similarity"], 0.80)
+        self.assertIn("similar-handle", card["verdict"])
+        self.assertTrue(card["summary"].startswith("larppaanchessia1234"))
+        case.dossier = card
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            Tdox.render_dossier(case)
+        text = buf.getvalue()
+        self.assertIn("[similar handle · telegram]", text)
+        self.assertIn("handle match=", text)
+
+    def test_unrelated_handle_like_name_stays_a_weak_lead(self):
+        case = Tdox.Case(case_id="t", target="larppaanchessia124",
+                         target_type="username", created="")
+        case.hits = [Tdox.Hit(
+            "tinysite", "profile", "randomguy999", confidence=80,
+            extra={"name": "randomguy999"})]
+        card = Tdox.build_identity(case)
+        row = card["names"][0]
+        self.assertEqual(row["value"], "randomguy999")
+        self.assertFalse(row.get("similar_handle"))
+        self.assertLess(row["confidence"], 70)
+        self.assertIn("same handle only, not proof", card["verdict"])
 
     def test_junk_locations_are_rejected(self):
         self.assertEqual(Tdox._identity_location("worldwide"), "")

@@ -20,6 +20,7 @@ import asyncio
 import base64
 import contextlib
 import csv
+import difflib
 import hashlib
 import hmac
 import html
@@ -10318,11 +10319,10 @@ def _identity_clean(value: Any, handle: str = "") -> str:
 
 
 def _identity_name(value: Any, handle: str = "") -> str:
-    """A plausible personal name, not a handle, slogan or placeholder."""
+    """A name or display handle. Handle-like names are kept and scored by
+    similarity to the target handle, not thrown away."""
     text = _identity_clean(value, handle)
-    if not text or "@" in text:
-        return ""
-    if "_" in text or "|" in text or any(ch.isdigit() for ch in text):
+    if not text or "@" in text or "|" in text:
         return ""
     tokens = text.split()
     if len(tokens) > 6:
@@ -10333,12 +10333,39 @@ def _identity_name(value: Any, handle: str = "") -> str:
         return ""
     if len(re.findall(r"[^\W\d_]", text)) < 2:
         return ""
-    if len(tokens) == 1 and text.islower():
-        # One lowercase token is a username, not a person's name.
-        return ""
-    if re.search(r"(.)\1{4,}", text):
+    if re.search(r"(.)\1{6,}", text):
         return ""
     return text
+
+
+def _handle_like(value: str) -> bool:
+    """True for one-token handles such as larppaanchessia1234 or mattis_99."""
+    text = str(value or "").strip().lstrip("@")
+    if not text or " " in text:
+        return False
+    return bool(re.search(r"[\d_]", text) or text.islower())
+
+
+def _handle_similarity(handle: str, value: str) -> float:
+    """How close two handles are, 0..1. The same stem with other trailing
+    digits is a close match: larppaanchessia124 ~ larppaanchessia1234."""
+    def norm(text: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+
+    left, right = norm(handle), norm(value)
+    if not left or not right:
+        return 0.0
+    if left == right:
+        return 1.0
+    if len(left) < 4 or len(right) < 4:
+        return 0.0
+    score = difflib.SequenceMatcher(None, left, right).ratio()
+    stem_left = re.sub(r"\d+$", "", left)
+    stem_right = re.sub(r"\d+$", "", right)
+    if stem_left and stem_left == stem_right and len(stem_left) >= 4:
+        # Same name stem, only the number tail differs.
+        score = max(score, 0.92)
+    return round(score, 3)
 
 
 def _identity_location(value: Any, handle: str = "") -> str:
@@ -10646,6 +10673,22 @@ def build_identity(case: Case) -> dict:
     phones = rank("phones", 55, 10, 90)
     links = rank("links", 55, 10, 90)
 
+    # A display name that is itself a handle is compared with the target
+    # handle. A close match (often only the trailing digits differ) is an
+    # 80% lead, not proof and not junk.
+    for row in names:
+        row["handle_similarity"] = 0.0
+        if not _handle_like(row["value"]):
+            continue
+        similarity = _handle_similarity(handle, row["value"])
+        row["handle_similarity"] = similarity
+        if similarity >= 0.80 and not row["own"]:
+            row["similar_handle"] = True
+            row["confidence"] = min(89, max(row["confidence"], 80))
+    names.sort(key=lambda row: (-IDENTITY_TIER_RANK.get(row["tier"], 0),
+                                -row["priority"], -len(row["sources"]),
+                                -row["confidence"], row["value"].lower()))
+
     def strong(row: dict) -> bool:
         return (bool(row.get("own"))
                 or row.get("tier") in ("target", "linked")
@@ -10703,19 +10746,25 @@ def build_identity(case: Case) -> dict:
     else:
         summary = ""
     verdict_bits = []
+    similar_count = sum(1 for row in names if row.get("similar_handle"))
+    same_handle_count = tier_counts["handle"] - similar_count
     if tier_counts["target"]:
         verdict_bits.append(f"{tier_counts['target']} target value(s)")
     if tier_counts["linked"]:
         verdict_bits.append(f"{tier_counts['linked']} linked value(s)")
-    if tier_counts["handle"]:
-        verdict_bits.append(f"{tier_counts['handle']} same-handle value(s)")
+    if similar_count:
+        verdict_bits.append(
+            f"{similar_count} similar-handle value(s) (about 80% match)")
+    if same_handle_count:
+        verdict_bits.append(f"{same_handle_count} same-handle value(s)")
     if lead_count:
         verdict_bits.append(f"{lead_count} weak lead(s)")
     verdict = ", ".join(verdict_bits) or "no public identity fields"
     if conflicts:
         verdict += "; " + "; ".join(conflicts)
     if not verified and tier_counts["handle"]:
-        verdict += "; same handle only, not proof"
+        verdict += ("; similar handle, not proof" if similar_count
+                    else "; same handle only, not proof")
     return {
         "found": bool(names or bios or emails or locations or phones or links),
         "target": {"type": case.target_type, "value": case.target},
@@ -10787,9 +10836,12 @@ def render_exposure(case: Case) -> None:
     print()
 
 
-def _identity_tier_label(tier: str, own: bool = False) -> str:
+def _identity_tier_label(tier: str, own: bool = False,
+                         similar: bool = False) -> str:
     if own:
         return "target"
+    if similar and str(tier or "") == "handle":
+        return "similar handle"
     return {"target": "target", "linked": "linked",
             "handle": "same handle"}.get(str(tier or ""), "same handle")
 
@@ -10818,9 +10870,14 @@ def render_dossier(case: Case) -> None:
         for row in rows[:3]:
             sources = ", ".join(row["sources"][:3])
             tier = _identity_tier_label(row.get("tier", "handle"),
-                                        bool(row.get("own")))
+                                        bool(row.get("own")),
+                                        bool(row.get("similar_handle")))
             value = c("1", _clip(row["value"], width))
             note = f"  [{tier} · {sources}] conf={row['confidence']}"
+            if row.get("similar_handle"):
+                match = int(round(
+                    float(row.get("handle_similarity") or 0) * 100))
+                note += f" · handle match={match}%"
             if _identity_row_is_lead(case, row):
                 note += " · lead"
                 weak_seen = True
@@ -12056,7 +12113,7 @@ def export_markdown(case: Case, stream: Optional[Stream] = None,
                     for ev in (row.get("evidence") or [])[:4])
                 lines.append(
                     f"| {label} | {_md_cell(row['value'])} | "
-                    f"{_md_cell(_identity_tier_label(row.get('tier', ''), bool(row.get('own'))))} | "
+                    f"{_md_cell(_identity_tier_label(row.get('tier', ''), bool(row.get('own')), bool(row.get('similar_handle'))))} | "
                     f"{_md_cell(', '.join(row['sources']))} | "
                     f"{_md_cell(paths)} | {row['confidence']}{lead} |")
         lines += ["", f"Identity confidence: **{dossier.get('confidence', 0)}%**",
@@ -12257,7 +12314,7 @@ def export_html(case: Case, stream: Optional[Stream] = None,
                 rows_id.append(
                     f"<tr><td>{esc(label)}</td>"
                     f"<td><b>{esc(str(row['value']))}</b></td>"
-                    f"<td>{esc(_identity_tier_label(row.get('tier', ''), bool(row.get('own'))))}</td>"
+                    f"<td>{esc(_identity_tier_label(row.get('tier', ''), bool(row.get('own')), bool(row.get('similar_handle'))))}</td>"
                     f"<td>{esc(', '.join(row['sources']))}</td>"
                     f"<td class=ev>{'<br>'.join(paths)}</td>"
                     f"<td>{row['confidence']}{lead}</td></tr>")
