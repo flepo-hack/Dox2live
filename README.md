@@ -7,7 +7,8 @@ and single URLs. Every page is verified by its own identity fields, related
 profiles are clustered, and the evidence stays in local SQLite.
 
 Every run now builds an **identity card**: real name, location, email,
-phone and links, each with the source that gave it. `--dossier` shows the
+phone and links, each with its source path and a tier that separates the
+target from other accounts. `--dossier` shows the
 card alone in a few seconds. An **exposure block** shows leaked records,
 breach sources, exposed data classes and infostealer logs. `--tool leaks`
 runs only the leak checks. `--trace` follows a chain from one clue to the
@@ -578,16 +579,32 @@ The gaming sources are keyless and direct:
 Every run merges what it can prove into one card:
 
 ```
-  IDENTITY  real data, with its sources
-    name      Sindre Sorhus  [github, github-commits, gitlab] conf=95
-    location  Thailand  [keybase] conf=75
-    email     sindresorhus@gmail.com  [github-commits, github-gpg] conf=96
-    link      https://sindresorhus.com/apps  [github] conf=90
-    identity confidence 80%  7 sources
+  IDENTITY  value · tier · source path · target steam 76561197972495328
+    name      FireSlash  [target · steam-pivot] conf=86
+      ↳ steam 76561197972495328 → steam-pivot  steampowered.example/profile
+    name      Samuel Pitko  [linked · steam-pivot] conf=80
+      ↳ discord_id 123… → steam 76561197972495328 → steam-pivot
+    location  Estonia  [target · steam-pivot] conf=73
+    email     samuel.pitko@gmail.com  [linked · steam-pivot] conf=80
+    summary   Samuel Pitko · Estonia · samuel.pitko@gmail.com
+    verdict   4 linked value(s), 2 same-handle lead(s)
+    identity confidence 80%  4 sources
 ```
 
+Every value carries its **tier** and its **source path**: the target node,
+the identifiers followed to reach it, and the module that returned it.
+
+- **target** — the target's own record or a value equal to the target.
+- **linked** — reached through a real identifier, such as an email, a
+  Discord id, a Steam id or a Roblox id (trace hop or saved pivot).
+- **same handle** — a profile that only shares the handle or name. It stays
+  visible as a lead, never in the top summary when a stronger value exists.
+
 A value from a weak source (a gaming or chat profile with the same handle)
-stays visible but carries a `lead` mark. Leads are not proof.
+stays visible but carries a `lead` mark. Leads are not proof. Commenters,
+friends, groups and server fields never enter the card. The same path and
+tier are saved in JSON (`evidence`, `tier`, `verdict`, `conflicts`) and in
+the case database.
 
 The card reads these fields from the sources that publish them:
 
@@ -595,9 +612,23 @@ The card reads these fields from the sources that publish them:
   emails, SSH key fingerprints and the author name/email in public commits.
 - **GitLab, Codeberg, Docker Hub, Keybase, Chess.com, Steam**: name,
   location, company, website and signed cross-links.
-- **Mastodon**: display name, bio and profile fields such as location.
+- **Mastodon**: display name, bio and profile fields such as location
+  (mastodon.social, mastodon.online, fosstodon.org, hachyderm.io,
+  infosec.exchange).
 - **Gravatar, EmailRep**: name, location and linked accounts for an
-  email target. EmailRep needs `EMAILREP_API_KEY` now.
+  email target. Gravatar reads both the legacy JSON and the v3 profile
+  (verified accounts, job title, company). EmailRep needs
+  `EMAILREP_API_KEY` now.
+- **Hugging Face**: full name, orgs and the public social handles
+  (GitHub, X, LinkedIn, Bluesky, website) as links.
+- **npm**: packages by maintainer and the maintainer email published in
+  the registry metadata.
+- **Roblox**: profile name, bio, groups and previous usernames from the
+  public username-history endpoint.
+- **Stricter values**: handle-like names, lowercase single tokens, digits
+  and underscores are rejected; locations must be short places, not
+  slogans or URLs; emails are syntax-checked and role or image-like
+  addresses are dropped; avatar and tracking links stay out.
 - **Telegram**: public name, bio, subscriber or member count, photo, linked
   channel, contact emails in the bio, `mailto:` links, contacts in the public
   feed (two pages by default, five with `--deep`) and archived snapshots.
@@ -882,9 +913,10 @@ values. Hudson Rock returns masked IPs and masked passwords.
   or have permission to check.
 - Redirects are followed up to five hops. A block (403/429) is recorded as a
   rejection, not as proof the username is absent.
-- The identity card shows the source for every value. Two people can use the
-  same handle, so a name from one site is not proof that it belongs to the
-  owner of another site. Check the sources before you trust a merge.
+- The identity card shows the source path and tier for every value. Two
+  people can use the same handle, so a name from one site is not proof that
+  it belongs to the owner of another site. Check the source path before you
+  trust a merge.
 
 ## Tests
 
@@ -892,7 +924,8 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-298 tests cover signal parsing, verification, bot walls, catch-all probes,
+420 tests cover source paths, tiers, stricter value checks, the new
+sources, signal parsing, verification, bot walls, catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
 truth pass, Spotify TOTP and profile parsing, weak WhatsMyName markers,
 TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,

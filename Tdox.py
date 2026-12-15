@@ -1756,6 +1756,10 @@ class Hit:
     url: str = ""
     confidence: int = 0
     extra: dict = field(default_factory=dict)
+    # The node chain that led to this hit ("steam 7656… → steam-pivot"),
+    # and how close the record is to the target: target, linked or handle.
+    via: str = ""
+    scope: str = ""
 
 
 @dataclass
@@ -1800,6 +1804,11 @@ def db_init(path: Optional[Path] = None):
     conn.execute("""CREATE TABLE IF NOT EXISTS hits (
         case_id TEXT, source TEXT, kind TEXT, title TEXT,
         detail TEXT, url TEXT, confidence INTEGER, extra TEXT)""")
+    hit_cols = [row[1] for row in conn.execute("PRAGMA table_info(hits)")]
+    if "via" not in hit_cols:
+        conn.execute("ALTER TABLE hits ADD COLUMN via TEXT DEFAULT ''")
+    if "scope" not in hit_cols:
+        conn.execute("ALTER TABLE hits ADD COLUMN scope TEXT DEFAULT ''")
     conn.execute("""CREATE TABLE IF NOT EXISTS site_results (
         case_id TEXT, name TEXT, ok INTEGER, reason TEXT)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS site_stats (
@@ -1873,6 +1882,8 @@ def save_case(conn, case):
                 "title": h.title, "detail": h.detail, "url": h.url,
                 "confidence": h.confidence,
                 "extra": json.dumps(_safe_extra(h.extra)),
+                "via": getattr(h, "via", "") or "",
+                "scope": getattr(h, "scope", "") or "",
             }
             conn.execute(f"INSERT INTO hits VALUES ({hph})",
                          tuple(hd.get(c, "") for c in hit_cols))
@@ -1925,6 +1936,8 @@ def load_cases(conn):
                 url=hd.get("url", "") or "",
                 confidence=int(hd.get("confidence", 0) or 0),
                 extra=_j(hd.get("extra"), {}),
+                via=hd.get("via", "") or "",
+                scope=hd.get("scope", "") or "",
             ))
         try:
             result_rows = conn.execute(
@@ -3977,6 +3990,20 @@ async def roblox_groups(session, userid: str, stream, limiter=None):
     return hits
 
 
+def parse_roblox_history(data: Any) -> List[str]:
+    """Previous Roblox usernames from the public username-history endpoint."""
+    rows = data.get("data") if isinstance(data, dict) else None
+    out: List[str] = []
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict):
+            name = str(row.get("name") or row.get("username") or "").strip()
+        else:
+            name = str(row or "").strip()
+        if name and USERNAME_RE.fullmatch(name) and name not in out:
+            out.append(name)
+    return out[:20]
+
+
 async def roblox_lookup(session, userid, stream, limiter=None):
     hits = []
     page = await fetch_page(
@@ -4004,6 +4031,25 @@ async def roblox_lookup(session, userid, stream, limiter=None):
                    "links": [profile_url]})
     await stream.emit(h)
     hits.append(h)
+    hist_page = await fetch_page(
+        session, "GET",
+        f"https://users.roblox.com/v1/users/{userid}/username-history",
+        params={"limit": 20}, limiter=limiter, timeout=10, retries=0)
+    if not hist_page.error and hist_page.status == 200:
+        try:
+            old_names = parse_roblox_history(json.loads(hist_page.body))
+        except Exception:
+            old_names = []
+        if old_names:
+            hist_hit = Hit("roblox-history", "identity",
+                           f"{len(old_names)} old username(s)",
+                           detail="old names=" + ", ".join(old_names[:6]),
+                           url=profile_url, confidence=75,
+                           extra={"roblox_id": str(userid),
+                                  "usernames": old_names[:10],
+                                  "aliases": old_names[:10]})
+            await stream.emit(hist_hit)
+            hits.append(hist_hit)
     hits.extend(await roblox_groups(session, str(userid), stream, limiter))
     return hits
 
@@ -5741,6 +5787,49 @@ def parse_huggingface(data: Any) -> dict:
     }
 
 
+def parse_hf_socials(data: Any) -> dict:
+    """Social handles from a Hugging Face public profile."""
+    handles = data.get("socialHandles") if isinstance(data, dict) else None
+    if not isinstance(handles, dict):
+        return {}
+    out: dict = {}
+    for key, value in handles.items():
+        text = str(value or "").strip().lstrip("@")
+        if text and re.fullmatch(r"[A-Za-z0-9._:/\-]{2,120}", text):
+            out[str(key).strip().lower()[:20]] = text
+    return out
+
+
+def hf_social_links(handles: dict) -> List[str]:
+    """Profile URLs for the social handles of a Hugging Face account."""
+    links: List[str] = []
+    for key, value in (handles or {}).items():
+        value = str(value or "").strip()
+        if not value:
+            continue
+        if value.startswith("http"):
+            url = value
+        elif key in ("twitter", "x"):
+            url = "https://x.com/" + value
+        elif key == "github":
+            url = "https://github.com/" + value
+        elif key == "linkedin":
+            url = "https://www.linkedin.com/in/" + value
+        elif key == "bluesky":
+            url = "https://bsky.app/profile/" + value
+        elif key == "instagram":
+            url = "https://www.instagram.com/" + value
+        elif key == "youtube":
+            url = "https://www.youtube.com/@" + value
+        elif key in ("website", "homepage", "url"):
+            url = value if "://" in value else "https://" + value
+        else:
+            continue
+        if url.startswith("http") and url not in links:
+            links.append(url[:140])
+    return links
+
+
 async def huggingface_full(session, username, stream, limiter=None):
     data = await _json_page(
         session,
@@ -5749,11 +5838,18 @@ async def huggingface_full(session, username, stream, limiter=None):
     info = parse_huggingface(data)
     if not info:
         return []
+    socials = parse_hf_socials(await _json_page(
+        session,
+        f"https://huggingface.co/api/users/{quote(username, safe='')}/socials",
+        limiter=limiter, timeout=12))
+    social_links = hf_social_links(socials)
     parts = []
     if info["name"]:
         parts.append(f"name={info['name'][:60]}")
     if info["orgs"]:
         parts.append(f"orgs={','.join(info['orgs'][:4])}")
+    if socials:
+        parts.append("socials=" + ", ".join(sorted(socials))[:60])
     for label, key in (("models", "models"), ("datasets", "datasets"),
                        ("spaces", "spaces")):
         if info.get(key):
@@ -5762,7 +5858,8 @@ async def huggingface_full(session, username, stream, limiter=None):
         parts.append(f"joined={info['joined']}")
     extra = {"name": info["name"] or None, "orgs": info["orgs"],
              "models": info["models"], "datasets": info["datasets"],
-             "spaces": info["spaces"], "joined": info["joined"]}
+             "spaces": info["spaces"], "joined": info["joined"],
+             "links": social_links, "handles": socials}
     if info["avatar"]:
         extra["avatar"] = info["avatar"]
     hit = Hit("huggingface", "profile:code", info["username"],
@@ -6858,42 +6955,114 @@ async def duolingo_email_search(session, email, stream, limiter=None):
     return [hit]
 
 
+def parse_gravatar_v3(data: Any) -> dict:
+    """Gravatar v3 profile: name, place, work and verified accounts."""
+    out = {"name": "", "location": "", "bio": "", "accounts": [],
+           "links": [], "job_title": "", "company": "", "pronouns": "",
+           "profile_url": ""}
+    if not isinstance(data, dict) or not data:
+        return out
+    first = str(data.get("first_name") or "").strip()
+    last = str(data.get("last_name") or "").strip()
+    out["name"] = (" ".join(part for part in (first, last) if part).strip()
+                   or str(data.get("display_name") or "").strip())
+    out["location"] = str(data.get("location") or "").strip()
+    out["bio"] = str(data.get("description") or "").strip()
+    out["job_title"] = str(data.get("job_title") or "").strip()
+    out["company"] = str(data.get("company") or "").strip()
+    out["pronouns"] = str(data.get("pronouns") or "").strip()
+    out["profile_url"] = str(data.get("profile_url") or "").strip()
+    for row in data.get("verified_accounts") or []:
+        if not isinstance(row, dict):
+            continue
+        url = str(row.get("url") or "").strip()
+        service = str(row.get("service_label") or row.get("service_type")
+                      or row.get("service_icon") or "").strip()
+        if url.startswith("http") or service:
+            out["accounts"].append({
+                "site": service or "verified",
+                "username": str(row.get("username") or ""),
+                "url": url[:140]})
+        if url.startswith("http") and url not in out["links"]:
+            out["links"].append(url[:140])
+    for row in data.get("links") or []:
+        value = (str(row.get("url") or row.get("value") or "")
+                 if isinstance(row, dict) else str(row or ""))
+        value = value.strip()
+        if value.startswith("http") and value not in out["links"]:
+            out["links"].append(value[:140])
+    return out
+
+
 async def gravatar_check(session, email, stream, limiter=None):
-    """Gravatar profile JSON: display name, bio, linked accounts."""
-    digest = hashlib.md5(email.strip().lower().encode("utf-8")).hexdigest()
+    """Gravatar profile JSON (legacy MD5 and v3 SHA-256), names and links.
+
+    The legacy endpoint carries display name, place and urls. The v3
+    profile adds verified accounts and work fields. Both are public.
+    """
+    email = str(email or "").strip().lower()
+    digest = hashlib.md5(email.encode("utf-8")).hexdigest()
+    sha256 = hashlib.sha256(email.encode("utf-8")).hexdigest()
     page = await fetch_page(
         session, "GET", f"https://gravatar.com/{digest}.json",
         limiter=limiter, timeout=10, use_cache=False)
-    if page.error or page.status != 200:
+    profile = {}
+    if not page.error and page.status == 200:
+        try:
+            data = json.loads(page.body)
+        except Exception:
+            data = {}
+        entries = data.get("entry") if isinstance(data, dict) else None
+        if isinstance(entries, list) and entries \
+                and isinstance(entries[0], dict):
+            profile = entries[0]
+    v3_page = await fetch_page(
+        session, "GET", f"https://api.gravatar.com/v3/profiles/{sha256}",
+        limiter=limiter, timeout=10, use_cache=False)
+    v3 = {}
+    if not v3_page.error and v3_page.status == 200:
+        try:
+            v3 = parse_gravatar_v3(json.loads(v3_page.body))
+        except Exception:
+            v3 = {}
+    if not profile and not v3:
         return []
-    try:
-        data = json.loads(page.body)
-    except Exception:
-        return []
-    entries = data.get("entry") if isinstance(data, dict) else None
-    if not isinstance(entries, list) or not entries:
-        return []
-    profile = entries[0] if isinstance(entries[0], dict) else {}
     accounts = []
     for account in profile.get("accounts") or []:
         if isinstance(account, dict) and account.get("shortname"):
             accounts.append({"site": account.get("shortname"),
                              "username": account.get("username"),
                              "url": account.get("url")})
+    for account in v3.get("accounts") or []:
+        if not any((row.get("url") and row.get("url") == account.get("url"))
+                   or (row.get("site") == account.get("site")
+                       and row.get("username") == account.get("username"))
+                   for row in accounts):
+            accounts.append(account)
     name_obj = profile.get("name") if isinstance(profile.get("name"), dict) else {}
     name = str(profile.get("displayName")
-               or name_obj.get("formatted") or "").strip()
-    about = str(profile.get("aboutMe") or "").strip()
-    location = str(profile.get("currentLocation") or "").strip()
+               or name_obj.get("formatted") or "").strip() \
+        or str(v3.get("name") or "").strip()
+    about = str(profile.get("aboutMe") or "").strip() \
+        or str(v3.get("bio") or "").strip()
+    location = str(profile.get("currentLocation") or "").strip() \
+        or str(v3.get("location") or "").strip()
     links: List[str] = []
     for row in profile.get("urls") or []:
         value = str((row or {}).get("value") or "").strip() \
             if isinstance(row, dict) else ""
         if value.startswith("http") and value not in links:
             links.append(value[:120])
+    for value in v3.get("links") or []:
+        if value.startswith("http") and value not in links:
+            links.append(value[:140])
     parts = [f"hash={digest[:16]}"]
     if name:
         parts.append(f"name={name}")
+    if v3.get("job_title"):
+        parts.append(f"job={v3['job_title'][:40]}")
+    if v3.get("company"):
+        parts.append(f"company={v3['company'][:40]}")
     if location:
         parts.append(f"location={location}")
     if about:
@@ -6903,14 +7072,20 @@ async def gravatar_check(session, email, stream, limiter=None):
             str(row["site"]) for row in accounts[:6]))
     hit = Hit("gravatar", "enriched", name or email,
               detail="  ".join(parts),
-              url=profile.get("profileUrl") or f"https://gravatar.com/{digest}",
+              url=(profile.get("profileUrl") or v3.get("profile_url")
+                   or f"https://gravatar.com/{digest}"),
               confidence=90,
-              extra={"md5": digest, "display_name": name, "name": name,
+              extra={"md5": digest, "sha256": sha256,
+                     "display_name": name, "name": name,
                      "location": location, "urls": links,
                      "preferred_username": str(
                          profile.get("preferredUsername") or ""),
                      "bio": about, "accounts": accounts,
-                     "avatar": profile.get("thumbnailUrl")})
+                     "job_title": v3.get("job_title", ""),
+                     "company": v3.get("company", ""),
+                     "pronouns": v3.get("pronouns", ""),
+                     "avatar": (profile.get("thumbnailUrl")
+                                or v3.get("avatar_url"))})
     await stream.emit(hit)
     return [hit]
 
@@ -7587,7 +7762,7 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
 
 
 async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
-                     target=""):
+                     target="", target_type=""):
     """Search every clue the scan already found. Two rounds, bounded.
 
     An email gives Gravatar, breach sources, GitHub and the mail hosts. A
@@ -7644,6 +7819,16 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
     counts = {"email": 0, "name": 0, "ip": 0, "domain": 0,
               "steam": 0, "roblox": 0}
     caps = PIVOT_CAPS_DEEP if CFG.deep else PIVOT_CAPS
+    origin = (f"{target_type or detect_target_type(target)} {target}"
+              if target else "")
+
+    def tag(batch: List[Hit], start: int, label: str, scope: str) -> None:
+        for tagged in batch[start:]:
+            if not tagged.via:
+                tagged.via = f"{origin} → {label}" if origin else label
+            if not tagged.scope:
+                tagged.scope = scope
+
     current: List[Hit] = list(hits)
     for _round in range(2):
         found = _pivot_buckets(current)
@@ -7663,8 +7848,10 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             if not CFG.quiet:
                 print(f"\n  {c('33', '⟳ pivot email=' + email)}",
                       file=sys.stderr)
+            start = len(batch)
             batch.extend(await identity_pass_email(session, email, stream,
                                                    limiter))
+            tag(batch, start, f"email {email}", "linked")
         for name in work.get("name", []):
             seen["name"].add(name.lower())
             counts["name"] += 1
@@ -7672,7 +7859,9 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             if not CFG.quiet:
                 print(f"\n  {c('33', '⟳ pivot name=' + name)}",
                       file=sys.stderr)
+            start = len(batch)
             batch.extend(await identity_pass(session, name, stream, limiter))
+            tag(batch, start, f"username {name}", "handle")
         for ip in work.get("ip", []):
             seen["ip"].add(ip)
             counts["ip"] += 1
@@ -7680,7 +7869,9 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             if not CFG.quiet:
                 print(f"\n  {c('33', '⟳ pivot ip=' + ip)}",
                       file=sys.stderr)
+            start = len(batch)
             batch.extend(await ip_full(session, ip, stream, limiter))
+            tag(batch, start, f"ip {ip}", "linked")
         for domain in work.get("domain", []):
             seen["domain"].add(domain.lower())
             counts["domain"] += 1
@@ -7688,8 +7879,10 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             if not CFG.quiet:
                 print(f"\n  {c('33', '⟳ pivot domain=' + domain)}",
                       file=sys.stderr)
+            start = len(batch)
             batch.extend(await dns_full(session, domain, stream, limiter))
             batch.extend(await security_txt(session, domain, stream, limiter))
+            tag(batch, start, f"domain {domain}", "linked")
         for steam in work.get("steam", []):
             seen["steam"].add(steam.lower())
             counts["steam"] += 1
@@ -7697,7 +7890,9 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             if not CFG.quiet:
                 print(f"\n  {c('33', '⟳ pivot steam=' + steam)}",
                       file=sys.stderr)
+            start = len(batch)
             batch.extend(await steam_full(session, steam, stream, limiter))
+            tag(batch, start, f"steam {steam}", "linked")
         for roblox in work.get("roblox", []):
             seen["roblox"].add(roblox.lower())
             counts["roblox"] += 1
@@ -7705,7 +7900,9 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             if not CFG.quiet:
                 print(f"\n  {c('33', '⟳ pivot roblox=' + roblox)}",
                       file=sys.stderr)
+            start = len(batch)
             batch.extend(await roblox_any(session, roblox, stream, limiter))
+            tag(batch, start, f"roblox {roblox}", "linked")
         for hit in batch:
             hit.extra.setdefault("pivot", True)
         pivot_hits.extend(batch)
@@ -8113,6 +8310,26 @@ async def trace_chain(session, target, target_type, stream, limiter=None,
         node_hits = await trace_node(session, kind, value, stream, limiter,
                                      deep)
         ranked = sort_hits(dedupe_hits(node_hits))
+        # Every hit keeps the chain that reached it, so the card can show
+        # which account and which earlier identifier produced each value.
+        label = f"{kind} {_clip(str(value), 64)}"
+        parent_chain = (steps[parent].get("chain")
+                        if parent is not None and 0 <= parent < len(steps) else "")
+        node_chain = f"{parent_chain} → {label}" if parent_chain else label
+        if weak or kind == "username":
+            # A username is a shared handle, not proof of the same person.
+            node_scope = "handle"
+        elif level <= 1:
+            node_scope = "target"
+        else:
+            node_scope = "linked"
+        for node_hit in node_hits:
+            if not isinstance(node_hit, Hit):
+                continue
+            if not node_hit.via:
+                node_hit.via = node_chain
+            if not node_hit.scope:
+                node_hit.scope = node_scope
         # The node's own profile hit carries the canonical account id. That
         # account was just read, so its id must not become a second hop.
         own_source = {"steam": "steam-pivot",
@@ -8127,6 +8344,7 @@ async def trace_chain(session, target, target_type, stream, limiter=None,
         index = len(steps)
         step = {"depth": level, "kind": kind, "value": value,
                 "from": via, "parent": parent, "lead": bool(weak),
+                "label": label, "chain": node_chain,
                 "total_hits": len(ranked),
                 "hits": [{"source": hit.source, "title": hit.title,
                           "detail": hit.detail, "url": hit.url,
@@ -8587,22 +8805,33 @@ async def npm_full(session, username, stream, limiter=None):
     if not isinstance(data, dict):
         return []
     packages = []
+    emails: List[str] = []
     for item in data.get("objects") or []:
         package = item.get("package") if isinstance(item, dict) else None
         if not isinstance(package, dict) or not package.get("name"):
             continue
-        maintainers = [m.get("username") for m in
-                       (package.get("maintainers") or [])
+        maintainers = [m for m in (package.get("maintainers") or [])
                        if isinstance(m, dict)]
-        if username.lower() not in [str(m).lower() for m in maintainers]:
+        names = [str(m.get("username") or "") for m in maintainers]
+        if username.lower() not in [name.lower() for name in names]:
             continue
         packages.append(package["name"])
+        # npm publishes the maintainer email in the registry metadata.
+        for row in maintainers:
+            if str(row.get("username") or "").lower() != username.lower():
+                continue
+            email = str(row.get("email") or "").strip().lower()
+            if "@" in email and email not in emails:
+                emails.append(email)
     if not packages:
         return []
-    hit = Hit("npm", "profile:code", username,
-              detail=f"packages={len(packages)}  {', '.join(packages[:4])}"[:160],
+    detail = f"packages={len(packages)}  {', '.join(packages[:4])}"[:160]
+    if emails:
+        detail = (f"email={emails[0]}  " + detail)[:180]
+    hit = Hit("npm", "profile:code", username, detail=detail,
               url=f"https://www.npmjs.com/~{username}", confidence=90,
-              extra={"packages": packages[:20], "count": len(packages)})
+              extra={"packages": packages[:20], "count": len(packages),
+                     "emails": emails[:5]})
     await stream.emit(hit)
     return [hit]
 
@@ -9700,7 +9929,7 @@ IDENTITY_WEIGHTS = {
     "crates": 2, "twitch": 2, "duolingo": 2, "threads": 2,
     "soundcloud": 3, "snapchat": 3, "openpgp": 3,
     "pgp-keyserver": 3, "proton-pgp": 3, "orcid": 3,
-    "duolingo-email": 3,
+    "duolingo-email": 3, "roblox-history": 1,
 }
 IDENTITY_PRIORITY = {
     "security-txt": 3, "telegram-site": 3, "urlscan": 2, "kick": 3,
@@ -9718,15 +9947,46 @@ IDENTITY_PRIORITY = {
     "crates": 2, "twitch": 2, "duolingo": 2, "threads": 3,
     "soundcloud": 3, "snapchat": 2, "openpgp": 4,
     "pgp-keyserver": 4, "proton-pgp": 4, "orcid": 4,
-    "duolingo-email": 3,
+    "duolingo-email": 3, "roblox-history": 1,
 }
 IDENTITY_SKIP = {"unknown", "none", "null", "n/a", "na", "private",
                  "hidden", "not set", "unnamed organization", "profile",
-                 "user", "home", "search",
-                 "login", "github", "steam", "discord", "twitter",
-                 "instagram", "facebook", "tiktok", "youtube", "spotify"}
+                 "user", "member", "guest", "admin", "moderator",
+                 "owner", "staff", "official", "channel", "account",
+                 "anonymous", "anon", "deleted", "undefined", "test",
+                 "home", "search", "login", "signin", "signup",
+                 "github", "steam", "discord", "twitter", "instagram",
+                 "facebook", "tiktok", "youtube", "spotify"}
 IDENTITY_EMAIL_SKIP = ("noreply", "no-reply", "example.com", "example.org",
-                       "@localhost", "sentry.io")
+                       "example.net", "@localhost", "sentry.io",
+                       "users.noreply", "your@", "name@", "email@",
+                       "test@", "user@example", "@2x.", "@3x.")
+IDENTITY_EMAIL_SKIP_TLDS = {"png", "jpg", "jpeg", "gif", "webp", "svg",
+                            "ico", "bmp", "js", "css", "woff", "woff2",
+                            "ttf", "pdf", "exe", "zip", "mp4", "mp3",
+                            "json", "html", "htm", "php", "txt", "xml"}
+IDENTITY_EMAIL_RE = re.compile(
+    r"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9]"
+    r"(?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+IDENTITY_LOCATION_SKIP = {"worldwide", "world", "earth", "internet",
+                          "everywhere", "somewhere", "nowhere", "unknown",
+                          "not set", "private", "hidden", "home", "remote",
+                          "online", "none", "null", "n/a", "na", "global",
+                          "cyberspace", "the world", "the internet",
+                          "discord", "github", "steam", "roblox"}
+IDENTITY_TIER_RANK = {"target": 3, "linked": 2, "handle": 1}
+IDENTITY_LINK_SKIP_PARTS = ("/share", "/sharer", "/intent/", "/pin/create",
+                            "utm_", "gravatar.com/avatar", "/avatars/",
+                            "profile_images", "pbs.twimg.com", "twimg.com",
+                            "cdn.discordapp.com", "yt3.ggpht.com",
+                            "s.gravatar.com", "fbcdn.net", "googleusercontent",
+                            "steamstatic.com/economy", "economy/emoticon",
+                            "/emoticons/", "steamcommunity.com/tradeoffer",
+                            "/tradeoffer/")
+IDENTITY_LINK_SKIP_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp",
+                          ".svg", ".ico", ".bmp", ".mp4", ".webm", ".css",
+                          ".js", ".woff", ".woff2", ".pdf", ".zip")
 
 
 def strip_tags(value: Any) -> str:
@@ -9918,7 +10178,8 @@ async def mastodon_profile(session, username, stream, limiter=None):
     """Display name, bio and profile fields (location, links) of a Mastodon
     account, from the public API of two large instances."""
     hits: List[Hit] = []
-    for instance in ("mastodon.social", "mastodon.online"):
+    for instance in ("mastodon.social", "mastodon.online", "fosstodon.org",
+                     "hachyderm.io", "infosec.exchange"):
         account = await _json_page(
             session, f"https://{instance}/api/v1/accounts/lookup",
             params={"acct": username}, limiter=limiter)
@@ -9971,7 +10232,11 @@ async def identity_pass(session, username, stream, limiter=None):
         mastodon_profile(session, username, stream, limiter),
         keybase_proofs(session, username, stream),
         steam_vanity(session, username, stream, limiter),
+        lichess_full(session, username, stream, limiter),
         chesscom_full(session, username, stream, limiter),
+        npm_full(session, username, stream, limiter),
+        pypi_full(session, username, stream, limiter),
+        roblox_username(session, username, stream, limiter),
         devto_full(session, username, stream, limiter),
         codeforces_full(session, username, stream, limiter),
         leetcode_full(session, username, stream, limiter),
@@ -10052,6 +10317,47 @@ def _identity_clean(value: Any, handle: str = "") -> str:
     return text
 
 
+def _identity_name(value: Any, handle: str = "") -> str:
+    """A plausible personal name, not a handle, slogan or placeholder."""
+    text = _identity_clean(value, handle)
+    if not text or "@" in text:
+        return ""
+    if "_" in text or "|" in text or any(ch.isdigit() for ch in text):
+        return ""
+    tokens = text.split()
+    if len(tokens) > 6:
+        return ""
+    if any(token.lower().strip(".,'") in IDENTITY_SKIP for token in tokens):
+        return ""
+    if any(token.lower().startswith("www.") for token in tokens):
+        return ""
+    if len(re.findall(r"[^\W\d_]", text)) < 2:
+        return ""
+    if len(tokens) == 1 and text.islower():
+        # One lowercase token is a username, not a person's name.
+        return ""
+    if re.search(r"(.)\1{4,}", text):
+        return ""
+    return text
+
+
+def _identity_location(value: Any, handle: str = "") -> str:
+    """A short place name, not a slogan, URL or server field."""
+    text = _identity_clean(value, handle)
+    if not text or "@" in text:
+        return ""
+    if len(text) > 64 or len(text.split()) > 5:
+        return ""
+    low = text.lower()
+    if low in IDENTITY_LOCATION_SKIP:
+        return ""
+    if re.search(r"(?:https?|www\.|\.(?:com|net|org|io|dev|me)\b)", low):
+        return ""
+    if re.fullmatch(r"[\d\s.,+-]+", text):
+        return ""
+    return text
+
+
 def _identity_emails(hit: Hit) -> List[str]:
     extra = hit.extra or {}
     found: List[str] = []
@@ -10066,12 +10372,20 @@ def _identity_emails(hit: Hit) -> List[str]:
     found.extend(extract_emails(text))
     out: List[str] = []
     for email in found:
-        email = email.strip().strip(".,;:").lower()
-        if "@" not in email or not 6 <= len(email) <= 80:
+        email = email.strip().strip(".,;:()[]<>\"'").lower()
+        if not 6 <= len(email) <= 80:
+            continue
+        if not IDENTITY_EMAIL_RE.fullmatch(email):
+            continue
+        local, _, domain = email.partition("@")
+        if local.startswith(".") or local.endswith(".") or ".." in local:
+            continue
+        if domain.rsplit(".", 1)[-1] in IDENTITY_EMAIL_SKIP_TLDS:
             continue
         if any(skip in email for skip in IDENTITY_EMAIL_SKIP):
             continue
-        if email.split("@", 1)[0] in IDENTITY_ROLE_EMAILS:
+        role = local.split("+", 1)[0]
+        if role in IDENTITY_ROLE_EMAILS:
             continue
         if email not in out:
             out.append(email)
@@ -10103,8 +10417,16 @@ def _identity_links(hit: Hit) -> List[str]:
         url = url.strip().rstrip(".,)")
         if not url.startswith("http") or url in clean:
             continue
-        host = urlparse(url).netloc
+        parsed = urlparse(url)
+        host = (parsed.netloc or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
         if "." not in host or " " in url or len(url) < 12:
+            continue
+        low = url.lower()
+        if any(part in low for part in IDENTITY_LINK_SKIP_PARTS):
+            continue
+        if (parsed.path or "").lower().endswith(IDENTITY_LINK_SKIP_EXT):
             continue
         clean.append(url)
     return clean[:10]
@@ -10123,9 +10445,18 @@ def _identity_bio(hit: Hit) -> str:
                  "profile exists", "live on kick", "github gist",
                  "codechef user profile", "is now on keybase",
                  "join over", "follow their code", "number one paste tool",
-                 "streams live on twitch"):
+                 "streams live on twitch", "enable cookies", "enable javascript",
+                 "we use cookies", "privacy policy", "terms of service",
+                 "all rights reserved", "sign in to view", "log in to view",
+                 "loading…", "loading...", "soundcloud is an audio platform",
+                 "share the sounds you create", "twitch is the world",
+                 "spotify is a digital music", "github is where people build",
+                 "official youtube channel", "the world's music",
+                 "stream and download"):
         if junk in low:
             return ""
+    if len(re.sub(r"https?://\S+", "", text).strip(" -–—|,.")) < 6:
+        return ""
     return text
 
 
@@ -10146,33 +10477,96 @@ def _identity_phones(hit: Hit) -> List[str]:
     return out[:5]
 
 
+def _identity_target_label(case: Case) -> str:
+    target = str(case.target or "").strip()
+    kind = str(case.target_type or "").strip()
+    if kind and target:
+        return f"{kind} {target}"
+    return kind or target
+
+
+def _identity_hit_scope(case: Case, hit: Hit) -> str:
+    """target = the target's own record. linked = reached by a real
+    identifier. handle = same handle or name, not proof."""
+    extra = hit.extra or {}
+    if hit.source in IDENTITY_RELATED_SOURCES or extra.get("related"):
+        return "related"
+    scope = str(hit.scope or "").strip().lower()
+    if scope in IDENTITY_TIER_RANK:
+        return scope
+    if hit.via:
+        target = str(case.target or "").strip().lower()
+        values = []
+        for part in str(hit.via).split("→"):
+            part = part.strip()
+            values.append((part.split(" ", 1)[1] if " " in part
+                           else part).strip().lower())
+        if len(values) > 1 or (target and target not in values):
+            return "linked"
+    if case.target_type == "username":
+        return "handle"
+    return "target"
+
+
+def _identity_chain(case: Case, hit: Hit) -> str:
+    """The full path from the target to the source of one hit."""
+    target = str(case.target or "").strip()
+    target_label = _identity_target_label(case)
+    via = str(hit.via or "").strip()
+    if via:
+        values = []
+        for part in via.split("→"):
+            part = part.strip()
+            values.append((part.split(" ", 1)[1] if " " in part
+                           else part).strip().lower())
+        if target_label and target and target.lower() not in values:
+            via = f"{target_label} → {via}"
+    else:
+        via = target_label
+    return f"{via} → {hit.source}" if via else hit.source
+
+
 def build_identity(case: Case) -> dict:
-    """Merge every hit into one identity card with sources per value."""
+    """Merge every hit into one identity card with a source path per value."""
     handle = (case.target or "").strip()
+    handle_low = handle.lower()
+    target_label = _identity_target_label(case)
     buckets: Dict[str, Dict[str, dict]] = {
         "names": {}, "locations": {}, "emails": {}, "phones": {},
         "links": {}, "bios": {},
     }
 
-    def add(bucket: str, value: str, source: str, weight: int) -> None:
-        entry = buckets[bucket].get(value)
+    def add(bucket: str, value: str, source: str, weight: int,
+            evidence: dict) -> None:
+        key = value if bucket == "links" else value.casefold()
+        own = bool(handle) and value.strip().lower() == handle_low
+        entry = buckets[bucket].get(key)
         if entry is None:
-            entry = {"value": value, "sources": [], "weight": 0,
-                     "priority": 1,
-                     "own": value.strip().lower() == handle.lower()}
-            buckets[bucket][value] = entry
+            entry = {"value": value, "sources": [], "evidence": [],
+                     "weight": 0, "priority": 1, "own": own, "tiers": []}
+            buckets[bucket][key] = entry
+        elif own:
+            entry["own"] = True
         entry["priority"] = max(entry["priority"],
                                 IDENTITY_PRIORITY.get(source, 1))
         if source not in entry["sources"]:
             entry["sources"].append(source)
             entry["weight"] += weight
+        tier = evidence.get("tier") or "handle"
+        if tier not in entry["tiers"]:
+            entry["tiers"].append(tier)
+        ekey = (evidence.get("source"), evidence.get("path"),
+                evidence.get("url"))
+        if not any((row.get("source"), row.get("path"), row.get("url"))
+                   == ekey for row in entry["evidence"]):
+            entry["evidence"].append(evidence)
 
     for hit in case.hits:
-        # A commenter, a friend, a group affiliate or a group is someone else
-        # or an organisation. Their names must never land on this card.
-        if hit.source in IDENTITY_RELATED_SOURCES:
+        # A commenter, a friend, a group affiliate, a group or a server is
+        # someone else or an organisation. Never put them on this card.
+        scope = _identity_hit_scope(case, hit)
+        if scope == "related":
             continue
-        # Server locations belong to the host, not to the person.
         if case.target_type != "ip" and hit.source in IDENTITY_TECH_SOURCES:
             continue
         extra = hit.extra or {}
@@ -10180,42 +10574,68 @@ def build_identity(case: Case) -> dict:
             continue
         source = hit.source
         weight = IDENTITY_WEIGHTS.get(source, 1)
+        via = str(hit.via or "").strip() or target_label
+        evidence = {
+            "source": source, "tier": scope,
+            "path": _clip(_identity_chain(case, hit), 180),
+            "via": _clip(via, 160), "url": str(hit.url or "")[:200],
+            "detail": _clip(hit.detail or "", 100),
+            "confidence": int(hit.confidence or 0),
+        }
+
+        def put(bucket: str, value: str) -> None:
+            add(bucket, value, source, weight, dict(evidence))
+
         for key in IDENTITY_NAME_KEYS:
-            value = _identity_clean(extra.get(key), handle)
+            value = _identity_name(extra.get(key), handle)
             if value:
-                add("names", value, source, weight)
-        location = _identity_clean(extra.get("location"), handle)
+                put("names", value)
+        location = _identity_location(extra.get("location"), handle)
         if not location:
-            parts = [_identity_clean(extra.get(key), handle)
+            parts = [_identity_location(extra.get(key), handle)
                      for key in ("city", "country")]
             location = ", ".join(part for part in parts if part)
         if location:
-            add("locations", location, source, weight)
+            put("locations", location)
         for email in _identity_emails(hit):
-            add("emails", email, source, weight)
+            put("emails", email)
         for phone in _identity_phones(hit):
-            add("phones", phone, source, weight)
+            put("phones", phone)
         for link in _identity_links(hit):
-            add("links", link, source, weight)
+            put("links", link)
         bio = _identity_bio(hit)
         if bio:
-            add("bios", bio, source, weight)
+            put("bios", bio)
+
+    def tier_of(entry: dict) -> str:
+        return max(entry.get("tiers") or ["handle"],
+                   key=lambda tier: IDENTITY_TIER_RANK.get(tier, 0))
 
     def rank(name: str, base: int, per: int, cap: int) -> List[dict]:
         rows = []
         for entry in buckets[name].values():
+            tier = tier_of(entry)
             confidence = min(cap, base + per * (len(entry["sources"]) - 1)
                              + min(3, entry["weight"]) * 4
-                             + 6 * (entry["priority"] - 1))
+                             + 6 * (entry["priority"] - 1)
+                             + {"target": 6, "linked": 3}.get(tier, 0))
             if entry.get("own"):
                 # The value is the target itself, not a shared handle.
                 confidence = max(confidence, 90)
+            evidence = sorted(
+                entry["evidence"],
+                key=lambda row: (-IDENTITY_TIER_RANK.get(row["tier"], 0),
+                                 -row.get("confidence", 0),
+                                 row.get("source", "")))
             rows.append({"value": entry["value"],
                          "sources": entry["sources"],
                          "priority": entry["priority"],
                          "own": bool(entry.get("own")),
+                         "tier": tier,
+                         "evidence": evidence,
                          "confidence": confidence})
-        rows.sort(key=lambda row: (-row["priority"], -len(row["sources"]),
+        rows.sort(key=lambda row: (-IDENTITY_TIER_RANK.get(row["tier"], 0),
+                                   -row["priority"], -len(row["sources"]),
                                    -row["confidence"], row["value"].lower()))
         return rows
 
@@ -10225,6 +10645,12 @@ def build_identity(case: Case) -> dict:
     emails = rank("emails", 60, 12, 96)
     phones = rank("phones", 55, 10, 90)
     links = rank("links", 55, 10, 90)
+
+    def strong(row: dict) -> bool:
+        return (bool(row.get("own"))
+                or row.get("tier") in ("target", "linked")
+                or row.get("confidence", 0) >= 70)
+
     score = 0
     for rows, points in ((names, 40), (locations, 15), (emails, 25),
                          (links, 10), (phones, 10), (bios, 10)):
@@ -10232,25 +10658,74 @@ def build_identity(case: Case) -> dict:
             score += points
     if names and names[0]["sources"] and len(names[0]["sources"]) > 1:
         score = min(97, score + 5)
-    strong_names = {row["value"].lower() for row in names
-                    if row["priority"] >= 3}
-    if len(strong_names) > 2:
+    strong_names = [row["value"] for row in names
+                    if row["priority"] >= 3]
+    distinct_names = {value.lower() for value in strong_names}
+    conflicts: List[str] = []
+    if len(distinct_names) >= 2:
+        conflicts.append(
+            f"{len(distinct_names)} different strong names: "
+            + ", ".join(strong_names)[:120])
+    if len(distinct_names) > 2:
         # Three firm, different names are three people or a nickname pile.
         # Say so with a lower score instead of selling one identity.
         score = min(score, 80)
-    summary_bits = []
-    if names:
-        summary_bits.append(names[0]["value"])
-    if locations:
-        summary_bits.append(locations[0]["value"])
-    if emails:
-        summary_bits.append(emails[0]["value"])
+    for label, rows in (("location", locations), ("email", emails)):
+        firm = [row["value"] for row in rows
+                if strong(row) and not row["own"]]
+        if len(firm) > 2:
+            conflicts.append(f"{len(firm)} different {label}s: "
+                             + ", ".join(firm)[:120])
+    all_rows = names + bios + locations + emails + phones + links
+    lead_count = sum(1 for row in all_rows if not strong(row))
+    tier_counts = {"target": 0, "linked": 0, "handle": 0}
+    for row in all_rows:
+        tier_counts[row["tier"]] = tier_counts.get(row["tier"], 0) + 1
+    verified = tier_counts["target"] + tier_counts["linked"]
+
+    def top(rows: List[dict]) -> Optional[dict]:
+        if not rows:
+            return None
+        for row in rows:
+            if strong(row):
+                return row
+        return rows[0]
+
+    picked = [row for row in (top(names), top(locations), top(emails))
+              if row]
+    summary_bits = [row["value"] for row in picked]
+    if picked and not any(strong(row) for row in picked):
+        summary = "same handle, not proof: " + " · ".join(summary_bits)
+    elif summary_bits:
+        summary = " · ".join(summary_bits)
+        if any(not strong(row) for row in picked):
+            summary += " · lead only"
+    else:
+        summary = ""
+    verdict_bits = []
+    if tier_counts["target"]:
+        verdict_bits.append(f"{tier_counts['target']} target value(s)")
+    if tier_counts["linked"]:
+        verdict_bits.append(f"{tier_counts['linked']} linked value(s)")
+    if tier_counts["handle"]:
+        verdict_bits.append(f"{tier_counts['handle']} same-handle value(s)")
+    if lead_count:
+        verdict_bits.append(f"{lead_count} weak lead(s)")
+    verdict = ", ".join(verdict_bits) or "no public identity fields"
+    if conflicts:
+        verdict += "; " + "; ".join(conflicts)
+    if not verified and tier_counts["handle"]:
+        verdict += "; same handle only, not proof"
     return {
         "found": bool(names or bios or emails or locations or phones or links),
+        "target": {"type": case.target_type, "value": case.target},
         "names": names, "bios": bios, "locations": locations,
         "emails": emails, "phones": phones, "links": links,
         "confidence": min(97, score),
-        "summary": " · ".join(summary_bits),
+        "summary": summary,
+        "verdict": verdict,
+        "conflicts": conflicts,
+        "lead_count": lead_count,
         "sources": sorted({source for rows in (names, bios, locations,
                                                emails, phones, links)
                             for row in rows for source in row["sources"]}),
@@ -10312,11 +10787,29 @@ def render_exposure(case: Case) -> None:
     print()
 
 
+def _identity_tier_label(tier: str, own: bool = False) -> str:
+    if own:
+        return "target"
+    return {"target": "target", "linked": "linked",
+            "handle": "same handle"}.get(str(tier or ""), "same handle")
+
+
+def _identity_row_is_lead(case: Case, row: dict) -> bool:
+    return (row.get("tier") == "handle" and not row.get("own")
+            and row.get("confidence", 0) < 70
+            and case.target_type == "username")
+
+
 def render_dossier(case: Case) -> None:
     dossier = case.dossier or {}
     if not dossier.get("found"):
         return
-    print(f"  {c('36', 'IDENTITY')}  {c('90', 'real data, with its sources')}")
+    target = dossier.get("target") or {}
+    target_text = ""
+    if target.get("value"):
+        target_text = (f" · target {target.get('type', '')} "
+                       f"{_clip(str(target.get('value')), 44)}")
+    print(f"  {c('36', 'IDENTITY')}  {c('90', 'value · tier · source path' + target_text)}")
     sources_seen = len(dossier.get("sources") or [])
     weak_seen = False
     for label, key in IDENTITY_ROWS:
@@ -10324,13 +10817,26 @@ def render_dossier(case: Case) -> None:
         width = 86 if label == "bio" else 58
         for row in rows[:3]:
             sources = ", ".join(row["sources"][:3])
+            tier = _identity_tier_label(row.get("tier", "handle"),
+                                        bool(row.get("own")))
             value = c("1", _clip(row["value"], width))
-            note = f"  [{sources}] conf={row['confidence']}"
-            if (row["confidence"] < 70 and not row.get("own")
-                    and case.target_type == "username"):
+            note = f"  [{tier} · {sources}] conf={row['confidence']}"
+            if _identity_row_is_lead(case, row):
                 note += " · lead"
                 weak_seen = True
             print(f"    {label:<9} {value}{c('90', note)}")
+            for ev in (row.get("evidence") or [])[:3]:
+                path = _clip(str(ev.get("path") or ev.get("via") or ""), 112)
+                ev_tier = _identity_tier_label(ev.get("tier", ""))
+                line = f"      ↳ {c('90', '[' + ev_tier + '] ' + path)}"
+                url = str(ev.get("url") or "")
+                if url.startswith("http"):
+                    line += "  " + c("34", _clip(url, 64))
+                print(line)
+    if dossier.get("summary"):
+        print(f"    {c('90', 'summary')}   {_clip(str(dossier['summary']), 110)}")
+    if dossier.get("verdict"):
+        print(f"    {c('90', 'verdict')}   {_clip(str(dossier['verdict']), 110)}")
     score = str(dossier.get("confidence", 0)) + "%"
     tail = " · lead = same handle, not proof" if weak_seen else ""
     print(f"    {c('90', 'identity confidence')} {c('33', score)}  "
@@ -10890,6 +11396,11 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                                 session, name, stream, limiter))
                             for hit in name_hits:
                                 hit.extra["via"] = f"email:{name}"
+                                if not hit.via:
+                                    hit.via = (f"email {target} → "
+                                               f"username {name}")
+                                if not hit.scope:
+                                    hit.scope = "handle"
                             hits.extend(name_hits)
                             summary = Hit(
                                 "email-pivot", "pivot",
@@ -10923,6 +11434,11 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                                 session, name, stream, limiter))
                             for hit in name_hits:
                                 hit.extra["via"] = f"discord:{name}"
+                                if not hit.via:
+                                    hit.via = (f"discord_id {target} → "
+                                               f"username {name}")
+                                if not hit.scope:
+                                    hit.scope = "handle"
                             hits.extend(name_hits)
                             summary = Hit(
                                 "discord-pivot", "pivot",
@@ -10996,7 +11512,8 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                 hits.extend(await auto_pivot(
                     session, hits, stream, limiter,
                     cap=60 if CFG.deep else 20,
-                    crawl=5 if CFG.deep else 0, target=target))
+                    crawl=5 if CFG.deep else 0, target=target,
+                    target_type=target_type))
                 hits = dedupe_hits(hits)
 
     finally:
@@ -11527,19 +12044,28 @@ def export_markdown(case: Case, stream: Optional[Stream] = None,
     dossier = case.dossier or {}
     if dossier.get("found"):
         lines += ["", "## Identity (real data)", "",
-                  "| field | value | sources | confidence |",
-                  "| --- | --- | --- | --- |"]
+                  "| field | value | tier | sources | source path | confidence |",
+                  "| --- | --- | --- | --- | --- | --- |"]
         for label, key in IDENTITY_ROWS:
             for row in (dossier.get(key) or [])[:5]:
-                lead = (" (lead)" if row["confidence"] < 70
-                        and not row.get("own")
-                        and case.target_type == "username" else "")
+                lead = (" (lead)" if _identity_row_is_lead(case, row)
+                        else "")
+                paths = "; ".join(
+                    f"[{_identity_tier_label(ev.get('tier', ''))}] "
+                    + str(ev.get("path") or ev.get("via") or "")
+                    for ev in (row.get("evidence") or [])[:4])
                 lines.append(
                     f"| {label} | {_md_cell(row['value'])} | "
+                    f"{_md_cell(_identity_tier_label(row.get('tier', ''), bool(row.get('own'))))} | "
                     f"{_md_cell(', '.join(row['sources']))} | "
-                    f"{row['confidence']}{lead} |")
+                    f"{_md_cell(paths)} | {row['confidence']}{lead} |")
         lines += ["", f"Identity confidence: **{dossier.get('confidence', 0)}%**",
                   ""]
+        if dossier.get("summary"):
+            lines.append(f"- summary: {dossier['summary']}")
+        if dossier.get("verdict"):
+            lines.append(f"- verdict: {dossier['verdict']}")
+        lines.append("")
     exposure = case.exposure or exposure_summary(case)
     if exposure.get("found"):
         lines += ["", "## Exposure", ""]
@@ -11718,20 +12244,37 @@ def export_html(case: Case, stream: Optional[Stream] = None,
         for label, key in IDENTITY_ROWS:
             for row in (identity.get(key) or [])[:5]:
                 lead = (' <span class=lead>lead</span>'
-                        if row["confidence"] < 70 and not row.get("own")
-                        and case.target_type == "username" else "")
+                        if _identity_row_is_lead(case, row) else "")
+                paths = []
+                for ev in (row.get("evidence") or [])[:4]:
+                    text = esc("[" + _identity_tier_label(ev.get("tier", ""))
+                               + "] " + str(ev.get("path") or ev.get("via") or ""))
+                    url = safe_url(ev.get("url") or "")
+                    if url:
+                        text += (f' <a href="{url}" rel="noopener noreferrer">'
+                                'source</a>')
+                    paths.append(text)
                 rows_id.append(
                     f"<tr><td>{esc(label)}</td>"
                     f"<td><b>{esc(str(row['value']))}</b></td>"
+                    f"<td>{esc(_identity_tier_label(row.get('tier', ''), bool(row.get('own'))))}</td>"
                     f"<td>{esc(', '.join(row['sources']))}</td>"
+                    f"<td class=ev>{'<br>'.join(paths)}</td>"
                     f"<td>{row['confidence']}{lead}</td></tr>")
+        summary_html = "".join(
+            f"<p class=meta>{label}: {esc(str(identity[key]))}</p>"
+            for label, key in (("summary", "summary"), ("verdict", "verdict"))
+            if identity.get(key))
         identity_html = (
             f"<h2>Identity <small>{identity.get('confidence', 0)}% · "
             f"{len(identity.get('sources') or [])} sources</small></h2>"
-            "<p class=meta>lead = same handle, not proof</p>"
-            "<table><thead><tr><th>field</th><th>value</th><th>sources</th>"
-            "<th>confidence</th></tr></thead><tbody>"
-            + "".join(rows_id) + "</tbody></table>")
+            f"{summary_html}"
+            "<p class=meta>tier: target = the target's own record, "
+            "linked = reached by a real identifier, "
+            "same handle = not proof</p>"
+            "<table><thead><tr><th>field</th><th>value</th><th>tier</th>"
+            "<th>sources</th><th>source path</th><th>confidence</th></tr></thead>"
+            "<tbody>" + "".join(rows_id) + "</tbody></table>")
     exposure = case.exposure or exposure_summary(case)
     exposure_html = ""
     if exposure.get("found"):
