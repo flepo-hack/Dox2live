@@ -23,7 +23,7 @@ next: username -> Telegram -> email -> mail domain -> IP.
 - Discord: token finder, saved token file, public risk score and leak checks.
 - Spotify: name, followers, following, playlists and top artists.
 - Gaming: Kick channel, Minecraft name, Steam, Roblox, osu!, FACEIT.
-- Update with one copied line: `curl -fsSL .../update.sh | sh`.
+- Update with one copied line: `curl -fsSL .../update.sh | sh`, or let the tool update itself: `tdox --auto-update on`.
 
 ## Install
 
@@ -83,6 +83,20 @@ Check for a new version without changing anything:
 ```sh
 sh update.sh --check
 ```
+
+The tool can also update itself without git:
+
+```sh
+python3 Tdox.py --check-update
+python3 Tdox.py --update
+python3 Tdox.py --auto-update on
+```
+
+`--update` downloads `Tdox.py` from `main`, compiles it, checks the version,
+saves the old file to `~/.tdox/backups`, and replaces it atomically. A broken
+or older file is rejected before anything is written. `--auto-update on`
+checks once a day and installs only a newer build; `--auto-update off`
+disables it. Cases, tokens and settings stay untouched.
 
 `sh install.sh` still does a fresh install.
 
@@ -157,7 +171,7 @@ python3 Tdox.py --list-tools
 | steam | 17-digit id64 or vanity | profile, real name, old names, groups, commenters, friends and public emails |
 | roblox | user id or username | profile, display name, bio, account age |
 | phone | `+14155550100` | validity, country, carrier, line type, timezones, LeakCheck records |
-| ip | `8.8.8.8` | geo, ISP, ASN, ports, vulns, PTR plus the PTR domain DNS, Spamhaus and SpamCop |
+| ip | `8.8.8.8` | geo consensus (5 providers), ISP, ASN, proxy flags, ports, vulns, PTR plus the PTR domain DNS, Spamhaus and SpamCop |
 | domain | `example.com` | DNS, RDAP, certificates, security.txt, urlscan, first archive snapshot |
 | wallet | BTC or ETH address | balance, transaction count, contracts, ENS, counterpart addresses |
 | url | `https://...` | title, metadata, contacts, robots and sitemap |
@@ -483,9 +497,12 @@ Eleven read-only modules, all without an API key or an account:
   follows `include:` up to three levels. `kernel.org` returned
   `52.25.139.140`, `172.105.4.254` and `172.234.252.31` as authorized
   senders. These are server addresses, not the person's home address.
-- **Link-hub hop.** A Telegram bio link to Linktree, Beacons, Carrd or a
-  similar hub is followed one step further, so the email behind the hub
-  is found.
+- **Link-hub hop.** A bio link to guns.lol, Linktree, Beacons, solo.to,
+  AllMyLinks, bio.link, Carrd, about.me or a similar hub is read for its
+  display name, bio, place, emails and social handles. A bare
+  `guns.lol/name` in a bio is followed too. A Discord `domain` connection
+  or an unknown connection with a domain is read the same way instead of
+  being dropped.
 - **Verified fixes.** The User-Agent is a complete Chrome string, a
   username may start with `_`, the two phone regexes have separate jobs,
   `fosstodon.org` is spelled right, and profile verification accepts a
@@ -532,8 +549,12 @@ profile name is still a claim that the owner typed, not proof of a person.
 - **IP blocklists.** Spamhaus ZEN, SpamCop, UCEPROTECT L1 and s5h.net
   through DNS over HTTPS, with the listing code. Spamhaus refuses open
   resolvers, so the other three zones cover it. `--tool dnsbl` runs alone.
-- **IP fallback.** When two geo APIs fail, `ipinfo.io` still gives city,
-  region, country, org and hostname.
+- **IP geo consensus.** Five keyless providers (ipwho.is, ip-api, ipinfo,
+  ipapi.co, GeoJS) plus ipapi.is vote on the city and the country. A city
+  needs two matching providers; a split vote keeps the country and lists
+  the cities. The card shows the vote count, the other places and
+  proxy/hosting flags, and labels the result a network estimate, not a
+  street address. A single provider is only a lead.
 - **Exposure block.** Records, breaches, exposed data classes and stealer
   logs in the terminal, the dossier, JSON, Markdown and the HTML report.
   Counts from a leaked handle sit on their own line: `same handle, not
@@ -639,6 +660,14 @@ The card reads these fields from the sources that publish them:
   feed (two pages by default, five with `--deep`) and archived snapshots.
 - **Bios everywhere**: emails and phone numbers found in profile text are
   collected and re-checked.
+- **Bio hubs**: guns.lol, Linktree, Beacons, solo.to, AllMyLinks, bio.link,
+  Carrd and about.me pages linked from a bio or a Discord domain connection
+  are read for display name, bio, place, emails and social handles. A bare
+  `guns.lol/name` in a bio is followed too.
+- **IP consensus**: five geo providers vote on city and country. A city
+  needs two matching providers; a split vote keeps the country and lists
+  the cities. The card shows the vote, the other places and proxy/hosting
+  flags, and labels it a network estimate, not a street address.
 
 Each value keeps its source list. A curated field such as GitHub or Keybase
 ranks above a gaming or chat profile. `conf` is per value; the bottom line is
@@ -929,7 +958,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-423 tests cover source paths, tiers, similar-handle scoring, stricter
+470 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -938,7 +967,8 @@ TikTok and DMARC registration, body limits, WhatsMyName mapping and verdicts,
 alias variants, clusters, evidence, alerts, config, filtering, database
 round-trips, pruning, report escaping, RDAP and DNS parsing. They also cover
 the target types, phone parsing, the tool registry, the doctor flag, the
-identity card, SSH fingerprints, phone extraction, stealer records,
+identity card, bio-link parsing and following, IP geo consensus, the self
+updater, SSH fingerprints, phone extraction, stealer records,
 LeakCheck and XposedOrNot parsing, Spamhaus codes, exposure summaries,
 the Telegram page parser, trace candidates, lead marks, chain paths, the
 trace depth flags, the security.txt parser, urlscan parsing, Keybase

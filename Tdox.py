@@ -35,6 +35,7 @@ import sqlite3
 import struct
 import sys
 import time
+import unicodedata
 from email.utils import parsedate_to_datetime
 import urllib.error
 import urllib.request
@@ -61,6 +62,7 @@ except ImportError:  # pragma: no cover - optional dependency
     phonenumbers = None
 
 VERSION = "43.0"
+BUILD = "2026-12-15T17:20:00Z"
 
 # --------------------------------------------------------------------------
 # configuration
@@ -193,6 +195,9 @@ class Config:
     trace: bool = False
     depth: int = 2
     deep: bool = False
+    update: bool = False
+    check_update: bool = False
+    auto_update: Optional[str] = None
 
 
 CFG = Config()
@@ -261,6 +266,7 @@ def _defaults() -> Dict[str, Any]:
         "audit": 0, "no_wmn": False, "tool": None, "list_tools": False,
         "doctor": False, "dossier": False,
         "trace": False, "depth": 2, "deep": False,
+        "update": False, "check_update": False, "auto_update": None,
         "phone_region": None, "config_path": "", "strict": True,
         "find_token": False, "save_token": None, "forget_token": False,
     }
@@ -284,6 +290,8 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
             "  tdox alice --tool github\n"
             "  tdox alice --trace             follow profile -> email -> IP\n"
             "  tdox alice --dossier\n"
+            "  tdox --update                 install the latest Tdox.py\n"
+            "  tdox --auto-update on         daily self-update check\n"
             "  tdox --list-tools\n"
             "\nconfiguration precedence: command line > environment > "
             "~/.tdox/config.json\n"
@@ -420,6 +428,14 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
                         help="config file (default ~/.tdox/config.json)")
     parser.add_argument("--doctor", action="store_true", default=None,
                         help="check the install, data dir, tokens and endpoints")
+    parser.add_argument("--update", action="store_true", default=None,
+                        help="install the latest Tdox.py from GitHub and exit")
+    parser.add_argument("--check-update", dest="check_update",
+                        action="store_true", default=None,
+                        help="check GitHub for a newer Tdox.py and exit")
+    parser.add_argument("--auto-update", dest="auto_update", nargs="?",
+                        const="on", default=None, metavar="on|off",
+                        help="turn the daily self-updater on or off")
     parser.add_argument("--version", action="version", version=f"tdox {VERSION}")
 
     ns = parser.parse_args(list(argv) if argv is not None else None)
@@ -500,6 +516,13 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
     if sum(bool(item) for item in token_commands) > 1:
         parser.error("use only one of --find-token, --save-token, "
                      "--forget-token")
+    update_commands = [values["update"], values["check_update"],
+                       values["auto_update"] is not None]
+    if sum(bool(item) for item in update_commands) > 1:
+        parser.error("use only one of --update, --check-update, --auto-update")
+    if any(update_commands) and (ns.target or values["input_file"]):
+        parser.error("--update, --check-update and --auto-update do not "
+                     "take a target")
     if not 0 <= values["audit"] <= 200:
         parser.error("--audit must be between 1 and 200")
     if values["phone_region"]:
@@ -895,6 +918,350 @@ def ensure_data_dir() -> None:
         os.chmod(OUTDIR, 0o700)
     except OSError:
         pass
+
+
+# --------------------------------------------------------------------------
+# self updater
+# --------------------------------------------------------------------------
+
+SELF_PATH = Path(__file__).resolve()
+UPDATER_REPO = "flepo-hack/Dox2live"
+UPDATER_INTERVAL = 86400.0
+
+
+def updater_paths() -> Tuple[Path, Path]:
+    """State file and backup folder, both inside the active data dir."""
+    return OUTDIR / "updater.json", OUTDIR / "backups"
+
+
+def read_updater_state() -> dict:
+    path, _ = updater_paths()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    try:
+        interval = float(data.get("interval") or UPDATER_INTERVAL)
+    except (TypeError, ValueError):
+        interval = UPDATER_INTERVAL
+    try:
+        last_check = float(data.get("last_check") or 0.0)
+    except (TypeError, ValueError):
+        last_check = 0.0
+    return {"enabled": bool(data.get("enabled", False)),
+            "interval": max(3600.0, interval),
+            "last_check": last_check,
+            "last_sha": str(data.get("last_sha") or ""),
+            "last_error": str(data.get("last_error") or ""),
+            "backup": str(data.get("backup") or "")}
+
+
+def write_updater_state(state: dict) -> None:
+    ensure_data_dir()
+    path, _ = updater_paths()
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n",
+                   encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _update_repo() -> str:
+    return (os.environ.get("TDOX_UPDATE_REPO", "").strip()
+            or UPDATER_REPO)
+
+
+def _update_api_url() -> str:
+    override = os.environ.get("TDOX_UPDATE_API", "").strip()
+    if override:
+        return override
+    return f"https://api.github.com/repos/{_update_repo()}/commits/main"
+
+
+def _update_raw_url(sha: str) -> str:
+    override = os.environ.get("TDOX_UPDATE_URL", "").strip()
+    if override:
+        return override.format(ref=sha) if "{ref}" in override else override
+    return (f"https://raw.githubusercontent.com/{_update_repo()}/"
+            f"{sha}/Tdox.py")
+
+
+def _version_tuple(value: str) -> Tuple[int, ...]:
+    parts = re.findall(r"\d+", str(value or ""))
+    return tuple(int(part) for part in parts[:4]) or (0,)
+
+
+def _parse_iso(value: str) -> Optional[datetime]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _remote_is_newer(commit_date: str) -> bool:
+    """A commit older than this build must not replace a newer local file."""
+    remote = _parse_iso(commit_date)
+    local = _parse_iso(BUILD)
+    if remote is None or local is None:
+        return True
+    return remote > local
+
+
+def fetch_latest_commit(timeout: float = 8.0) -> dict:
+    """The newest commit on main, from the public GitHub API."""
+    request = urllib.request.Request(
+        _update_api_url(),
+        headers={"User-Agent": f"tdox/{VERSION}",
+                 "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        data = json.loads(response.read().decode("utf-8", "replace"))
+    if not isinstance(data, dict):
+        raise ValueError("update check returned no commit")
+    sha = str(data.get("sha") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{7,40}", sha):
+        raise ValueError("update check returned no valid sha")
+    commit = data.get("commit") if isinstance(data.get("commit"), dict) else {}
+    committer = commit.get("committer") if isinstance(
+        commit.get("committer"), dict) else {}
+    return {"sha": sha,
+            "date": str(committer.get("date") or ""),
+            "message": str(commit.get("message") or "").splitlines()[0][:160],
+            "url": str(data.get("html_url") or "")}
+
+
+def validate_update_source(source: str) -> str:
+    """Compile a downloaded file and return its version. No partial writes."""
+    if not isinstance(source, str) or len(source) < 2000:
+        raise ValueError("update file is too small")
+    try:
+        compile(source, "Tdox.py", "exec")
+    except SyntaxError as exc:
+        raise ValueError(f"update has a syntax error: {exc}") from exc
+    match = re.search(r'^VERSION\s*=\s*["\']([^"\']+)["\']', source, re.M)
+    if not match:
+        raise ValueError("update has no VERSION line")
+    if "def main(" not in source:
+        raise ValueError("update is not a Tdox program")
+    remote = match.group(1).strip()
+    if _version_tuple(remote) < _version_tuple(VERSION):
+        raise ValueError(f"update version {remote} is older than {VERSION}")
+    return remote
+
+
+def download_update(sha: str, timeout: float = 15.0) -> Tuple[str, str]:
+    request = urllib.request.Request(
+        _update_raw_url(sha),
+        headers={"User-Agent": f"tdox/{VERSION}",
+                 "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read(2_000_000)
+    source = raw.decode("utf-8")
+    return source, validate_update_source(source)
+
+
+def apply_update(source: str, target: Optional[Path] = None,
+                 backup_dir: Optional[Path] = None) -> Path:
+    """Back up the old file, then replace it atomically. Returns the backup."""
+    validate_update_source(source)
+    dest = Path(target) if target is not None else SELF_PATH
+    if not dest.exists():
+        raise FileNotFoundError(str(dest))
+    _, default_backup = updater_paths()
+    folder = Path(backup_dir) if backup_dir is not None else default_backup
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = folder / f"{dest.stem}-{stamp}{dest.suffix}"
+    backup.write_bytes(dest.read_bytes())
+    tmp = dest.with_name(dest.name + ".update.tmp")
+    try:
+        tmp.write_bytes(source.encode("utf-8"))
+        try:
+            os.chmod(tmp, dest.stat().st_mode & 0o777)
+        except OSError:
+            pass
+        os.replace(tmp, dest)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+    return backup
+
+
+def self_update_command(check_only: bool = False) -> int:
+    """Check GitHub and install the newest Tdox.py when it is safe."""
+    if CFG.offline:
+        sys.stderr.write("  --update needs network access; drop --offline\n")
+        return 2
+    state = read_updater_state()
+    now = time.time()
+    try:
+        latest = fetch_latest_commit()
+    except Exception as exc:
+        state["last_check"] = now
+        state["last_error"] = f"{type(exc).__name__}: {exc}"
+        try:
+            write_updater_state(state)
+        except Exception:
+            pass
+        sys.stderr.write(f"  update check failed: {state['last_error']}\n")
+        return 1
+    state["last_check"] = now
+    state["last_error"] = ""
+    try:
+        source, remote_version = download_update(latest["sha"])
+    except Exception as exc:
+        state["last_error"] = f"{type(exc).__name__}: {exc}"
+        try:
+            write_updater_state(state)
+        except Exception:
+            pass
+        sys.stderr.write(f"  update failed: {state['last_error']}\n")
+        return 1
+    try:
+        current = SELF_PATH.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        current = ""
+    if source == current:
+        state["last_sha"] = latest["sha"]
+        try:
+            write_updater_state(state)
+        except Exception:
+            pass
+        print(f"  tdox {VERSION} is up to date ({latest['sha'][:7]})")
+        return 0
+    if not _remote_is_newer(latest.get("date", "")):
+        state["last_sha"] = latest["sha"]
+        try:
+            write_updater_state(state)
+        except Exception:
+            pass
+        print(f"  tdox {VERSION} is up to date (local build is newer)")
+        return 0
+    if check_only:
+        try:
+            write_updater_state(state)
+        except Exception:
+            pass
+        print(f"  tdox {VERSION} · update available: {remote_version} "
+              f"({latest['sha'][:7]}) {latest['message']}")
+        print("  run: tdox --update")
+        return 0
+    try:
+        backup = apply_update(source)
+    except Exception as exc:
+        state["last_error"] = f"{type(exc).__name__}: {exc}"
+        try:
+            write_updater_state(state)
+        except Exception:
+            pass
+        sys.stderr.write(f"  update failed: {state['last_error']}\n")
+        return 1
+    state["last_sha"] = latest["sha"]
+    state["backup"] = str(backup)
+    try:
+        write_updater_state(state)
+    except Exception:
+        pass
+    print(f"  updated tdox {VERSION} → {remote_version} "
+          f"({latest['sha'][:7]})")
+    print(f"  backup: {backup}")
+    return 0
+
+
+def maybe_auto_update() -> None:
+    """Install a newer file when the daily check is due. Never fatal."""
+    if CFG.offline or os.environ.get("TDOX_NO_AUTO_UPDATE"):
+        return
+    state = read_updater_state()
+    if not state.get("enabled"):
+        return
+    now = time.time()
+    if now - float(state.get("last_check") or 0.0) < state["interval"]:
+        return
+    try:
+        latest = fetch_latest_commit(timeout=4.0)
+    except Exception as exc:
+        state["last_check"] = now
+        state["last_error"] = f"{type(exc).__name__}: {exc}"
+        try:
+            write_updater_state(state)
+        except Exception:
+            pass
+        return
+    state["last_check"] = now
+    state["last_error"] = ""
+    if latest["sha"] == state.get("last_sha"):
+        try:
+            write_updater_state(state)
+        except Exception:
+            pass
+        return
+    try:
+        source, remote_version = download_update(latest["sha"], timeout=8.0)
+        current = SELF_PATH.read_text(encoding="utf-8", errors="replace")
+        if source != current and _remote_is_newer(latest.get("date", "")):
+            backup = apply_update(source)
+            state["backup"] = str(backup)
+            if not CFG.quiet:
+                sys.stderr.write(
+                    f"  auto-update: tdox {VERSION} → {remote_version} "
+                    f"({latest['sha'][:7]}); backup {backup}\n")
+        state["last_sha"] = latest["sha"]
+    except Exception as exc:
+        state["last_error"] = f"{type(exc).__name__}: {exc}"
+        if not CFG.quiet:
+            sys.stderr.write(f"  auto-update skipped: {state['last_error']}\n")
+    try:
+        write_updater_state(state)
+    except Exception:
+        pass
+
+
+def auto_update_command(value: str) -> int:
+    mode = str(value or "on").strip().lower()
+    state = read_updater_state()
+    if mode in ("on", "enable", "enabled", "yes", "1", "true"):
+        state["enabled"] = True
+        state["last_check"] = 0.0
+        try:
+            write_updater_state(state)
+        except OSError as exc:
+            sys.stderr.write(f"  cannot save updater state: {exc}\n")
+            return 1
+        hours = int(state.get("interval") or UPDATER_INTERVAL) // 3600
+        print(f"  auto-update: on · checks every {hours}h and installs a "
+              f"verified update")
+        maybe_auto_update()
+        state = read_updater_state()
+        if state.get("last_error"):
+            print(f"  first check: {state['last_error']}")
+        return 0
+    if mode in ("off", "disable", "disabled", "no", "0", "false"):
+        state["enabled"] = False
+        try:
+            write_updater_state(state)
+        except OSError as exc:
+            sys.stderr.write(f"  cannot save updater state: {exc}\n")
+            return 1
+        print("  auto-update: off")
+        return 0
+    if mode in ("status", "show"):
+        last = (datetime.fromtimestamp(state["last_check"]).strftime(
+            "%Y-%m-%d %H:%M") if state.get("last_check") else "never")
+        print(f"  auto-update: {'on' if state.get('enabled') else 'off'}")
+        print(f"  last check: {last}")
+        print(f"  last sha:   {state.get('last_sha') or '-'}")
+        if state.get("last_error"):
+            print(f"  last error: {state['last_error']}")
+        return 0
+    sys.stderr.write("  --auto-update takes on or off\n")
+    return 2
+
 
 SNOWFLAKE_RE = re.compile(r"^\d{17,20}$")
 STEAM_ID_RE = re.compile(r"^7656119\d{10}$")
@@ -4516,12 +4883,44 @@ async def _lookup_connection(session, ctype, name, cid, stream):
                 url=f"https://twitch.tv/{name}", confidence=85)
         await stream.emit(h)
         hits.append(h)
-    elif tl in ("xbox", "playstation", "battlenet", "epicgames",
-                "facebook", "tiktok", "crunchyroll", "leagueoflegends"):
-        h = Hit("discord-link", "social", f"{ctype}: {name}",
-                detail=f"linked via discord  id={cid}", confidence=80)
+    elif tl == "bluesky":
+        link = connection_url(ctype, name, cid)
+        h = Hit("discord-link", "social", f"bluesky: {name}",
+                detail="linked via discord", url=link, confidence=85,
+                extra={"type": ctype, "name": name,
+                       "links": [link] if link else []})
         await stream.emit(h)
         hits.append(h)
+    elif tl in ("xbox", "playstation", "battlenet", "epicgames",
+                "facebook", "tiktok", "instagram", "crunchyroll",
+                "leagueoflegends"):
+        link = connection_url(ctype, name, cid)
+        h = Hit("discord-link", "social", f"{ctype}: {name}",
+                detail=f"linked via discord  id={cid}", url=link,
+                confidence=80,
+                extra={"type": ctype, "name": name,
+                       "links": [link] if link else []})
+        await stream.emit(h)
+        hits.append(h)
+    else:
+        # A domain connection or an unknown service is still a public page.
+        # Read it instead of dropping the clue.
+        link = connection_url(ctype, name, cid)
+        if link:
+            h = Hit("discord-link", "social", f"{ctype}: {name}",
+                    detail="linked via discord", url=link, confidence=85,
+                    extra={"type": ctype, "name": name, "links": [link]})
+            await stream.emit(h)
+            hits.append(h)
+            if tl == "domain" or _is_bio_host(_host_of(link)) \
+                    or tl not in DISCORD_HANDLED_TYPES:
+                linked = await bio_link_lookup(session, link, stream)
+                for hit in linked:
+                    if not hit.via:
+                        hit.via = f"discord connection {ctype}: {name}"
+                    if not hit.scope:
+                        hit.scope = "linked"
+                hits.extend(linked)
     return hits
 
 
@@ -4543,9 +4942,29 @@ DISCORD_CONNECTION_URLS = {
     "reddit": "https://reddit.com/user/{}",
     "facebook": "https://facebook.com/{}",
     "instagram": "https://instagram.com/{}",
+    "bluesky": "https://bsky.app/profile/{}",
 }
 DISCORD_SEARCH_TYPES = {"github", "twitter", "tiktok", "twitch", "youtube",
                         "reddit", "instagram", "facebook"}
+DISCORD_HANDLED_TYPES = {"github", "steam", "reddit", "roblox", "spotify",
+                         "youtube", "twitter", "x", "twitch", "xbox",
+                         "playstation", "battlenet", "epicgames",
+                         "facebook", "tiktok", "instagram", "crunchyroll",
+                         "leagueoflegends", "bluesky"}
+
+
+def _connection_web_url(value: str) -> str:
+    """A domain or URL from a Discord connection, or empty."""
+    text = str(value or "").strip().strip("\"'")
+    if not text:
+        return ""
+    if text.startswith(("http://", "https://")):
+        return text if _is_http_url(text) else ""
+    text = text.strip("/")
+    if DOMAIN_RE.fullmatch(text.lower()) \
+            or re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[^\s]+", text):
+        return "https://" + text
+    return ""
 
 
 def connection_url(ctype: str, name: str, cid: str = "") -> str:
@@ -4553,6 +4972,12 @@ def connection_url(ctype: str, name: str, cid: str = "") -> str:
     kind = str(ctype or "").strip().lower()
     template = DISCORD_CONNECTION_URLS.get(kind)
     if not template:
+        # Discord also exposes a "domain" connection for a verified site.
+        # Some clients put the site in id, others in name.
+        for candidate in (cid, name):
+            link = _connection_web_url(candidate)
+            if link:
+                return link
         return ""
     value = str(name or "").strip().lstrip("@")
     if kind == "steam":
@@ -4640,6 +5065,7 @@ async def discord_profile_full(session, user_id, stream,
               extra={"id": user_id, "username": uname,
                      "usernames": [uname] if USERNAME_RE.fullmatch(uname)
                      else [], "global_name": gname, "bio": bio,
+                     "links": extract_bio_urls(bio),
                      "pronouns": pronouns, "badges": badges,
                      "premium_since": profile.get("premium_since"),
                      "mutual_guilds": len(mutual_guilds),
@@ -4784,6 +5210,8 @@ async def discord_public_lookup(session, user_id, stream) -> Tuple[dict, List[Hi
                                        str(user.get("username") or ""))
                                    else []),
                      "global_name": user.get("global_name"),
+                     "bio": user.get("bio") or "",
+                     "links": extract_bio_urls(str(user.get("bio") or "")),
                      "bot": bool(user.get("bot")),
                      "created_at": user.get("createdAt"),
                      "flags": user.get("public_flags_array"),
@@ -7526,72 +7954,348 @@ async def domain_full(session, domain, stream, limiter=None):
     return hits
 
 
+def _norm_place(value: Any) -> str:
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
+
+
+_COUNTRY_CODES = {
+    "united states": "US", "united states of america": "US", "usa": "US",
+    "united kingdom": "GB", "great britain": "GB", "uk": "GB",
+    "germany": "DE", "france": "FR", "finland": "FI", "sweden": "SE",
+    "norway": "NO", "denmark": "DK", "estonia": "EE", "latvia": "LV",
+    "lithuania": "LT", "russia": "RU", "netherlands": "NL",
+    "the netherlands": "NL", "canada": "CA", "australia": "AU",
+    "japan": "JP", "china": "CN", "india": "IN", "brazil": "BR",
+    "poland": "PL", "spain": "ES", "italy": "IT", "ukraine": "UA",
+    "switzerland": "CH", "austria": "AT", "belgium": "BE",
+    "czechia": "CZ", "czech republic": "CZ", "ireland": "IE",
+    "portugal": "PT", "romania": "RO", "greece": "GR", "turkey": "TR",
+    "mexico": "MX", "south korea": "KR", "korea": "KR",
+    "singapore": "SG", "hong kong": "HK", "israel": "IL",
+    "united arab emirates": "AE", "south africa": "ZA",
+    "argentina": "AR", "chile": "CL", "new zealand": "NZ",
+    "iceland": "IS", "luxembourg": "LU", "bulgaria": "BG",
+    "croatia": "HR", "serbia": "RS", "slovakia": "SK", "slovenia": "SI",
+    "hungary": "HU", "thailand": "TH", "vietnam": "VN",
+    "indonesia": "ID", "malaysia": "MY", "philippines": "PH",
+    "pakistan": "PK", "bangladesh": "BD", "nigeria": "NG",
+    "kenya": "KE", "egypt": "EG", "morocco": "MA", "saudi arabia": "SA",
+    "qatar": "QA", "kuwait": "KW", "colombia": "CO", "peru": "PE",
+    "venezuela": "VE", "uruguay": "UY", "taiwan": "TW",
+}
+
+
+def _country_key(row: dict) -> str:
+    code = str(row.get("country_code") or "").strip().upper()
+    if re.fullmatch(r"[A-Z]{2}", code):
+        return code
+    name = _norm_place(row.get("country"))
+    if not name:
+        return ""
+    return _COUNTRY_CODES.get(name, name)
+
+
+def _country_display(rows: List[dict], key: str) -> str:
+    names: Dict[str, int] = {}
+    for row in rows:
+        name = str(row.get("country") or "").strip()
+        if name:
+            names[name] = names.get(name, 0) + 1
+    if names:
+        return sorted(names, key=lambda name: (-names[name], name))[0]
+    return key if re.fullmatch(r"[A-Z]{2}", key) else key.title()
+
+
+def geo_consensus(rows: Iterable[dict]) -> Optional[dict]:
+    """Vote across geo providers. A city is a lead, not a street address."""
+    clean: List[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        city = str(row.get("city") or "").strip()
+        country = str(row.get("country") or "").strip()
+        code = str(row.get("country_code") or "").strip().upper()
+        if not (city or country or code):
+            continue
+        clean.append({**row, "city": city, "country": country,
+                      "country_code": code})
+    if not clean:
+        return None
+    country_votes: Dict[str, List[dict]] = {}
+    for row in clean:
+        key = _country_key(row)
+        if key:
+            country_votes.setdefault(key, []).append(row)
+    country_key = ""
+    if country_votes:
+        country_key = sorted(
+            country_votes,
+            key=lambda key: (-len(country_votes[key]), key))[0]
+    country_rows = country_votes.get(country_key, [])
+    country = _country_display(country_rows, country_key)
+    city_rows = [row for row in clean
+                 if (not country_key or _country_key(row) == country_key)
+                 and row["city"]]
+    city_votes: Dict[str, List[dict]] = {}
+    for row in city_rows:
+        key = _norm_place(row["city"])
+        if key:
+            city_votes.setdefault(key, []).append(row)
+    city = ""
+    city_key = ""
+    if city_votes:
+        city_key = sorted(city_votes,
+                          key=lambda key: (-len(city_votes[key]), key))[0]
+        spellings: Dict[str, int] = {}
+        for row in city_votes[city_key]:
+            spellings[row["city"]] = spellings.get(row["city"], 0) + 1
+        city = sorted(spellings, key=lambda value: (-spellings[value],
+                                                    value))[0]
+    city_total = len(city_rows)
+    city_agree = len(city_votes.get(city_key, [])) if city_key else 0
+    # One provider is a lead. Two providers that name different cities are
+    # not enough to put a city on the card; keep the country instead.
+    show_city = bool(city) and (city_agree >= 2 or city_total == 1)
+    city_uncertain = bool(city_total >= 2 and city_agree < 2)
+    if not show_city:
+        city = ""
+    region = ""
+    if show_city:
+        for row in city_rows:
+            if _norm_place(row["city"]) == city_key and row.get("region"):
+                region = str(row["region"])
+                break
+    flags = sorted({str(flag) for row in clean
+                    for flag in (row.get("flags") or []) if flag})
+    country_total = sum(1 for row in clean if _country_key(row))
+    country_agree = len(country_rows)
+    confidence = 62
+    if country_agree >= 2:
+        confidence += 10
+    if country_total >= 2 and country_agree / country_total >= 0.6:
+        confidence += 4
+    if city_agree >= 2:
+        confidence += 8
+    if city_agree >= 2 and city_total >= 2 \
+            and city_agree / city_total >= 0.5:
+        confidence += 4
+    if city_total and city_agree < city_total:
+        confidence -= 6
+    if len(clean) == 1:
+        confidence = 60
+    confidence = max(50, min(92, confidence))
+    alternatives: List[str] = []
+    for key, group in sorted(city_votes.items(),
+                             key=lambda item: (-len(item[1]), item[0])):
+        if key == city_key and show_city:
+            continue
+        alternatives.append(f"{group[0]['city']} ({len(group)})")
+    country_alternatives: List[str] = []
+    for key, group in sorted(country_votes.items(),
+                             key=lambda item: (-len(item[1]), item[0])):
+        if key == country_key:
+            continue
+        country_alternatives.append(
+            f"{_country_display(group, key)} ({len(group)})")
+    place = ", ".join(part for part in (city, country) if part) \
+        or country or city
+    summary = (f"{city_agree}/{city_total} city" if city_total
+               else "no city")
+    summary += f" · {country_agree}/{country_total} country"
+    return {"city": city, "region": region, "country": country,
+            "country_code": (country_key
+                             if re.fullmatch(r"[A-Z]{2}", country_key)
+                             else ""),
+            "location": place, "confidence": confidence,
+            "agreement": {"city": city_agree, "city_total": city_total,
+                          "country": country_agree,
+                          "country_total": country_total},
+            "summary": summary, "alternatives": alternatives,
+            "country_alternatives": country_alternatives,
+            "city_uncertain": city_uncertain,
+            "providers": [{"source": row.get("source", ""),
+                           "city": row["city"],
+                           "region": str(row.get("region") or ""),
+                           "country": row["country"],
+                           "country_code": row["country_code"]}
+                          for row in clean],
+            "flags": flags,
+            "exit_node": bool(set(flags) & {"proxy", "vpn", "tor",
+                                            "hosting", "datacenter",
+                                            "abuser"})}
+
+
+def parse_ipwhois_geo(data: Any) -> Optional[dict]:
+    if not isinstance(data, dict) or not data.get("success"):
+        return None
+    conn = data.get("connection") if isinstance(
+        data.get("connection"), dict) else {}
+    return {"city": str(data.get("city") or ""),
+            "region": str(data.get("region") or ""),
+            "country": str(data.get("country") or ""),
+            "country_code": str(data.get("country_code") or ""),
+            "isp": str(conn.get("isp") or ""),
+            "org": str(conn.get("org") or ""),
+            "asn": conn.get("asn"), "flags": []}
+
+
+def parse_ip_api_geo(data: Any) -> Optional[dict]:
+    if not isinstance(data, dict) or data.get("status") != "success":
+        return None
+    flags = [name for name in ("proxy", "hosting", "mobile")
+             if data.get(name) is True]
+    return {"city": str(data.get("city") or ""),
+            "region": str(data.get("regionName") or ""),
+            "country": str(data.get("country") or ""),
+            "country_code": str(data.get("countryCode") or ""),
+            "isp": str(data.get("isp") or ""),
+            "org": str(data.get("org") or ""),
+            "asn": data.get("as"), "flags": flags}
+
+
+def parse_ipinfo_geo(data: Any) -> Optional[dict]:
+    if not isinstance(data, dict) or data.get("error"):
+        return None
+    if not (data.get("city") or data.get("country")):
+        return None
+    return {"city": str(data.get("city") or ""),
+            "region": str(data.get("region") or ""),
+            "country": "", "country_code": str(data.get("country") or ""),
+            "org": str(data.get("org") or ""),
+            "hostname": str(data.get("hostname") or ""),
+            "loc": str(data.get("loc") or ""), "flags": []}
+
+
+def parse_ipapi_co_geo(data: Any) -> Optional[dict]:
+    if not isinstance(data, dict) or data.get("error"):
+        return None
+    return {"city": str(data.get("city") or ""),
+            "region": str(data.get("region") or ""),
+            "country": str(data.get("country_name") or data.get("country") or ""),
+            "country_code": str(data.get("country_code")
+                               or data.get("country") or ""),
+            "org": str(data.get("org") or ""),
+            "asn": data.get("asn"), "flags": []}
+
+
+def parse_geojs_geo(data: Any) -> Optional[dict]:
+    if not isinstance(data, dict) or not (data.get("city")
+                                          or data.get("country")):
+        return None
+    return {"city": str(data.get("city") or ""),
+            "region": str(data.get("region") or ""),
+            "country": str(data.get("country") or ""),
+            "country_code": str(data.get("country_code") or ""),
+            "org": str(data.get("organization_name")
+                       or data.get("organization") or ""),
+            "asn": data.get("asn"), "flags": []}
+
+
+def parse_ipapi_is_geo(data: Any) -> Optional[dict]:
+    info = parse_ipapi_is(data)
+    if not any((info["city"], info["country"])):
+        return None
+    return {"city": info["city"], "region": info["region"],
+            "country": info["country"], "country_code": "",
+            "org": info["org"] or info["company"],
+            "asn": info["asn"], "flags": info["flags"]}
+
+
+async def _geo_provider(session, ip, source, url, parser, limiter=None,
+                        params=None, emit=True):
+    page = await fetch_page(session, "GET", url, params=params,
+                            limiter=limiter, timeout=10)
+    if page.error or page.status != 200:
+        return None, None
+    try:
+        data = json.loads(page.body)
+    except Exception:
+        return None, None
+    row = parser(data)
+    if not row:
+        return None, None
+    row["source"] = source
+    row["url"] = url
+    hit = None
+    if emit:
+        place = ", ".join(part for part in
+                          (row.get("city"),
+                           row.get("country") or row.get("country_code"))
+                          if part)
+        parts = [place] if place else []
+        if row.get("isp"):
+            parts.append("isp=" + str(row["isp"]))
+        if row.get("org"):
+            parts.append("org=" + str(row["org"]))
+        if row.get("asn"):
+            parts.append("asn=" + str(row["asn"]))
+        if row.get("flags"):
+            parts.append("flags=" + ",".join(row["flags"]))
+        hit = Hit(source, "ip", ip, detail="  ".join(parts)[:200],
+                  url=url, confidence=85,
+                  extra={key: row.get(key) for key in
+                         ("city", "region", "country", "country_code",
+                          "isp", "org", "asn", "hostname", "loc", "flags")})
+    return row, hit
+
+
 async def ip_full(session, ip, stream, limiter=None):
     hits = []
-
-    page = await fetch_page(session, "GET",
-                            f"https://ipwho.is/{quote(ip, safe='')}",
-                            limiter=limiter, timeout=10)
-    if page.status == 200:
-        try:
-            data = json.loads(page.body)
-        except Exception:
-            data = None
-        if isinstance(data, dict) and data.get("success"):
-            conn = data.get("connection") or {}
-            detail = (f"{data.get('city')}, {data.get('country')}  "
-                      f"isp={conn.get('isp') or data.get('connection', {}).get('isp', '?')}"
-                      f"  asn={conn.get('asn', '?')}")
-            hit = Hit("ipwhois", "ip", ip, detail=detail, confidence=90,
-                      extra={"country": data.get("country"),
-                             "city": data.get("city"),
-                             "isp": conn.get("isp"),
-                             "org": conn.get("org"),
-                             "asn": conn.get("asn")})
+    geo_jobs = [
+        _geo_provider(session, ip, "ipwhois",
+                      f"https://ipwho.is/{quote(ip, safe='')}",
+                      parse_ipwhois_geo, limiter),
+        _geo_provider(
+            session, ip, "ip-api",
+            f"http://ip-api.com/json/{quote(ip, safe='')}",
+            parse_ip_api_geo, limiter,
+            params={"fields": "status,message,country,countryCode,"
+                              "regionName,city,isp,org,as,proxy,hosting,"
+                              "mobile,query"}),
+        _geo_provider(session, ip, "ipinfo",
+                      f"https://ipinfo.io/{quote(ip, safe='')}/json",
+                      parse_ipinfo_geo, limiter),
+        _geo_provider(session, ip, "ipapi.co",
+                      f"https://ipapi.co/{quote(ip, safe='')}/json/",
+                      parse_ipapi_co_geo, limiter),
+        _geo_provider(
+            session, ip, "geojs",
+            f"https://get.geojs.io/v1/ip/geo/{quote(ip, safe='')}.json",
+            parse_geojs_geo, limiter),
+        _geo_provider(session, ip, "ipapi.is", "https://api.ipapi.is/",
+                      parse_ipapi_is_geo, limiter, params={"q": ip},
+                      emit=False),
+    ]
+    geo_rows: List[dict] = []
+    for result in await asyncio.gather(*geo_jobs, return_exceptions=True):
+        if not isinstance(result, tuple):
+            continue
+        row, hit = result
+        if row:
+            geo_rows.append(row)
+        if hit:
             await stream.emit(hit)
             hits.append(hit)
-
-    if not hits:
-        page = await fetch_page(
-            session, "GET", f"http://ip-api.com/json/{quote(ip, safe='')}",
-            limiter=limiter, timeout=10)
-        if page.status == 200:
-            try:
-                data = json.loads(page.body)
-            except Exception:
-                data = None
-            if isinstance(data, dict) and data.get("status") == "success":
-                detail = (f"{data.get('city')}, {data.get('country')}  "
-                          f"isp={data.get('isp')}")
-                hit = Hit("ip-api", "ip", ip, detail=detail, confidence=85,
-                          extra={"country": data.get("country"),
-                                 "city": data.get("city"),
-                                 "isp": data.get("isp"),
-                                 "org": data.get("org")})
-                await stream.emit(hit)
-                hits.append(hit)
-
-    if not hits:
-        page = await fetch_page(
-            session, "GET", f"https://ipinfo.io/{quote(ip, safe='')}/json",
-            limiter=limiter, timeout=10)
-        if page.status == 200:
-            try:
-                data = json.loads(page.body)
-            except Exception:
-                data = None
-            if isinstance(data, dict) and data.get("city"):
-                detail = (f"{data.get('city')}, {data.get('region')}, "
-                          f"{data.get('country')}  org={data.get('org', '?')}")
-                hit = Hit("ipinfo", "ip", ip, detail=detail, confidence=85,
-                          extra={"country": data.get("country"),
-                                 "city": data.get("city"),
-                                 "region": data.get("region"),
-                                 "org": data.get("org"),
-                                 "hostname": data.get("hostname"),
-                                 "loc": data.get("loc")})
-                await stream.emit(hit)
-                hits.append(hit)
+    consensus = geo_consensus(geo_rows)
+    if consensus:
+        detail = consensus["location"]
+        if consensus["summary"]:
+            detail += "  agree=" + consensus["summary"]
+        if consensus["alternatives"]:
+            detail += "  other=" + ", ".join(consensus["alternatives"][:3])
+        if consensus.get("country_alternatives"):
+            detail += "  other_country=" + ", ".join(
+                consensus["country_alternatives"][:2])
+        if consensus["flags"]:
+            detail += "  flags=" + ",".join(consensus["flags"])
+        hit = Hit("geo-consensus", "ip", ip, detail=detail[:220],
+                  url=f"https://ipwho.is/{ip}",
+                  confidence=consensus["confidence"],
+                  extra={**consensus, "ip_estimate": True})
+        await stream.emit(hit)
+        hits.append(hit)
 
     page = await fetch_page(session, "GET",
                             f"https://internetdb.shodan.io/{quote(ip, safe='')}",
@@ -7756,6 +8460,9 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
                 host = host[4:]
             if not host or host in TRACE_PLATFORM_HOSTS or " " in host:
                 continue
+            if _is_bio_host(host):
+                # A bio hub is read as a page, not as a domain to scan.
+                continue
             if not DOMAIN_RE.fullmatch(host) or host in buckets["domain"]:
                 continue
             buckets["domain"].append(host)
@@ -7776,15 +8483,22 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
         for hit in hits:
             for link in _identity_links(hit):
                 if link not in links and not any(
-                        name in link for name in ("t.me/", "github.com/",
-                                                  "twitter.com/", "x.com/")):
+                        name in link for name in BIO_FOLLOW_SKIP):
                     links.append(link)
         for link in links[:crawl]:
             stream.phase = "pivot:link"
             if not CFG.quiet:
                 print(f"\n  {c('33', '⟳ pivot link=' + _clip(link, 70))}",
                       file=sys.stderr)
-            pivot_hits.extend(await url_full(session, link, stream, limiter))
+            crawled = await bio_link_lookup(session, link, stream, limiter)
+            for hit in crawled:
+                if not hit.via:
+                    hit.via = (f"{target_type or detect_target_type(target)} "
+                               f"{target} → bio link" if target else "bio link")
+                if not hit.scope:
+                    hit.scope = ("handle" if target_type == "username"
+                                 else "linked")
+            pivot_hits.extend(crawled)
 
     target_low = str(target or "").strip().lower()
     seen = {"email": {target_low} if "@" in target_low else set(),
@@ -7987,14 +8701,47 @@ def _handle_from_url(url: str) -> str:
     host = (parsed.hostname or "").lower()
     if host.startswith("www."):
         host = host[4:]
-    if host not in ("github.com", "gitlab.com", "codeberg.org", "x.com",
-                    "twitter.com", "instagram.com", "t.me", "telegram.me",
-                    "keybase.io", "twitch.tv"):
-        return ""
     parts = [part for part in parsed.path.split("/") if part]
     if not parts:
         return ""
-    handle = parts[0].lstrip("@")
+    handle = ""
+    if host in ("github.com", "gitlab.com", "codeberg.org", "keybase.io"):
+        handle = parts[0]
+    elif host in ("x.com", "twitter.com"):
+        if parts[0].lower() in ("i", "intent", "share", "home", "search",
+                                "hashtag"):
+            return ""
+        handle = parts[0]
+    elif host in ("instagram.com", "threads.net"):
+        handle = parts[0].lstrip("@")
+    elif host in ("t.me", "telegram.me"):
+        if parts[0].lower() in ("s", "joinchat", "share", "addstickers"):
+            return ""
+        handle = parts[0].lstrip("@")
+    elif host in ("twitch.tv", "kick.com", "soundcloud.com"):
+        handle = parts[0]
+    elif host == "snapchat.com":
+        handle = parts[1] if parts[0].lower() == "add" and len(parts) > 1 \
+            else parts[0]
+    elif host == "tiktok.com":
+        handle = parts[0].lstrip("@") if parts[0].startswith("@") else ""
+    elif host in ("youtube.com", "m.youtube.com"):
+        if parts[0].startswith("@"):
+            handle = parts[0][1:]
+        elif parts[0] in ("c", "user", "channel") and len(parts) > 1:
+            handle = parts[1]
+    elif host == "reddit.com":
+        if parts[0] in ("user", "u") and len(parts) > 1:
+            handle = parts[1]
+    elif host == "bsky.app":
+        if parts[0] == "profile" and len(parts) > 1:
+            handle = parts[1]
+    elif host == "steamcommunity.com":
+        if parts[0] == "id" and len(parts) > 1:
+            handle = parts[1]
+    if not handle:
+        return ""
+    handle = handle.lstrip("@")
     if handle.lower() in TRACE_SKIP_NAMES:
         return ""
     if not USERNAME_RE.fullmatch(handle):
@@ -8195,6 +8942,11 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
             if handle:
                 put("username", handle, hit.source, weak)
                 continue
+            if _is_bio_host(host):
+                # Read the bio page itself; its links are the next leads.
+                if url.startswith("http") and len(url) <= 200:
+                    put("url", url, hit.source, weak)
+                continue
             if not host or host in TRACE_PLATFORM_HOSTS or " " in host:
                 continue
             if host.endswith(".") or "." not in host:
@@ -8266,7 +9018,9 @@ async def trace_node(session, kind, value, stream, limiter=None, deep=False):
     elif kind == "ip":
         jobs.append(ip_full(session, value, stream, limiter))
     elif kind == "url":
-        jobs.append(url_full(session, value, stream, limiter))
+        jobs.append(bio_link_lookup(session, value, stream, limiter))
+        if not _is_bio_host(_host_of(value)):
+            jobs.append(url_full(session, value, stream, limiter))
     elif kind == "phone":
         jobs.append(phone_full(session, value, stream, limiter))
     elif kind == "discord_id":
@@ -8650,27 +9404,32 @@ PAGE_LINK_SKIP = ("twitter.com/intent", "x.com/intent", "facebook.com/sharer",
                   "google-analytics.com", "googletagmanager.com")
 
 
+def _host_of(url: str) -> str:
+    host = (urlparse(str(url or "")).hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
 def _page_links(body: str, base: str = "") -> List[str]:
     """Outbound links on a page. A hub page names the other services."""
-    host = (urlparse(base).hostname or "").lower()
-    if host.startswith("www."):
-        host = host[4:]
+    host = _host_of(base)
     out: List[str] = []
-    for link in re.findall(r'href="(https?://[^"#]+)"', body or ""):
-        link = html.unescape(link).strip()
+    # Some hubs hide the real destination in a title attribute and wrap the
+    # href in their own redirect. Read both attributes.
+    for match in re.finditer(
+            r'(?:href|title)=["\'](https?://[^"\']+)["\']',
+            body or "", re.I):
+        link = html.unescape(match.group(1)).strip().rstrip(".,;")
         if not link.startswith("http") or link in out:
             continue
         if any(marker in link for marker in PAGE_LINK_SKIP):
             continue
-        target = (urlparse(link).hostname or "").lower()
-        if target.startswith("www."):
-            target = target[4:]
+        target = _host_of(link)
         if not target or target == host or "." not in target:
             continue
         if " " in link or len(link) > 180:
             continue
         out.append(link)
-        if len(out) >= 12:
+        if len(out) >= 16:
             break
     return out
 
@@ -8741,6 +9500,599 @@ async def url_full(session, url, stream, limiter=None):
         await stream.emit(meta)
         hits.append(meta)
     return hits
+
+
+BIO_LINK_HOSTS = ("guns.lol", "linktr.ee", "beacons.ai", "carrd.co",
+                  "about.me", "bio.link", "taplink.cc", "linkin.bio",
+                  "allmylinks.com", "solo.to", "bio.site", "hoo.be",
+                  "lnk.bio", "many.link", "flowpage.com", "snipfeed.co",
+                  "zaap.link")
+BIO_FOLLOW_SKIP = tuple(sorted(
+    host for host in TRACE_PLATFORM_HOSTS
+    if not any(host == item or host.endswith("." + item)
+               for item in BIO_LINK_HOSTS))) + (
+    "t.me/", "telegram.me/", "discord.gg/", "youtu.be/", "bsky.app/",
+    "mastodon.social/", "mastodon.online/", "fosstodon.org/",
+    "hachyderm.io/", "infosec.exchange/", "threads.net/",
+    "snapchat.com/", "soundcloud.com/", "kick.com/", "keybase.io/",
+    "gitlab.com/", "codeberg.org/", "dev.to/", "huggingface.co/",
+    "npmjs.com/", "pypi.org/", "duolingo.com/", "chess.com/",
+    "lichess.org/", "codeforces.com/", "leetcode.com/", "crates.io/",
+    "discord.com/", "medium.com/", "linkedin.com/",
+    "news.ycombinator.com/", "stackoverflow.com/",
+    "stackexchange.com/", "gravatar.com/",
+)
+GENERIC_NAME_WORDS = {
+    "app", "apps", "about", "academy", "agency", "art", "band", "bank",
+    "blog", "book", "books", "branding", "business", "cafe", "capital",
+    "center", "centre", "channel", "charity", "cinema", "city", "clinic",
+    "cloud", "club", "coaching", "commerce", "community", "company",
+    "conference", "consulting", "contact", "course", "courses", "crafted",
+    "creative", "council", "country", "data", "delivery", "design",
+    "developer", "development", "digital", "docs", "documentation",
+    "ecommerce", "education", "energy", "engineering", "entertainment",
+    "equipment", "events", "expert", "festival", "film", "films",
+    "finance", "financial", "fitness", "foundation", "free", "gallery",
+    "game", "games", "gaming", "global", "government", "group", "guide",
+    "gym", "hardware", "help", "holding", "holdings", "home", "hospital",
+    "hotel", "industries", "institute", "insurance", "international",
+    "investment", "lab", "labs", "leading", "library", "local", "login",
+    "logistics", "magazine", "market", "marketing", "marketplace", "media",
+    "member", "mobile", "modern", "museum", "music", "network", "news",
+    "nonprofit", "official", "online", "opera", "organization",
+    "organisation", "partners", "pharmacy", "photo", "photos", "platform",
+    "podcast", "portfolio", "premium", "press", "pro", "product",
+    "products", "professional", "profile", "project", "projects",
+    "property", "publishing", "radio", "realestate", "records", "rental",
+    "restaurant", "retail", "review", "reviews", "salon", "school",
+    "search", "services", "shop", "signup", "simple", "site", "smart",
+    "social", "society", "software", "solar", "solutions", "spa", "store",
+    "studio", "summit", "supply", "support", "systems", "taxi", "team",
+    "tech", "technology", "theater", "theatre", "the", "top", "tours",
+    "trade", "training", "transport", "travel", "trusted", "tv",
+    "university", "ventures", "video", "videos", "web", "website",
+    "welcome", "wiki", "work", "works", "world", "worldwide",
+}
+BIO_URL_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.I)
+BIO_BARE_RE = re.compile(
+    r"(?<![\w@./-])((?:guns\.lol|linktr\.ee|beacons\.ai|bio\.link|"
+    r"solo\.to|allmylinks\.com|taplink\.cc|linkin\.bio|about\.me|"
+    r"lnk\.bio|hoo\.be|bio\.site|many\.link|flowpage\.com|"
+    r"snipfeed\.co|zaap\.link)/[A-Za-z0-9_.@%/-]+)", re.I)
+SOCIAL_URLS = {
+    "github": "https://github.com/{}", "gitlab": "https://gitlab.com/{}",
+    "twitter": "https://x.com/{}", "x": "https://x.com/{}",
+    "instagram": "https://instagram.com/{}",
+    "tiktok": "https://tiktok.com/@{}",
+    "youtube": "https://youtube.com/@{}",
+    "twitch": "https://twitch.tv/{}", "kick": "https://kick.com/{}",
+    "spotify": "https://open.spotify.com/user/{}",
+    "telegram": "https://t.me/{}",
+    "steam": "https://steamcommunity.com/id/{}",
+    "roblox": "https://www.roblox.com/users/{}/profile",
+    "soundcloud": "https://soundcloud.com/{}",
+    "snapchat": "https://snapchat.com/add/{}",
+    "reddit": "https://reddit.com/user/{}",
+    "bluesky": "https://bsky.app/profile/{}",
+}
+
+
+def _is_bio_host(host: str) -> bool:
+    host = str(host or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return any(host == item or host.endswith("." + item)
+               for item in BIO_LINK_HOSTS)
+
+
+def extract_bio_urls(text: str) -> List[str]:
+    """Links in a bio, including a bare guns.lol/name or linktr.ee/name."""
+    out: List[str] = []
+    for raw in BIO_URL_RE.findall(str(text or "")):
+        url = raw.rstrip(".,;:!?)]}'\"")
+        if url and url not in out:
+            out.append(url)
+    for raw in BIO_BARE_RE.findall(str(text or "")):
+        url = "https://" + raw.rstrip(".,;:!?)]}'\"")
+        if url not in out:
+            out.append(url)
+    clean: List[str] = []
+    for url in out:
+        low = url.lower()
+        if any(part in low for part in IDENTITY_LINK_SKIP_PARTS):
+            continue
+        if (urlparse(url).path or "").lower().endswith(IDENTITY_LINK_SKIP_EXT):
+            continue
+        if len(url) > 200 or " " in url:
+            continue
+        clean.append(url)
+    return clean[:12]
+
+
+def _json_script(body: str, script_id: str = "") -> Any:
+    if not script_id:
+        return None
+    match = re.search(
+        r'<script[^>]+id=["\']' + re.escape(script_id)
+        + r'["\'][^>]*>(.*?)</script>', body or "", re.S | re.I)
+    if not match:
+        return None
+    try:
+        return json.loads(html.unescape(match.group(1)))
+    except Exception:
+        return None
+
+
+def _jsonld_objects(body: str) -> List[Any]:
+    out: List[Any] = []
+    for raw in re.findall(
+            r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>'
+            r'(.*?)</script>', body or "", re.S | re.I):
+        try:
+            data = json.loads(html.unescape(raw))
+        except Exception:
+            continue
+        if isinstance(data, list):
+            out.extend(data)
+        elif isinstance(data, dict):
+            out.append(data)
+    return out
+
+
+def _next_flight_text(body: str) -> str:
+    """Decoded Next.js App Router flight chunks (guns.lol uses these)."""
+    chunks: List[str] = []
+    for raw in re.findall(
+            r'self\.__next_f\.push\(\[1,\s*"((?:[^"\\]|\\.)*)"\]\)',
+            body or "", re.S):
+        try:
+            chunks.append(json.loads('"' + raw + '"'))
+        except Exception:
+            continue
+    return "\n".join(chunks)
+
+
+def _profile_from_payload(data: Any) -> Optional[dict]:
+    if not isinstance(data, dict):
+        return None
+    candidates: List[dict] = [data]
+    for key in ("data", "props", "pageProps"):
+        value = data.get(key)
+        if isinstance(value, dict):
+            candidates.append(value)
+    props = data.get("props") if isinstance(data.get("props"), dict) else {}
+    page = props.get("pageProps") if isinstance(props.get("pageProps"), dict) else {}
+    if page:
+        candidates.append(page)
+    for item in candidates:
+        config = item.get("config") if isinstance(item.get("config"), dict) else None
+        if config and any(key in config for key in
+                          ("display_name", "description", "location", "socials")):
+            return {"username": str(item.get("username") or ""),
+                    "config": config, "uid": item.get("uid"),
+                    "account_created": item.get("account_created"),
+                    "discord": item.get("discord") if isinstance(
+                        item.get("discord"), dict) else {}}
+        account = item.get("account") if isinstance(
+            item.get("account"), dict) else None
+        if account and any(key in account for key in
+                           ("pageTitle", "description", "username")):
+            return {"account": account,
+                    "links": item.get("links") or [],
+                    "socialLinks": item.get("socialLinks") or []}
+    return None
+
+
+def _find_embedded_profile(text: str) -> Optional[dict]:
+    decoder = json.JSONDecoder()
+    for match in re.finditer(
+            r'\{"(?:data|props|pageProps|config|username|uid)"', text or ""):
+        try:
+            data, _end = decoder.raw_decode(text, match.start())
+        except Exception:
+            continue
+        found = _profile_from_payload(data)
+        if found:
+            return found
+    return None
+
+
+def _decode_social_email(value: str) -> str:
+    text = str(value or "").strip()
+    if "@" in text:
+        return text if EMAIL_RE.fullmatch(text) else ""
+    try:
+        padded = text + "=" * (-len(text) % 4)
+        decoded = base64.b64decode(padded).decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+    return decoded if EMAIL_RE.fullmatch(decoded) else ""
+
+
+def _add_social(out: dict, kind: str, value: str) -> None:
+    kind = str(kind or "").strip().lower().lstrip("@")
+    value = str(value or "").strip()
+    if not value:
+        return
+    if kind in ("email", "mail"):
+        email = _decode_social_email(value)
+        if email and email not in out["emails"]:
+            out["emails"].append(email)
+        return
+    if value.startswith(("http://", "https://")):
+        if value not in out["links"]:
+            out["links"].append(value)
+        return
+    if kind == "discord":
+        if re.fullmatch(r"\d{17,20}", value):
+            link = f"https://discord.com/users/{value}"
+            if link not in out["links"]:
+                out["links"].append(link)
+        else:
+            handle = _clean_handle(value)
+            if handle and handle not in out["handles"]:
+                out["handles"].append(handle)
+        return
+    if kind in ("custom", "custom_url", "website", "url", "link", "site"):
+        host = value.strip().strip("/")
+        if DOMAIN_RE.fullmatch(host.lower()):
+            link = "https://" + host
+            if link not in out["links"]:
+                out["links"].append(link)
+        return
+    template = SOCIAL_URLS.get(kind)
+    if template:
+        handle = value.lstrip("@").strip()
+        if kind == "roblox":
+            if not re.fullmatch(r"\d{1,12}", handle):
+                return
+        elif not USERNAME_RE.fullmatch(handle):
+            return
+        link = template.format(handle)
+        if link not in out["links"]:
+            out["links"].append(link)
+        if handle not in out["handles"]:
+            out["handles"].append(handle)
+        return
+    handle = _clean_handle(value)
+    if handle and handle not in out["handles"]:
+        out["handles"].append(handle)
+
+
+def _empty_profile(platform: str = "") -> dict:
+    return {"platform": platform, "name": "", "bio": "", "location": "",
+            "links": [], "emails": [], "handles": [], "username": "",
+            "avatar": "", "_has_config": False}
+
+
+def parse_guns_lol(body: str) -> dict:
+    """Display name, bio, place, socials and email from a guns.lol page."""
+    out = _empty_profile("guns.lol")
+    payload = None
+    next_data = _json_script(body, "__NEXT_DATA__")
+    if isinstance(next_data, dict):
+        payload = _profile_from_payload(next_data)
+    if payload is None:
+        payload = _find_embedded_profile(_next_flight_text(body))
+    if not payload or not isinstance(payload.get("config"), dict):
+        return out
+    config = payload["config"]
+    out["_has_config"] = True
+    out["username"] = str(payload.get("username") or "")
+    out["name"] = str(config.get("display_name") or "")
+    out["bio"] = str(config.get("description") or "")
+    out["location"] = str(config.get("location") or "")
+    out["avatar"] = str(config.get("avatar") or "")
+    socials = config.get("socials")
+    if isinstance(socials, list):
+        for item in socials:
+            if isinstance(item, dict):
+                _add_social(out, str(item.get("social") or ""),
+                            str(item.get("value") or ""))
+    elif isinstance(socials, dict):
+        for kind, value in socials.items():
+            _add_social(out, str(kind), str(value or ""))
+    discord = payload.get("discord") if isinstance(
+        payload.get("discord"), dict) else {}
+    if discord:
+        did = str(discord.get("id") or "").strip()
+        if re.fullmatch(r"\d{17,20}", did):
+            link = f"https://discord.com/users/{did}"
+            if link not in out["links"]:
+                out["links"].append(link)
+        dname = _clean_handle(str(discord.get("username") or ""))
+        if dname and dname not in out["handles"]:
+            out["handles"].append(dname)
+    return out
+
+
+def parse_linktree(body: str) -> dict:
+    out = _empty_profile("linktr.ee")
+    data = _json_script(body, "__NEXT_DATA__")
+    payload = _profile_from_payload(data) if isinstance(data, dict) else None
+    if not payload or not isinstance(payload.get("account"), dict):
+        return out
+    account = payload["account"]
+    out["name"] = str(account.get("pageTitle") or account.get("title") or "")
+    out["bio"] = str(account.get("description") or "")
+    out["username"] = str(account.get("username") or "")
+    out["avatar"] = str(account.get("profilePictureUrl") or "")
+    for item in payload.get("links") or []:
+        if isinstance(item, dict):
+            url = str(item.get("url") or "").strip()
+            if url.startswith("http") and url not in out["links"]:
+                out["links"].append(url)
+    for item in payload.get("socialLinks") or []:
+        if isinstance(item, dict):
+            url = str(item.get("url") or "").strip()
+            if url.startswith("http") and url not in out["links"]:
+                out["links"].append(url)
+    return out
+
+
+def parse_beacons(body: str) -> dict:
+    out = _empty_profile("beacons.ai")
+    for data in _jsonld_objects(body):
+        items = data.get("@graph") if isinstance(
+            data.get("@graph"), list) else [data]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("@type") or "").lower()
+            if kind == "profilepage":
+                out["name"] = out["name"] or str(item.get("name") or "")
+                out["bio"] = out["bio"] or str(item.get("description") or "")
+                link = str(item.get("significantLink") or "")
+                if link.startswith("http") and link not in out["links"]:
+                    out["links"].append(link)
+                entity = item.get("mainEntity") if isinstance(
+                    item.get("mainEntity"), dict) else {}
+                out["name"] = out["name"] or str(entity.get("name") or "")
+                out["username"] = out["username"] or str(
+                    entity.get("identifier") or "")
+                for link in entity.get("sameAs") or []:
+                    if isinstance(link, str) and link.startswith("http") \
+                            and link not in out["links"]:
+                        out["links"].append(link)
+    return out
+
+
+def parse_solo_profile(data: Any) -> dict:
+    out = _empty_profile("solo.to")
+    if not isinstance(data, dict) or data.get("error"):
+        return out
+    out["name"] = str(data.get("name") or "")
+    out["bio"] = str(data.get("bio") or "")
+    out["location"] = str(data.get("location") or "")
+    out["avatar"] = str(data.get("avatar") or "")
+    return out
+
+
+def parse_generic_profile(body: str, base_url: str = "",
+                         trust_title: bool = False) -> dict:
+    signals = parse_signals(body)
+    out = _empty_profile(_host_of(base_url))
+    name = signals.h1.strip()
+    if not name:
+        name = signals.meta.get("og:title", "").strip()
+    if not name and trust_title:
+        name = signals.title.strip()
+        for separator in (" | ", " · ", " - "):
+            if separator in name:
+                left = name.split(separator, 1)[0].strip()
+                if len(left) >= 2:
+                    name = left
+                break
+    if name and not trust_title and not signals.meta.get("profile:username"):
+        tokens = name.split()
+        if not 2 <= len(tokens) <= 4 or any(
+                token.lower().strip(".,'’") in GENERIC_NAME_WORDS
+                for token in tokens):
+            name = ""
+    out["name"] = name
+    out["bio"] = (signals.meta.get("og:description")
+                  or signals.meta.get("description") or "")
+    out["username"] = signals.meta.get("profile:username", "")
+    out["avatar"] = signals.meta.get("og:image", "")
+    out["links"] = _page_links(body, base_url)
+    out["emails"] = extract_emails(body + " " + signals.visible)[:8]
+    return out
+
+
+def _merge_profile(primary: dict, fallback: dict) -> dict:
+    out = dict(primary or {})
+    for key, value in (fallback or {}).items():
+        if key in ("links", "emails", "handles"):
+            merged = list(out.get(key) or [])
+            for item in value or []:
+                if item and item not in merged:
+                    merged.append(item)
+            out[key] = merged
+        elif not out.get(key) and value:
+            out[key] = value
+    return out
+
+
+async def solo_lookup(session, username, stream, limiter=None):
+    """A solo.to profile from its public JSON API plus page links."""
+    handle = str(username or "").strip().lstrip("@")
+    if not USERNAME_RE.fullmatch(handle):
+        return []
+    data = await _json_page(
+        session, f"https://api.solo.to/{quote(handle, safe='')}",
+        limiter=limiter, timeout=12)
+    profile = parse_solo_profile(data)
+    if not any((profile["name"], profile["bio"], profile["location"])):
+        return []
+    page = await fetch_page(
+        session, "GET", f"https://solo.to/{quote(handle, safe='')}",
+        limiter=limiter, timeout=15)
+    if not page.error and 200 <= page.status < 400:
+        profile["links"] = _page_links(
+            page.body or "", page.final_url or f"https://solo.to/{handle}")
+    profile["username"] = handle
+    handles: List[str] = []
+    for link in profile["links"]:
+        found = _handle_from_url(link)
+        if found and found not in handles:
+            handles.append(found)
+    profile["handles"] = handles
+    name = _identity_name(profile["name"], "") or handle
+    bio = _identity_bio(Hit("solo.to", "profile:social", "",
+                            extra={"bio": profile["bio"]})) or ""
+    location = _identity_location(profile["location"], "") or ""
+    parts = ["site=solo.to"]
+    if location:
+        parts.append(f"place={location}")
+    if bio:
+        parts.append("bio=" + _clip(bio, 70))
+    if profile["links"]:
+        parts.append(f"links={len(profile['links'])}")
+    hit = Hit("solo.to", "profile:social", name,
+              detail="  ".join(parts)[:200],
+              url=f"https://solo.to/{handle}", confidence=88,
+              extra={"name": name, "display_name": name, "bio": bio,
+                     "location": location, "links": profile["links"][:16],
+                     "emails": [], "usernames": handles[:12],
+                     "username": handle, "platform": "solo.to",
+                     "avatar": profile["avatar"]})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def bio_link_lookup(session, url, stream, limiter=None):
+    """Read a bio-link or personal site and keep its name, bio and links."""
+    url = str(url or "").strip()
+    if not _is_http_url(url):
+        return []
+    host = _host_of(url)
+    if host == "solo.to":
+        parts = [part for part in urlparse(url).path.split("/") if part]
+        if parts and parts[0].lower() not in ("login", "signup", "about",
+                                              "discover"):
+            return await solo_lookup(session, parts[0], stream, limiter)
+    page = await fetch_page(session, "GET", url, limiter=limiter, timeout=15)
+    if page.error or not 200 <= page.status < 400:
+        return []
+    body = page.body or ""
+    if bot_wall(body, getattr(page, "content_type", "")):
+        return []
+    final = page.final_url or url
+    platform = _host_of(final) or host
+    parsed = _empty_profile(platform)
+    if host == "guns.lol" or platform == "guns.lol":
+        parsed = parse_guns_lol(body)
+    elif host == "linktr.ee" or platform == "linktr.ee":
+        parsed = parse_linktree(body)
+    elif host == "beacons.ai" or platform == "beacons.ai":
+        parsed = parse_beacons(body)
+    if host == "guns.lol" and not parsed.get("_has_config"):
+        return []
+    generic = parse_generic_profile(body, final,
+                                    trust_title=_is_bio_host(host))
+    profile = _merge_profile(parsed, generic)
+    profile = _merge_profile(profile, parse_beacons(body))
+    links: List[str] = []
+    for link in list(profile.get("links") or []) + _page_links(body, final):
+        if link.startswith("http") and link not in links:
+            links.append(link)
+    profile["links"] = links[:16]
+    emails = list(profile.get("emails") or [])
+    emails.extend(extract_emails(body + " " + parse_signals(body).visible))
+    email_hit = Hit("bio-link", "profile:social", "",
+                    extra={"emails": emails, "bio": profile.get("bio")})
+    profile["emails"] = _identity_emails(email_hit)[:5]
+    handles: List[str] = []
+    for link in profile["links"]:
+        found = _handle_from_url(link)
+        if found and found not in handles:
+            handles.append(found)
+    for raw in profile.get("handles") or []:
+        found = _clean_handle(raw)
+        if found and found not in handles:
+            handles.append(found)
+    profile["handles"] = handles[:12]
+    name = _identity_name(profile.get("name"), "") or ""
+    bio = _identity_bio(Hit("bio-link", "profile:social", "",
+                            extra={"bio": profile.get("bio")})) or ""
+    location = _identity_location(profile.get("location"), "") or ""
+    if not any((name, bio, location, profile["links"], profile["emails"],
+                profile["handles"], profile.get("username"))):
+        return []
+    path_parts = [part for part in urlparse(final).path.split("/") if part]
+    path_handle = path_parts[0].lstrip("@") if path_parts else ""
+    title = name or profile.get("username") or path_handle or platform
+    parts = [f"site={platform}"]
+    if profile.get("username"):
+        parts.append(f"user={profile['username']}")
+    if location:
+        parts.append(f"place={location}")
+    if bio:
+        parts.append("bio=" + _clip(bio, 70))
+    if profile["links"]:
+        parts.append(f"links={len(profile['links'])}")
+    if profile["emails"]:
+        parts.append("email=" + ", ".join(profile["emails"][:2]))
+    if platform == "guns.lol":
+        source = "guns.lol"
+    elif platform == "solo.to":
+        source = "solo.to"
+    elif _is_bio_host(host):
+        source = "bio-link"
+    else:
+        # A personal site is a lead, not a verified profile hub.
+        source = "web-profile"
+    hit = Hit(source, "profile:social", title,
+              detail="  ".join(parts)[:200], url=final, confidence=86,
+              extra={"name": name, "display_name": name, "bio": bio,
+                     "location": location, "links": profile["links"],
+                     "emails": profile["emails"],
+                     "usernames": profile["handles"],
+                     "username": profile.get("username") or path_handle,
+                     "platform": platform,
+                     "avatar": profile.get("avatar") or "",
+                     "profile_url": final})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def bio_hub_check(session, username, stream, limiter=None):
+    """A username may also be a guns.lol or solo.to profile."""
+    handle = str(username or "").strip().lstrip("@")
+    if not USERNAME_RE.fullmatch(handle):
+        return []
+    jobs = [
+        bio_link_lookup(session, f"https://guns.lol/{quote(handle, safe='')}",
+                        stream, limiter),
+        solo_lookup(session, handle, stream, limiter),
+    ]
+    hits: List[Hit] = []
+    for result in await asyncio.gather(*jobs, return_exceptions=True):
+        if isinstance(result, list):
+            hits.extend(item for item in result if isinstance(item, Hit))
+    return hits
+
+
+async def follow_bio_links(session, hits, stream, limiter=None,
+                           limit: int = 4, target: str = "",
+                           target_type: str = ""):
+    """One bounded hop from a bio or a profile page to its linked pages."""
+    links: List[str] = []
+    for hit in hits:
+        for link in _identity_links(hit):
+            if link not in links and not any(
+                    marker in link for marker in BIO_FOLLOW_SKIP):
+                links.append(link)
+    found: List[Hit] = []
+    for link in links[:max(0, limit)]:
+        found.extend(await bio_link_lookup(session, link, stream, limiter))
+    for hit in found:
+        if not hit.via:
+            hit.via = (f"{target_type or 'target'} {target} → bio link"
+                       if target else "bio link")
+        if not hit.scope:
+            hit.scope = "handle" if target_type == "username" else "linked"
+    return found
 
 
 async def emailrep_check(session, email, stream, limiter=None):
@@ -9238,8 +10590,7 @@ async def telegram_archive(session, handle, stream, limiter=None,
     return hits
 
 
-HUB_HOSTS = ("linktr.ee", "beacons.ai", "carrd.co", "about.me",
-             "bio.link", "taplink.cc", "linkin.bio", "allmylinks.com")
+HUB_HOSTS = BIO_LINK_HOSTS
 
 
 async def telegram_contact_site(session, handle, links, stream,
@@ -9260,11 +10611,12 @@ async def telegram_contact_site(session, handle, links, stream,
                ("t.me/", "telegram.org", "telegram.me", "telesco.pe",
                 "tg://", "instagram.com", "youtube.com")):
             continue
-        page_hits = await url_full(session, link, stream, limiter)
+        host = _host_of(link)
+        if _is_bio_host(host):
+            page_hits = await bio_link_lookup(session, link, stream, limiter)
+        else:
+            page_hits = await url_full(session, link, stream, limiter)
         browsed += 1
-        host = (urlparse(link).hostname or "").lower()
-        if host.startswith("www."):
-            host = host[4:]
         for hit in page_hits:
             for email in _identity_emails(hit):
                 if email not in found:
@@ -9931,6 +11283,8 @@ IDENTITY_WEIGHTS = {
     "soundcloud": 3, "snapchat": 3, "openpgp": 3,
     "pgp-keyserver": 3, "proton-pgp": 3, "orcid": 3,
     "duolingo-email": 3, "roblox-history": 1,
+    "bio-link": 3, "guns.lol": 3, "solo.to": 3, "web-profile": 1,
+    "geo-consensus": 3, "ipapi.co": 1, "geojs": 1,
 }
 IDENTITY_PRIORITY = {
     "security-txt": 3, "telegram-site": 3, "urlscan": 2, "kick": 3,
@@ -9949,6 +11303,8 @@ IDENTITY_PRIORITY = {
     "soundcloud": 3, "snapchat": 2, "openpgp": 4,
     "pgp-keyserver": 4, "proton-pgp": 4, "orcid": 4,
     "duolingo-email": 3, "roblox-history": 1,
+    "bio-link": 3, "guns.lol": 3, "solo.to": 3, "web-profile": 1,
+    "geo-consensus": 5, "ipapi.co": 1, "geojs": 1,
 }
 IDENTITY_SKIP = {"unknown", "none", "null", "n/a", "na", "private",
                  "hidden", "not set", "unnamed organization", "profile",
@@ -9961,7 +11317,11 @@ IDENTITY_SKIP = {"unknown", "none", "null", "n/a", "na", "private",
 IDENTITY_EMAIL_SKIP = ("noreply", "no-reply", "example.com", "example.org",
                        "example.net", "@localhost", "sentry.io",
                        "users.noreply", "your@", "name@", "email@",
-                       "test@", "user@example", "@2x.", "@3x.")
+                       "test@", "user@example", "@2x.", "@3x.",
+                       "@mastodon.social", "@mastodon.online",
+                       "@fosstodon.org", "@hachyderm.io",
+                       "@infosec.exchange", "@mstdn.social",
+                       "@mas.to", "@mastodon.world", "@bsky.social")
 IDENTITY_EMAIL_SKIP_TLDS = {"png", "jpg", "jpeg", "gif", "webp", "svg",
                             "ico", "bmp", "js", "css", "woff", "woff2",
                             "ttf", "pdf", "exe", "zip", "mp4", "mp3",
@@ -10255,6 +11615,7 @@ async def identity_pass(session, username, stream, limiter=None):
         stackexchange_full(session, username, stream, limiter),
         telegram_full(session, username, stream, limiter),
         telegram_search(session, username, stream, limiter),
+        bio_hub_check(session, username, stream, limiter),
         tiktok_lookup(session, username, stream, limiter),
         kick_profile(session, username, stream, limiter),
         minecraft_profile(session, username, stream, limiter),
@@ -10439,6 +11800,9 @@ def _identity_links(hit: Hit) -> List[str]:
     twitter = extra.get("twitter_username")
     if isinstance(twitter, str) and twitter.strip():
         out.append("https://x.com/" + twitter.strip().lstrip("@"))
+    for key in ("bio", "note", "description"):
+        for url in extract_bio_urls(str(extra.get(key) or "")):
+            out.append(url)
     clean: List[str] = []
     for url in out:
         url = url.strip().rstrip(".,)")
@@ -10588,6 +11952,8 @@ def build_identity(case: Case) -> dict:
                    == ekey for row in entry["evidence"]):
             entry["evidence"].append(evidence)
 
+    has_geo_consensus = any(hit.source == "geo-consensus"
+                            for hit in case.hits)
     for hit in case.hits:
         # A commenter, a friend, a group affiliate, a group or a server is
         # someone else or an organisation. Never put them on this card.
@@ -10595,6 +11961,11 @@ def build_identity(case: Case) -> dict:
         if scope == "related":
             continue
         if case.target_type != "ip" and hit.source in IDENTITY_TECH_SOURCES:
+            continue
+        if case.target_type == "ip" and has_geo_consensus \
+                and hit.source in IDENTITY_GEO_SOURCES \
+                and hit.source != "geo-consensus":
+            # One voted place, not five conflicting cities.
             continue
         extra = hit.extra or {}
         if not extra:
@@ -10669,6 +12040,16 @@ def build_identity(case: Case) -> dict:
     names = rank("names", 50, 15, 95)
     bios = rank("bios", 60, 10, 90)
     locations = rank("locations", 45, 12, 90)
+    geo_cap = None
+    if case.target_type == "ip":
+        geo_hit = next((hit for hit in case.hits
+                        if hit.source == "geo-consensus"), None)
+        if geo_hit:
+            geo_cap = int(geo_hit.confidence or 0)
+    if geo_cap is not None:
+        for row in locations:
+            if "geo-consensus" in row["sources"]:
+                row["confidence"] = min(row["confidence"], geo_cap)
     emails = rank("emails", 60, 12, 96)
     phones = rank("phones", 55, 10, 90)
     links = rank("links", 55, 10, 90)
@@ -10765,6 +12146,18 @@ def build_identity(case: Case) -> dict:
     if not verified and tier_counts["handle"]:
         verdict += ("; similar handle, not proof" if similar_count
                     else "; same handle only, not proof")
+    geo_note = ""
+    if case.target_type == "ip":
+        geo_hit = next((hit for hit in case.hits
+                        if hit.source == "geo-consensus"), None)
+        if geo_hit:
+            geo_note = ("IP geolocation is a network estimate, not a "
+                        "street address")
+            if (geo_hit.extra or {}).get("city_uncertain"):
+                geo_note += " · providers disagree on the city"
+            if (geo_hit.extra or {}).get("exit_node"):
+                geo_note += " · proxy/VPN/hosting exit node"
+            verdict += "; " + geo_note
     return {
         "found": bool(names or bios or emails or locations or phones or links),
         "target": {"type": case.target_type, "value": case.target},
@@ -10773,6 +12166,7 @@ def build_identity(case: Case) -> dict:
         "confidence": min(97, score),
         "summary": summary,
         "verdict": verdict,
+        "geo_note": geo_note,
         "conflicts": conflicts,
         "lead_count": lead_count,
         "sources": sorted({source for rows in (names, bios, locations,
@@ -10782,10 +12176,13 @@ def build_identity(case: Case) -> dict:
 
 
 IDENTITY_TECH_SOURCES = {"dns", "mx", "ptr", "dnsbl", "ipwhois",
-                         "ip-api", "ipinfo", "shodan", "rdap", "rdap-ip",
+                         "ip-api", "ipinfo", "ipapi.co", "geojs",
+                         "geo-consensus", "shodan", "rdap", "rdap-ip",
                          "urlscan", "urlscan-ip", "crt.sh", "mail-ip",
                          "headers", "wayback", "email-policy", "rapiddns",
                          "ipapi.is", "ipapi"}
+IDENTITY_GEO_SOURCES = {"ipwhois", "ip-api", "ipinfo", "ipapi.co",
+                        "geojs", "ipapi.is", "geo-consensus", "rdap-ip"}
 IDENTITY_RELATED_SOURCES = {"steam-comment", "steam-group", "steam-friend",
                             "steam-friend-contact", "roblox-group"}
 IDENTITY_ROLE_EMAILS = {"abuse", "hostmaster", "postmaster", "webmaster",
@@ -10894,6 +12291,8 @@ def render_dossier(case: Case) -> None:
         print(f"    {c('90', 'summary')}   {_clip(str(dossier['summary']), 110)}")
     if dossier.get("verdict"):
         print(f"    {c('90', 'verdict')}   {_clip(str(dossier['verdict']), 110)}")
+    if dossier.get("geo_note"):
+        print(f"    {c('90', 'geo')}       {_clip(str(dossier['geo_note']), 110)}")
     score = str(dossier.get("confidence", 0)) + "%"
     tail = " · lead = same handle, not proof" if weak_seen else ""
     print(f"    {c('90', 'identity confidence')} {c('33', score)}  "
@@ -10908,26 +12307,33 @@ DOSSIER_TYPES = ("username", "email", "phone", "ip", "domain", "url",
 async def dossier_lookup(session, target, target_type, stream, limiter=None):
     """The full module for a target type, shared by --dossier."""
     if target_type == "email":
-        return await identity_pass_email(session, target, stream, limiter)
-    if target_type == "phone":
+        hits = await identity_pass_email(session, target, stream, limiter)
+    elif target_type == "phone":
         hits = await phone_full(session, target, stream, limiter)
         hits.extend(await telegram_search(session, target, stream, limiter))
-        return hits
-    if target_type == "ip":
-        return await ip_full(session, target, stream, limiter)
-    if target_type == "domain":
-        return await domain_full(session, target, stream, limiter)
-    if target_type == "url":
-        return await url_full(session, target, stream, limiter)
-    if target_type == "steam":
-        return await steam_full(session, target, stream, limiter)
-    if target_type == "roblox":
-        return await roblox_any(session, target, stream, limiter)
-    if target_type == "discord_id":
-        return await discord_id_full(session, target, stream)
-    if target_type == "wallet":
-        return await wallet_full(session, target, stream, limiter)
-    return await identity_pass(session, target, stream, limiter)
+    elif target_type == "ip":
+        hits = await ip_full(session, target, stream, limiter)
+    elif target_type == "domain":
+        hits = await domain_full(session, target, stream, limiter)
+    elif target_type == "url":
+        hits = await bio_link_lookup(session, target, stream, limiter)
+        if not _is_bio_host(_host_of(target)):
+            hits.extend(await url_full(session, target, stream, limiter))
+    elif target_type == "steam":
+        hits = await steam_full(session, target, stream, limiter)
+    elif target_type == "roblox":
+        hits = await roblox_any(session, target, stream, limiter)
+    elif target_type == "discord_id":
+        hits = await discord_id_full(session, target, stream)
+    elif target_type == "wallet":
+        hits = await wallet_full(session, target, stream, limiter)
+    else:
+        hits = await identity_pass(session, target, stream, limiter)
+    if not CFG.offline:
+        hits.extend(await follow_bio_links(
+            session, hits, stream, limiter, target=target,
+            target_type=target_type))
+    return hits
 
 
 def dossier_command(target: str, target_type: str) -> int:
@@ -11365,6 +12771,7 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                         npm_full(session, target, stream, limiter),
                         pypi_full(session, target, stream, limiter),
                         telegram_full(session, target, stream, limiter),
+                        bio_hub_check(session, target, stream, limiter),
                         steam_vanity(session, target, stream, limiter),
                         roblox_username(session, target, stream, limiter),
                         kick_profile(session, target, stream, limiter),
@@ -11541,8 +12948,11 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
             elif target_type == "url":
                 if not CFG.offline:
                     stream.phase = "url"
-                    hits.extend(await url_full(
+                    hits.extend(await bio_link_lookup(
                         session, target, stream, limiter))
+                    if not _is_bio_host(_host_of(target)):
+                        hits.extend(await url_full(
+                            session, target, stream, limiter))
 
             elif target_type == "ip":
                 if not CFG.offline:
@@ -11569,7 +12979,7 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                 hits.extend(await auto_pivot(
                     session, hits, stream, limiter,
                     cap=60 if CFG.deep else 20,
-                    crawl=5 if CFG.deep else 0, target=target,
+                    crawl=8 if CFG.deep else 4, target=target,
                     target_type=target_type))
                 hits = dedupe_hits(hits)
 
@@ -13180,6 +14590,7 @@ def _help_screen() -> None:
     print("    tdox https://example.com --type url")
     print("    tdox alice --tool github")
     print("    tdox --doctor")
+    print("    tdox --update / --auto-update on")
     print("    tdox --list-tools")
     print("    tdox --save-token / --find-token")
     print("    tdox alice --loose (skip catch-all probes)")
@@ -13508,6 +14919,13 @@ def doctor_command() -> int:
         else "not set (optional; friends need it or STEAM_COOKIE)")
     row("steam cookie", True, "set" if os.environ.get("STEAM_COOKIE")
         else "not set (optional; reads the friends page)")
+    updater = read_updater_state()
+    if updater.get("enabled"):
+        last = (datetime.fromtimestamp(updater["last_check"]).strftime(
+            "%Y-%m-%d %H:%M") if updater.get("last_check") else "never")
+        row("updater", True, f"on · last check {last}")
+    else:
+        row("updater", True, "off · tdox --auto-update on")
     for label, url, extra in (
             ("github", "https://api.github.com/zen", {}),
             ("discord", "https://discord.com/api/v10/gateway", {}),
@@ -13549,6 +14967,13 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     apply_runtime_headers()
     init_color()
 
+    if CFG.update:
+        return self_update_command()
+    if CFG.check_update:
+        return self_update_command(check_only=True)
+    if CFG.auto_update is not None:
+        return auto_update_command(CFG.auto_update)
+
     if CFG.doctor:
         return doctor_command()
 
@@ -13584,6 +15009,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                              "or plain text\n")
             return 2
         return list_sites_command()
+
+    maybe_auto_update()
 
     if not CFG.target and not CFG.input_file:
         if not sys.stdin.isatty():
