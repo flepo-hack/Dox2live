@@ -16,7 +16,7 @@ next: username -> Telegram -> email -> mail domain -> IP.
 
 - 143 bundled sites, fast first run.
 - 4,869 unique sites with `--full` (4,579 without WhatsMyName).
-- 61 single-run modules with `--tool`.
+- 65 single-run modules with `--tool`.
 - 10 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
@@ -92,11 +92,15 @@ python3 Tdox.py --update
 python3 Tdox.py --auto-update on
 ```
 
-`--update` downloads `Tdox.py` from `main`, compiles it, checks the version,
-saves the old file to `~/.tdox/backups`, and replaces it atomically. A broken
-or older file is rejected before anything is written. `--auto-update on`
-checks once a day and installs only a newer build; `--auto-update off`
-disables it. Cases, tokens and settings stay untouched.
+`--update` prefers the newest GitHub release that ships `Tdox.py` and
+`Tdox.py.sig` (otherwise it reads `main` and the signature file at that
+commit). Every download must carry a valid Ed25519 signature from the
+pinned release key, then compile and pass the version check. An unsigned,
+tampered, broken or older file is rejected before anything is written. The
+old file goes to `~/.tdox/backups` and the swap is atomic. `--auto-update on`
+checks once a day and installs only a verified newer build; `--auto-update
+off` disables it. Cases, tokens and settings stay untouched. For a fork or
+test key, set `TDOX_UPDATE_PUBKEY=keyid:hex` (or change `UPDATE_PUBKEYS`).
 
 `sh install.sh` still does a fresh install.
 
@@ -214,13 +218,15 @@ connections and mutual guilds. Save one once:
 ```sh
 python3 Tdox.py --save-token        # hidden prompt, checks the token, saves it
 python3 Tdox.py --find-token        # reads the local Discord app, checks, saves
-python3 Tdox.py --forget-token      # delete ~/.tdox/discord_token
+python3 Tdox.py --forget-token      # delete the saved token
 ```
 
-The lookup order is `--token`, `DISCORD_USER_TOKEN`, then
-`~/.tdox/discord_token` (mode `600`). Quotes, spaces and a `Bot ` prefix are
-removed. A bad token is rejected before it is saved. The token is never
-written to a case, a report or a log.
+The lookup order is `--token`, `DISCORD_USER_TOKEN`, the operating system
+keyring (when `keyring` is installed), then `~/.tdox/discord_token` (mode
+`600`). When the keyring accepts the token, no plaintext file is kept.
+Quotes, spaces and a `Bot ` prefix are removed. A bad token is rejected
+before it is saved. The token is never written to a case, a report or a
+log. Install the optional backend with `pip install keyring`.
 
 `--find-token` scans the Discord, PTB, Canary and Development LevelDB
 folders on Windows, macOS and Linux. Encrypted values need
@@ -263,7 +269,8 @@ public profile JSON. No account, no password, no `sp_dc` cookie.
 The token is cached for about an hour in `~/.tdox/spotify_token.json`, and
 the secret for a week in `~/.tdox/spotify_key.json` (mode 600). The first run
 downloads the bundle once; later runs take under a second. If the bundle
-changes, TDOX asks the public spot-secrets mirror for the current secret.
+changes, TDOX does not fetch secrets from any third-party repository; the
+lookup just fails cleanly until a new bundle is read.
 
 Real public fields: display name, verified state, image, followers,
 following, public playlist count, the top public playlists and their follower
@@ -315,7 +322,8 @@ python3 Tdox.py +14155550100 --tool phone --json phone.json
 ```
 
 Modules: `identity`, `email`, `domain`, `leaks`, `hibp`, `github`,
-`gitlab`, `codeberg`, `dockerhub`, `npm`, `pypi`, `telegram`, `tsearch`,
+`gitlab`, `codeberg`, `gitea`, `codewars`, `mixcloud`, `liberapay`,
+`dockerhub`, `npm`, `pypi`, `telegram`, `tsearch`,
 `hackernews`, `reddit`, `stackoverflow`, `lichess`, `chesscom`, `steam`,
 `roblox`, `keybase`, `mastodon`, `bluesky`, `youtube`, `wayback`,
 `gravatar`, `emailrep`, `xposedornot`, `leakcheck`, `hudsonrock`, `mx`,
@@ -330,10 +338,14 @@ The menu has the same list under `t`.
 
 `--trace` starts from one target and follows only leads that a source
 actually published. Every hop keeps the source that produced it.
-The chain is a live `asyncio.Queue`. Every node adds the new identifiers
-it found (email, IP, Steam, Roblox, username, domain, URL) and the run
-stops when the queue is empty. A seen set stops loops, and depth plus the
-node limit keep the run bounded.
+The chain is a priority queue: strong leads (email, domain, IP, wallet,
+phone) run before weak ones, and a child of a weak node stays a lead with
+a smaller child budget. Every node adds the new identifiers it found
+(email, IP, Steam, Roblox, username, domain, URL, phone, wallet) and the
+run stops when the queue is empty. A seen set stops loops, and depth plus
+the node limit keep the run bounded. `--trace --deep` also reads Wayback
+snapshots and Hacker News mentions for a username, and HTTP headers for a
+URL.
 
 ```sh
 python3 Tdox.py alice --trace              # depth 2
@@ -394,16 +406,19 @@ Sample shape (values replaced):
 The JSON `trace` array carries the same `lead` flag for each step.
 
 Every scan that finds a clue then follows it without a second command.
-The pivot runs two bounded rounds on all types:
+The pivot runs two bounded rounds on all types, or three with `--deep`:
 
 - an email gives GitHub, Gravatar, EmailRep, LeakCheck, XposedOrNot, Hudson
   Rock and the mail host IPs;
 - a published name gives the identity sources;
 - an IP gives geo, ASN, open ports, vulnerabilities and a PTR domain;
-- a domain gives DNS and the `security.txt` mailbox.
+- a domain gives DNS and the `security.txt` mailbox;
+- a bio hub page (guns.lol, linktr.ee and similar) is opened and its
+  outbound links become new URLs; `--deep` follows up to 8 bio links.
 
-A `auto-pivot` hit lists the number of clues it searched. The caps are 4
-emails, 2 names, 4 IPs and 4 domains per run; `--deep` doubles them. A
+A `auto-pivot` hit lists the number of clues it searched and the rounds
+it ran. The caps are 4 emails, 2 names, 4 IPs, 4 domains and 2 bio hubs
+per run; `--deep` doubles them. A
 value the scan already checked is not checked again. `--fast` switches
 the pivot off.
 
@@ -549,10 +564,11 @@ profile name is still a claim that the owner typed, not proof of a person.
 - **IP blocklists.** Spamhaus ZEN, SpamCop, UCEPROTECT L1 and s5h.net
   through DNS over HTTPS, with the listing code. Spamhaus refuses open
   resolvers, so the other three zones cover it. `--tool dnsbl` runs alone.
-- **IP geo consensus.** Five keyless providers (ipwho.is, ip-api, ipinfo,
-  ipapi.co, GeoJS) plus ipapi.is vote on the city and the country. A city
-  needs two matching providers; a split vote keeps the country and lists
-  the cities. The card shows the vote count, the other places and
+- **IP geo consensus.** Eight keyless HTTPS providers (ipwho.is,
+  FreeIPAPI, ipinfo, ipapi.co, GeoJS, ipapi.is, ip.guide, iplocation.net)
+  vote on the city and the country. No lookup IP travels over plain HTTP. A
+  city needs two matching providers; a split vote keeps the country and
+  lists the cities. The card shows the vote count, the other places and
   proxy/hosting flags, and labels the result a network estimate, not a
   street address. A single provider is only a lead.
 - **Exposure block.** Records, breaches, exposed data classes and stealer
@@ -579,6 +595,14 @@ profile name is still a claim that the owner typed, not proof of a person.
   removed: without a token it could credit a commit to the wrong person.
 - **HTTP header scan.** `--tool headers` reports server, redirects,
   cookie flags and missing security headers.
+- **Extra sources.** Keyless profiles from CodeWars, Gitea/Forgejo, Mixcloud
+  and Liberapay join the identity card, trace and pivots; Gravatar, Hacker
+  News mentions and YouTube About feed the same passes.
+- **Signed self-update.** Updates come from releases when available, carry
+  an Ed25519 signature checked against a pinned key, and unsigned files are
+  refused. Discord tokens prefer the OS keyring; SQL uses explicit columns;
+  IP geo uses HTTPS providers only and no third-party secret repository is
+  contacted.
 
 ## Nothing found?
 
@@ -714,8 +738,8 @@ the terminal report.
 - **Spotify with no setup.** Anonymous web-player token, real followers,
   following, playlists and top lists. Token cached one hour, secret one week.
 - **Powerful default path.** The web-player bundle is read with a stdlib
-  fetch, because Spotify serves a different page to aiohttp. A public secret
-  mirror covers a rotated bundle.
+  fetch, because Spotify serves a different page to aiohttp. No third-party
+  secret repository is contacted.
 - **0-hit fake check.** An unknown Spotify id returns 404 and no hit.
 - **Clean JSON pipe.** `--tool X --json -` no longer mixes the board into the
   JSON output.
@@ -727,8 +751,8 @@ the terminal report.
   returns 0 hits on the 143-site bundle and on a 300-site `--full` sample;
   real handles still match.
 - **Discord token, one step.** `--save-token`, `--find-token` and
-  `--forget-token`; the token lives in `~/.tdox/discord_token` (mode 600)
-  and is checked before it is saved.
+  `--forget-token`; the token lives in the OS keyring when available, else
+  in `~/.tdox/discord_token` (mode 600), and is checked before it is saved.
 - **Discord risk pass.** Public profile without a token, risk flags with a
   score, stealer and breach checks. A shared handle is labelled as weak
   evidence.
@@ -958,7 +982,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-470 tests cover source paths, tiers, similar-handle scoring, stricter
+499 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -977,4 +1001,6 @@ parsers, the Discord name pivot, the connection URLs, the PTR record, the
 email local-part pivot, the phone leak lookup, the wallet counterparts, the
 automatic pivot rounds, the Telegram bio row, the Telegram account types
 and name hint, the exact-text Telegram channel search, the next-step
-hints and both shell scripts.
+hints, the new CodeWars/Gitea/Mixcloud/Liberapay parsers, HTTPS-only IP
+geo, signed updates, keyring token storage, single-count progress, and
+both shell scripts.

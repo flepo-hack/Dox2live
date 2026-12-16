@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import binascii
 import contextlib
 import csv
 import difflib
@@ -50,7 +51,8 @@ from urllib.parse import quote, unquote, urlencode, urlparse
 try:
     import aiohttp
 except ImportError:  # pragma: no cover - import guard
-    sys.exit("pip install aiohttp")
+    sys.exit("Tdox needs aiohttp: pip install -r requirements.txt "
+             "(or pip install -e .)")
 
 try:  # optional: offline phone parsing, carrier and timezone data
     import phonenumbers
@@ -202,6 +204,28 @@ class Config:
 
 CFG = Config()
 
+# Network and parse errors that a lookup may ignore. Program bugs such as
+# KeyError or AttributeError are not in these tuples, so they stay visible.
+NET_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, OSError)
+PARSE_ERRORS = (ValueError, TypeError)
+NET_PARSE_ERRORS = NET_ERRORS + PARSE_ERRORS
+B64_ERRORS = (ValueError, TypeError, binascii.Error)
+NET_B64_ERRORS = NET_ERRORS + B64_ERRORS
+FILE_ERRORS = (OSError, UnicodeError, ValueError, TypeError)
+FETCH_ERRORS = NET_ERRORS + (ValueError, TypeError, UnicodeError)
+UPDATE_ERRORS = NET_PARSE_ERRORS + (KeyError,)
+UPDATE_DOWNLOAD_ERRORS = NET_B64_ERRORS + (KeyError,)
+
+
+def debug_log(context: str, exc: BaseException) -> None:
+    """Log a swallowed error only with --verbose. Never raises."""
+    if not CFG.verbose:
+        return
+    try:
+        sys.stderr.write(f"  debug: {context}: {type(exc).__name__}: {exc}\n")
+    except OSError:
+        pass
+
 
 def _as_bool(value: Any) -> bool:
     if isinstance(value, bool):
@@ -230,7 +254,7 @@ def _read_config(path: Path) -> Dict[str, Any]:
         data = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    except Exception as exc:
+    except (OSError, ValueError, TypeError) as exc:
         sys.stderr.write(f"  config ignored: {exc}\n")
         return {}
     if not isinstance(data, dict):
@@ -523,8 +547,11 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
     if any(update_commands) and (ns.target or values["input_file"]):
         parser.error("--update, --check-update and --auto-update do not "
                      "take a target")
-    if not 0 <= values["audit"] <= 200:
+    if getattr(ns, "audit", None) is not None \
+            and not 1 <= values["audit"] <= 200:
         parser.error("--audit must be between 1 and 200")
+    if not 0 <= values["audit"] <= 200:
+        parser.error("audit in the config must be between 0 and 200")
     if values["phone_region"]:
         values["phone_region"] = str(values["phone_region"]).upper()
         if not re.fullmatch(r"[A-Z]{2}", values["phone_region"]):
@@ -553,6 +580,57 @@ def _clean_token(value: Any) -> Optional[str]:
     return text
 
 
+KEYRING_SERVICE = "tdox"
+KEYRING_USERNAME = "discord-token"
+
+
+def _keyring_module():
+    """The optional keyring module, or None when it is not installed."""
+    try:
+        import keyring  # type: ignore
+    except ImportError:
+        return None
+    return keyring
+
+
+def _keyring_get_token() -> Optional[str]:
+    module = _keyring_module()
+    if module is None:
+        return None
+    try:
+        return _clean_token(module.get_password(KEYRING_SERVICE,
+                                               KEYRING_USERNAME))
+    except Exception as exc:
+        debug_log("keyring read", exc)
+        return None
+
+
+def _keyring_set_token(token: str) -> bool:
+    module = _keyring_module()
+    if module is None:
+        return False
+    try:
+        module.set_password(KEYRING_SERVICE, KEYRING_USERNAME, token)
+        return True
+    except Exception as exc:
+        debug_log("keyring write", exc)
+        return False
+
+
+def _keyring_delete_token() -> bool:
+    module = _keyring_module()
+    if module is None:
+        return False
+    try:
+        if module.get_password(KEYRING_SERVICE, KEYRING_USERNAME) is None:
+            return False
+        module.delete_password(KEYRING_SERVICE, KEYRING_USERNAME)
+        return True
+    except Exception as exc:
+        debug_log("keyring delete", exc)
+        return False
+
+
 def _read_token_file() -> Optional[str]:
     try:
         return _clean_token(TOKEN_FILE.read_text(encoding="utf-8"))
@@ -560,11 +638,16 @@ def _read_token_file() -> Optional[str]:
         return None
 
 
+def _read_saved_token() -> Optional[str]:
+    """Saved token: OS keyring first, then the private file."""
+    return _keyring_get_token() or _read_token_file()
+
+
 def discord_token() -> Optional[str]:
-    """Token from --token, DISCORD_USER_TOKEN or ~/.tdox/discord_token."""
+    """Token from --token, DISCORD_USER_TOKEN, the OS keyring or the file."""
     return (_clean_token(CFG.token)
             or _clean_token(os.environ.get("DISCORD_USER_TOKEN"))
-            or _read_token_file())
+            or _read_saved_token())
 
 
 def discord_token_source() -> str:
@@ -572,6 +655,8 @@ def discord_token_source() -> str:
         return "flag"
     if _clean_token(os.environ.get("DISCORD_USER_TOKEN")):
         return "env"
+    if _keyring_get_token():
+        return "keyring"
     if _read_token_file():
         return "file"
     return ""
@@ -584,8 +669,17 @@ def mask_token(token: str) -> str:
 
 
 def save_discord_token(token: str) -> Path:
+    """Keep the token in the OS keyring when possible, else a 0600 file."""
     ensure_data_dir()
-    TOKEN_FILE.write_text(token.strip() + "\n", encoding="utf-8")
+    token = token.strip()
+    if _keyring_set_token(token):
+        # Do not keep a plaintext copy when the keyring took the token.
+        try:
+            TOKEN_FILE.unlink()
+        except FileNotFoundError:
+            pass
+        return TOKEN_FILE
+    TOKEN_FILE.write_text(token + "\n", encoding="utf-8")
     try:
         os.chmod(TOKEN_FILE, 0o600)
     except OSError:
@@ -593,12 +687,18 @@ def save_discord_token(token: str) -> Path:
     return TOKEN_FILE
 
 
+def discord_token_storage() -> str:
+    return "keyring" if _keyring_module() is not None else "file"
+
+
 def forget_discord_token() -> bool:
+    removed = _keyring_delete_token()
     try:
         TOKEN_FILE.unlink()
-        return True
+        removed = True
     except FileNotFoundError:
-        return False
+        pass
+    return removed
 
 
 async def _discord_whoami(session, token: str) -> Optional[dict]:
@@ -610,7 +710,8 @@ async def _discord_whoami(session, token: str) -> Optional[dict]:
             if r.status != 200:
                 return None
             data = await r.json()
-    except Exception:
+    except NET_PARSE_ERRORS as exc:
+        debug_log("discord whoami", exc)
         return None
     if not isinstance(data, dict) or not data.get("id"):
         return None
@@ -647,7 +748,7 @@ def _linux_local_storage_tokens(blob: bytes) -> List[str]:
     """Decrypt Chromium OSCrypt v10 values on Linux (key 'peanuts')."""
     try:
         from Crypto.Cipher import AES  # type: ignore
-    except Exception:
+    except ImportError:
         if "pycryptodome" not in " ".join(_TOKEN_WARNINGS):
             _TOKEN_WARNINGS.append(
                 "encrypted tokens need pycryptodome: pip install pycryptodome")
@@ -659,7 +760,8 @@ def _linux_local_storage_tokens(blob: bytes) -> List[str]:
         return []
     try:
         plain = AES.new(key, AES.MODE_CBC, b" " * 16).decrypt(data)
-    except Exception:
+    except (ValueError, KeyError, TypeError) as exc:
+        debug_log("discord decrypt", exc)
         return []
     return _find_tokens_in_text(plain.decode("utf-8", "ignore"))
 
@@ -688,7 +790,8 @@ def _dpapi_unprotect(data: bytes) -> Optional[bytes]:
             return ctypes.string_at(blob_out.pbData, blob_out.cbData)
         finally:
             ctypes.windll.kernel32.LocalFree(blob_out.pbData)
-    except Exception:
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        debug_log("dpapi", exc)
         return None
 
 
@@ -697,7 +800,8 @@ def _windows_master_key(leveldb_dir: Path) -> Optional[bytes]:
     try:
         data = json.loads(state.read_text(encoding="utf-8"))
         blob = base64.b64decode(data["os_crypt"]["encrypted_key"])
-    except Exception:
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        debug_log("windows master key", exc)
         return None
     if blob.startswith(b"DPAPI"):
         blob = blob[5:]
@@ -707,7 +811,7 @@ def _windows_master_key(leveldb_dir: Path) -> Optional[bytes]:
 def _windows_local_storage_tokens(blob: bytes, key: bytes) -> List[str]:
     try:
         from Crypto.Cipher import AES  # type: ignore
-    except Exception:
+    except ImportError:
         if "pycryptodome" not in " ".join(_TOKEN_WARNINGS):
             _TOKEN_WARNINGS.append(
                 "encrypted tokens need pycryptodome: pip install pycryptodome")
@@ -722,7 +826,7 @@ def _windows_local_storage_tokens(blob: bytes, key: bytes) -> List[str]:
         try:
             plain = AES.new(key, AES.MODE_GCM, nonce=nonce) \
                 .decrypt_and_verify(ciphertext, tag)
-        except Exception:
+        except (ValueError, KeyError, TypeError):
             continue
         found = _find_tokens_in_text(plain.decode("utf-8", "ignore"))
         if found:
@@ -801,7 +905,10 @@ def find_token_command() -> int:
         print(f"  token ok: {user.get('username', '?')} "
               f"(id {user.get('id', '?')}) · {mask_token(token)}")
     save_discord_token(good[0][0])
-    print(f"  saved to {TOKEN_FILE} (mode 600)")
+    if _keyring_get_token():
+        print("  saved to the system keyring")
+    else:
+        print(f"  saved to {TOKEN_FILE} (mode 600)")
     print("  discord id checks, Spotify links and leak pivots now work")
     return 0
 
@@ -831,17 +938,20 @@ def save_token_command(value: Optional[str]) -> int:
     path = save_discord_token(token)
     print(f"  token saved for {user.get('username', '?')} "
           f"(id {user.get('id', '?')}) · {mask_token(token)}")
-    print(f"  file: {path} (owner only)")
+    if _keyring_get_token():
+        print("  stored in: system keyring (owner session)")
+    else:
+        print(f"  file: {path} (owner only)")
     print("  next: tdox 123456789012345678 --type discord_id")
     return 0
 
 
 def forget_token_command() -> int:
-    if not TOKEN_FILE.exists():
+    if not (TOKEN_FILE.exists() or _keyring_get_token()):
         print("  no saved token")
         return 0
     forget_discord_token()
-    print(f"  removed {TOKEN_FILE}")
+    print("  removed the saved Discord token")
     return 0
 
 # --------------------------------------------------------------------------
@@ -899,7 +1009,7 @@ def apply_data_dir() -> None:
     if existing is not None:
         try:
             existing.close()
-        except Exception:
+        except sqlite3.Error:
             pass
     OUTDIR = base
     CASE_DB = base / "cases.db"
@@ -927,6 +1037,171 @@ def ensure_data_dir() -> None:
 SELF_PATH = Path(__file__).resolve()
 UPDATER_REPO = "flepo-hack/Dox2live"
 UPDATER_INTERVAL = 86400.0
+UPDATE_SIG_NAME = "Tdox.py.sig"
+# Ed25519 public keys that may sign a Tdox.py update. A signed release is
+# installed only when its detached signature verifies against one of these.
+UPDATE_PUBKEYS: Dict[str, str] = {
+    "tdox-release-1":
+        "8da37224c0ff09aee6eb14a1b70ba34d899a46e435c9b8aede39537f18fa3c64",
+}
+
+# --- Ed25519 verification (RFC 8032), pure Python, no dependency --------
+_ED_P = 2 ** 255 - 19
+_ED_L = 2 ** 252 + 27742317777372353535851937790883648493
+_ED_D = -121665 * pow(121666, _ED_P - 2, _ED_P) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+
+def _ed_xrecover(y: int) -> int:
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P)
+    x = pow(xx, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - xx) % _ED_P != 0:
+        x = (x * _ED_I) % _ED_P
+    if x % 2 != 0:
+        x = _ED_P - x
+    return x
+
+
+_ED_BY = 4 * pow(5, _ED_P - 2, _ED_P) % _ED_P
+_ED_B = (_ed_xrecover(_ED_BY), _ED_BY)
+
+
+def _ed_add(p1: Tuple[int, int], p2: Tuple[int, int]) -> Tuple[int, int]:
+    x1, y1 = p1
+    x2, y2 = p2
+    t = _ED_D * x1 * x2 * y1 * y2 % _ED_P
+    x3 = (x1 * y2 + x2 * y1) * pow(1 + t, _ED_P - 2, _ED_P) % _ED_P
+    y3 = (y1 * y2 + x1 * x2) * pow(1 - t, _ED_P - 2, _ED_P) % _ED_P
+    return x3, y3
+
+
+def _ed_mul(point: Tuple[int, int], scalar: int) -> Tuple[int, int]:
+    if scalar == 0:
+        return 0, 1
+    half = _ed_mul(point, scalar // 2)
+    doubled = _ed_add(half, half)
+    return _ed_add(doubled, point) if scalar & 1 else doubled
+
+
+def _ed_encode(point: Tuple[int, int]) -> bytes:
+    x, y = point
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed_decode(raw: bytes) -> Optional[Tuple[int, int]]:
+    if len(raw) != 32:
+        return None
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    sign = raw[31] >> 7
+    if y >= _ED_P:
+        return None
+    x = _ed_xrecover(y)
+    if x == 0 and sign:
+        return None
+    if (x & 1) != sign:
+        x = _ED_P - x
+    if (-x * x + y * y - 1 - _ED_D * x * x * y * y) % _ED_P != 0:
+        return None
+    return x, y
+
+
+def ed25519_verify(signature: bytes, message: bytes,
+                   public_key: bytes) -> bool:
+    """True when signature is a valid Ed25519 signature of message."""
+    if len(signature) != 64 or len(public_key) != 32:
+        return False
+    r_point = _ed_decode(signature[:32])
+    a_point = _ed_decode(public_key)
+    if r_point is None or a_point is None:
+        return False
+    s_value = int.from_bytes(signature[32:], "little")
+    if s_value >= _ED_L:
+        return False
+    digest = hashlib.sha512(signature[:32] + public_key + message).digest()
+    h_value = int.from_bytes(digest, "little") % _ED_L
+    left = _ed_mul(_ED_B, s_value)
+    right = _ed_add(r_point, _ed_mul(a_point, h_value))
+    return _ed_encode(left) == _ed_encode(right)
+
+
+def update_public_keys() -> Dict[str, bytes]:
+    """Pinned keys plus an optional TDOX_UPDATE_PUBKEY override (tests, forks)."""
+    raw_keys = {key_id: value for key_id, value in UPDATE_PUBKEYS.items()
+                if value}
+    override = os.environ.get("TDOX_UPDATE_PUBKEY", "").strip()
+    if override:
+        if ":" in override:
+            key_id, value = override.split(":", 1)
+            raw_keys[key_id.strip() or "env"] = value.strip()
+        else:
+            raw_keys["env"] = override
+    out: Dict[str, bytes] = {}
+    for key_id, value in raw_keys.items():
+        text = str(value or "").strip()
+        try:
+            if re.fullmatch(r"[0-9a-fA-F]{64}", text):
+                raw = bytes.fromhex(text)
+            else:
+                raw = base64.b64decode(text, validate=True)
+        except (ValueError, TypeError, binascii.Error):
+            continue
+        if len(raw) == 32:
+            out[key_id] = raw
+    return out
+
+
+def parse_update_signature(text: str) -> Tuple[str, bytes]:
+    """Read the detached signature file: ed25519:<keyid>:<base64> or base64."""
+    lines = [line.strip() for line in str(text or "").splitlines()
+             if line.strip()]
+    if not lines:
+        raise ValueError("update signature file is empty")
+    line = lines[0]
+    key_id, payload = "", line
+    if line.lower().startswith("ed25519:"):
+        parts = line.split(":")
+        if len(parts) == 3:
+            key_id, payload = parts[1].strip(), parts[2].strip()
+        elif len(parts) == 2:
+            payload = parts[1].strip()
+        else:
+            raise ValueError("update signature header is malformed")
+    elif line.startswith("{"):
+        try:
+            obj = json.loads(line)
+        except ValueError as exc:
+            raise ValueError("update signature JSON is malformed") from exc
+        payload = str(obj.get("signature") or "")
+        key_id = str(obj.get("keyid") or "")
+    if re.fullmatch(r"[0-9a-fA-F]{128}", payload):
+        raw = bytes.fromhex(payload)
+    else:
+        try:
+            raw = base64.b64decode(payload, validate=True)
+        except (ValueError, TypeError, binascii.Error) as exc:
+            raise ValueError("update signature is not valid base64") from exc
+    if len(raw) != 64:
+        raise ValueError("update signature must be 64 bytes")
+    return key_id, raw
+
+
+def verify_update_signature(source: bytes, signature_text: str,
+                            keys: Optional[Dict[str, bytes]] = None) -> str:
+    """Return the key id that signed source, or raise ValueError."""
+    key_map = update_public_keys() if keys is None else keys
+    if not key_map:
+        raise ValueError("no pinned update signing key; set TDOX_UPDATE_PUBKEY")
+    key_id, signature = parse_update_signature(signature_text)
+    if key_id:
+        if key_id not in key_map:
+            raise ValueError(f"update is signed by an unknown key: {key_id}")
+        candidates = [(key_id, key_map[key_id])]
+    else:
+        candidates = list(key_map.items())
+    for candidate_id, public_key in candidates:
+        if ed25519_verify(signature, source, public_key):
+            return candidate_id
+    raise ValueError("update signature does not match the pinned key")
 
 
 def updater_paths() -> Tuple[Path, Path]:
@@ -938,7 +1213,7 @@ def read_updater_state() -> dict:
     path, _ = updater_paths()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError, TypeError):
         data = {}
     if not isinstance(data, dict):
         data = {}
@@ -987,6 +1262,14 @@ def _update_raw_url(sha: str) -> str:
             f"{sha}/Tdox.py")
 
 
+def _update_sig_url(sha: str) -> str:
+    override = os.environ.get("TDOX_UPDATE_SIG_URL", "").strip()
+    if override:
+        return override.format(ref=sha) if "{ref}" in override else override
+    return (f"https://raw.githubusercontent.com/{_update_repo()}/"
+            f"{sha}/{UPDATE_SIG_NAME}")
+
+
 def _version_tuple(value: str) -> Tuple[int, ...]:
     parts = re.findall(r"\d+", str(value or ""))
     return tuple(int(part) for part in parts[:4]) or (0,)
@@ -1011,8 +1294,51 @@ def _remote_is_newer(commit_date: str) -> bool:
     return remote > local
 
 
+def fetch_latest_release(timeout: float = 8.0) -> Optional[dict]:
+    """The newest published GitHub release with Tdox.py and its signature."""
+    override = os.environ.get("TDOX_UPDATE_RELEASE_API", "").strip()
+    url = override or (f"https://api.github.com/repos/{_update_repo()}/"
+                       "releases/latest")
+    request = urllib.request.Request(
+        url, headers={"User-Agent": f"tdox/{VERSION}",
+                      "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    if not isinstance(data, dict):
+        return None
+    assets = {str(asset.get("name") or ""): asset
+              for asset in (data.get("assets") or [])
+              if isinstance(asset, dict)}
+    source = assets.get("Tdox.py") or {}
+    signature = assets.get(UPDATE_SIG_NAME) or {}
+    source_url = str(source.get("browser_download_url") or "")
+    signature_url = str(signature.get("browser_download_url") or "")
+    if not (source_url and signature_url):
+        return None
+    tag = str(data.get("tag_name") or data.get("name") or "release")
+    return {"sha": tag[:40],
+            "date": str(data.get("published_at") or ""),
+            "message": str(data.get("name") or tag).splitlines()[0][:160],
+            "url": str(data.get("html_url") or ""),
+            "source_url": source_url, "signature_url": signature_url,
+            "release": True}
+
+
 def fetch_latest_commit(timeout: float = 8.0) -> dict:
-    """The newest commit on main, from the public GitHub API."""
+    """Newest signed release, else the newest commit on main."""
+    if not os.environ.get("TDOX_UPDATE_API"):
+        try:
+            release = fetch_latest_release(timeout)
+        except NET_ERRORS + (ValueError,) as exc:
+            debug_log("update release check", exc)
+            release = None
+        if release:
+            return release
     request = urllib.request.Request(
         _update_api_url(),
         headers={"User-Agent": f"tdox/{VERSION}",
@@ -1030,7 +1356,8 @@ def fetch_latest_commit(timeout: float = 8.0) -> dict:
     return {"sha": sha,
             "date": str(committer.get("date") or ""),
             "message": str(commit.get("message") or "").splitlines()[0][:160],
-            "url": str(data.get("html_url") or "")}
+            "url": str(data.get("html_url") or ""),
+            "release": False}
 
 
 def validate_update_source(source: str) -> str:
@@ -1052,13 +1379,30 @@ def validate_update_source(source: str) -> str:
     return remote
 
 
-def download_update(sha: str, timeout: float = 15.0) -> Tuple[str, str]:
+def fetch_update_signature(sha: str, signature_url: Optional[str] = None,
+                           timeout: float = 10.0) -> str:
+    """Detached Ed25519 signature for a release asset or a commit file."""
     request = urllib.request.Request(
-        _update_raw_url(sha),
+        signature_url or _update_sig_url(sha),
+        headers={"User-Agent": f"tdox/{VERSION}",
+                 "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read(4096).decode("utf-8", "replace")
+
+
+def download_update(sha: str, timeout: float = 15.0,
+                    source_url: Optional[str] = None,
+                    signature_url: Optional[str] = None) -> Tuple[str, str]:
+    """Download Tdox.py, verify its Ed25519 signature, then compile it."""
+    request = urllib.request.Request(
+        source_url or _update_raw_url(sha),
         headers={"User-Agent": f"tdox/{VERSION}",
                  "Cache-Control": "no-cache"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         raw = response.read(2_000_000)
+    signature_text = fetch_update_signature(sha, signature_url,
+                                            timeout=timeout)
+    verify_update_signature(raw, signature_text)
     source = raw.decode("utf-8")
     return source, validate_update_source(source)
 
@@ -1101,24 +1445,28 @@ def self_update_command(check_only: bool = False) -> int:
     now = time.time()
     try:
         latest = fetch_latest_commit()
-    except Exception as exc:
+    except UPDATE_ERRORS as exc:
         state["last_check"] = now
         state["last_error"] = f"{type(exc).__name__}: {exc}"
         try:
             write_updater_state(state)
-        except Exception:
+        except (OSError, ValueError, TypeError) as exc:
+            debug_log("updater state", exc)
             pass
         sys.stderr.write(f"  update check failed: {state['last_error']}\n")
         return 1
     state["last_check"] = now
     state["last_error"] = ""
     try:
-        source, remote_version = download_update(latest["sha"])
-    except Exception as exc:
+        source, remote_version = download_update(
+            latest["sha"], source_url=latest.get("source_url"),
+            signature_url=latest.get("signature_url"))
+    except UPDATE_DOWNLOAD_ERRORS as exc:
         state["last_error"] = f"{type(exc).__name__}: {exc}"
         try:
             write_updater_state(state)
-        except Exception:
+        except (OSError, ValueError, TypeError) as exc:
+            debug_log("updater state", exc)
             pass
         sys.stderr.write(f"  update failed: {state['last_error']}\n")
         return 1
@@ -1130,7 +1478,8 @@ def self_update_command(check_only: bool = False) -> int:
         state["last_sha"] = latest["sha"]
         try:
             write_updater_state(state)
-        except Exception:
+        except (OSError, ValueError, TypeError) as exc:
+            debug_log("updater state", exc)
             pass
         print(f"  tdox {VERSION} is up to date ({latest['sha'][:7]})")
         return 0
@@ -1138,14 +1487,16 @@ def self_update_command(check_only: bool = False) -> int:
         state["last_sha"] = latest["sha"]
         try:
             write_updater_state(state)
-        except Exception:
+        except (OSError, ValueError, TypeError) as exc:
+            debug_log("updater state", exc)
             pass
         print(f"  tdox {VERSION} is up to date (local build is newer)")
         return 0
     if check_only:
         try:
             write_updater_state(state)
-        except Exception:
+        except (OSError, ValueError, TypeError) as exc:
+            debug_log("updater state", exc)
             pass
         print(f"  tdox {VERSION} · update available: {remote_version} "
               f"({latest['sha'][:7]}) {latest['message']}")
@@ -1153,11 +1504,12 @@ def self_update_command(check_only: bool = False) -> int:
         return 0
     try:
         backup = apply_update(source)
-    except Exception as exc:
+    except (OSError, ValueError, TypeError, KeyError) as exc:
         state["last_error"] = f"{type(exc).__name__}: {exc}"
         try:
             write_updater_state(state)
-        except Exception:
+        except (OSError, ValueError, TypeError) as exc:
+            debug_log("updater state", exc)
             pass
         sys.stderr.write(f"  update failed: {state['last_error']}\n")
         return 1
@@ -1165,7 +1517,8 @@ def self_update_command(check_only: bool = False) -> int:
     state["backup"] = str(backup)
     try:
         write_updater_state(state)
-    except Exception:
+    except (OSError, ValueError, TypeError) as exc:
+        debug_log("updater state", exc)
         pass
     print(f"  updated tdox {VERSION} → {remote_version} "
           f"({latest['sha'][:7]})")
@@ -1185,12 +1538,13 @@ def maybe_auto_update() -> None:
         return
     try:
         latest = fetch_latest_commit(timeout=4.0)
-    except Exception as exc:
+    except UPDATE_ERRORS as exc:
         state["last_check"] = now
         state["last_error"] = f"{type(exc).__name__}: {exc}"
         try:
             write_updater_state(state)
-        except Exception:
+        except (OSError, ValueError, TypeError) as exc:
+            debug_log("updater state", exc)
             pass
         return
     state["last_check"] = now
@@ -1198,11 +1552,15 @@ def maybe_auto_update() -> None:
     if latest["sha"] == state.get("last_sha"):
         try:
             write_updater_state(state)
-        except Exception:
+        except (OSError, ValueError, TypeError) as exc:
+            debug_log("updater state", exc)
             pass
         return
     try:
-        source, remote_version = download_update(latest["sha"], timeout=8.0)
+        source, remote_version = download_update(
+            latest["sha"], timeout=8.0,
+            source_url=latest.get("source_url"),
+            signature_url=latest.get("signature_url"))
         current = SELF_PATH.read_text(encoding="utf-8", errors="replace")
         if source != current and _remote_is_newer(latest.get("date", "")):
             backup = apply_update(source)
@@ -1212,13 +1570,14 @@ def maybe_auto_update() -> None:
                     f"  auto-update: tdox {VERSION} → {remote_version} "
                     f"({latest['sha'][:7]}); backup {backup}\n")
         state["last_sha"] = latest["sha"]
-    except Exception as exc:
+    except UPDATE_DOWNLOAD_ERRORS as exc:
         state["last_error"] = f"{type(exc).__name__}: {exc}"
         if not CFG.quiet:
             sys.stderr.write(f"  auto-update skipped: {state['last_error']}\n")
     try:
         write_updater_state(state)
-    except Exception:
+    except (OSError, ValueError, TypeError) as exc:
+        debug_log("updater state", exc)
         pass
 
 
@@ -1486,7 +1845,7 @@ def _json_error(body: str) -> bool:
         return False
     try:
         data = json.loads(stripped)
-    except Exception:
+    except PARSE_ERRORS:
         return False
     if isinstance(data, list):
         return len(data) == 0
@@ -1775,8 +2134,8 @@ def parse_signals(body: str) -> PageSignals:
     try:
         parser.feed(body or "")
         parser.close()
-    except Exception:
-        pass
+    except (ValueError, UnicodeError) as exc:
+        debug_log("parse_signals", exc)
     meta = {k: _clean_text(v) for k, v in parser.meta.items()}
     return PageSignals(
         title=_clean_text("".join(parser.title_parts)),
@@ -1799,13 +2158,83 @@ def _get_meta(body: str, prop: str) -> str:
     return parse_signals(body).meta.get(prop.lower(), "")
 
 
-def extract_bio(body: str) -> str:
-    signals = parse_signals(body)
+def bio_from_signals(signals: PageSignals) -> str:
+    """The page bio from an already parsed signal set."""
     for key in ("og:description", "description"):
         value = signals.meta.get(key, "")
         if value:
             return value[:300]
     return ""
+
+
+def extract_bio(body: str) -> str:
+    return bio_from_signals(parse_signals(body))
+
+
+def scan_json_object(text: str, start: int) -> Optional[str]:
+    """Return the balanced JSON object that starts at text[start] == '{'."""
+    if start < 0 or start >= len(text) or text[start] != "{":
+        return None
+    depth = 0
+    in_str = False
+    escape = False
+    for index in range(start, len(text)):
+        ch = text[index]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:index + 1]
+    return None
+
+
+def parse_embedded_json(text: str, marker: str,
+                        start_at: int = 0) -> Optional[Any]:
+    """Parse the first JSON object after a marker such as ytInitialData =
+    or a script tag. Handles quotes and braces inside string values."""
+    if not text:
+        return None
+    for match in re.finditer(marker, text[start_at:], re.S):
+        pos = start_at + match.end()
+        brace = text.find("{", pos)
+        if brace < 0:
+            continue
+        block = scan_json_object(text, brace)
+        if not block:
+            continue
+        try:
+            return json.loads(block)
+        except ValueError as exc:
+            debug_log("parse_embedded_json", exc)
+            continue
+    return None
+
+
+def iter_dicts(value: Any, depth: int = 0):
+    """Yield every dict in a nested JSON value, breadth first."""
+    if depth > 14:
+        return
+    queue = [value]
+    seen = 0
+    while queue and seen < 20000:
+        item = queue.pop(0)
+        seen += 1
+        if isinstance(item, dict):
+            yield item
+            queue.extend(item.values())
+        elif isinstance(item, list):
+            queue.extend(item[:200])
 
 
 def bot_wall(body: str, content_type: str = "") -> str:
@@ -1842,14 +2271,27 @@ def verify_profile(body: str, username: str, target_url: str,
                    final_url: str, name: str,
                    content_type: str) -> Tuple[bool, str, int]:
     """Return (verified, reason, confidence)."""
-    if not body:
-        return False, "empty-body", 0
+    ok, reason, confidence, _signals = verify_profile_signals(
+        body, username, target_url, final_url, name, content_type)
+    return ok, reason, confidence
 
-    wall = bot_wall(body, content_type)
-    if wall:
-        return False, "bot-wall", 0
+
+def verify_profile_signals(body: str, username: str, target_url: str,
+                           final_url: str, name: str, content_type: str
+                           ) -> Tuple[bool, str, int, PageSignals]:
+    """Return (verified, reason, confidence, parsed page signals).
+
+    The signals travel with the verdict, so the caller can read the bio
+    without parsing the whole HTML document a second time.
+    """
+    if not body:
+        return False, "empty-body", 0, PageSignals()
 
     signals = parse_signals(body)
+    wall = bot_wall(body, content_type)
+    if wall:
+        return False, "bot-wall", 0, signals
+
     identity = " ".join((
         signals.title, signals.h1,
         signals.meta.get("og:title", ""),
@@ -1858,33 +2300,33 @@ def verify_profile(body: str, username: str, target_url: str,
     identity_low = identity.lower()
 
     if _contains_any(identity_low, SOFT_404_TITLE):
-        return False, "soft-404", 0
+        return False, "soft-404", 0, signals
 
     target = urlparse(target_url)
     final = urlparse(final_url or target_url)
     if target.netloc and final.netloc \
             and _host_key(target.netloc) != _host_key(final.netloc):
-        return False, "redirect-domain", 0
+        return False, "redirect-domain", 0, signals
     if _is_home_redirect(target, final):
-        return False, "redirect-home", 0
+        return False, "redirect-home", 0, signals
 
     if _contains_any(identity_low, LOGIN_MARKERS) \
             and not _name_in(username, identity):
-        return False, "login-wall", 0
+        return False, "login-wall", 0, signals
 
     if "json" in (content_type or "") and _json_error(body):
-        return False, "json-error", 0
+        return False, "json-error", 0, signals
 
     # These platforms answer 404 for unknown users, so a 200 is meaningful.
     # A 200 still needs the handle in the identity fields or the JSON body.
     if name in TRUST_404_ONLY:
         if name in JSON_ECHO_SITES:
             if username.lower() in body.lower():
-                return True, "trust-404", 88
-            return False, "no-echo", 0
+                return True, "trust-404", 88, signals
+            return False, "no-echo", 0, signals
         if _name_in(username, identity):
-            return True, "trust-404", 88
-        return False, "no-echo", 0
+            return True, "trust-404", 88, signals
+        return False, "no-echo", 0, signals
 
     title_ok = _name_in(username, signals.title)
     h1_ok = _name_in(username, signals.h1)
@@ -1908,8 +2350,8 @@ def verify_profile(body: str, username: str, target_url: str,
     if not (title_ok or h1_ok or og_ok or tw_ok or subdomain_ok
             or canonical_ok or path_ok or text_ok):
         if not identity_low and len(signals.visible) < 200:
-            return False, "no-identity", 0
-        return False, "no-identity-signal", 0
+            return False, "no-identity", 0, signals
+        return False, "no-identity-signal", 0, signals
 
     if title_ok and _contains_any(signals.title, NEG_TITLE):
         title_ok = False
@@ -1922,10 +2364,10 @@ def verify_profile(body: str, username: str, target_url: str,
 
     if not (title_ok or h1_ok or og_ok or tw_ok or subdomain_ok
             or canonical_ok or path_ok or text_ok):
-        return False, "negative-title", 0
+        return False, "negative-title", 0, signals
 
     if len(signals.visible) < 600 and _contains_any(signals.visible, SOFT_404_WEAK):
-        return False, "soft-404", 0
+        return False, "soft-404", 0, signals
 
     confidence = 45
     confidence += 25 if title_ok else 0
@@ -1947,7 +2389,7 @@ def verify_profile(body: str, username: str, target_url: str,
     if len(body) < 1200:
         confidence -= 10
     confidence = max(35, min(99, confidence))
-    return True, "ok", confidence
+    return True, "ok", confidence, signals
 
 BUNDLED_SITES = """github|https://github.com/{u}|code
 gitlab|https://gitlab.com/{u}|code
@@ -2200,14 +2642,14 @@ def _j(d, default):
         return default
     try:
         return json.loads(d)
-    except Exception:
+    except PARSE_ERRORS:
         return default
 
 
 def _cols(conn, table):
     try:
         return [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
-    except Exception:
+    except sqlite3.Error:
         return []
 
 
@@ -2218,43 +2660,47 @@ def _safe_extra(extra):
             try:
                 json.dumps(v)
                 out[k] = v
-            except Exception:
+            except (TypeError, ValueError, OverflowError):
                 out[k] = str(v)
         else:
             out[k] = str(v)
     return out
 
 
+CASE_UPSERT_SQL = (
+    "INSERT INTO cases (case_id, target, target_type, created, notes, pins, "
+    "entities, graph, clusters) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT(case_id) DO UPDATE SET target=excluded.target, "
+    "target_type=excluded.target_type, created=excluded.created, "
+    "notes=excluded.notes, pins=excluded.pins, entities=excluded.entities, "
+    "graph=excluded.graph, clusters=excluded.clusters")
+HIT_INSERT_SQL = (
+    "INSERT INTO hits (case_id, source, kind, title, detail, url, "
+    "confidence, extra, via, scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+CASE_SELECT_SQL = (
+    "SELECT case_id, target, target_type, created, notes, pins, entities, "
+    "graph, clusters FROM cases ORDER BY created DESC")
+HIT_SELECT_SQL = (
+    "SELECT source, kind, title, detail, url, confidence, extra, via, "
+    "scope FROM hits WHERE case_id=?")
+
+
 def save_case(conn, case):
+    """Write one case with explicit column lists, never SELECT * ordering."""
     with conn:
-        case_cols = _cols(conn, "cases")
-        hit_cols = _cols(conn, "hits")
-        if not case_cols or not hit_cols:
-            return
-        row = {
-            "case_id": case.case_id, "target": case.target,
-            "target_type": case.target_type, "created": case.created,
-            "notes": case.notes, "pins": json.dumps(case.pins),
-            "entities": json.dumps({k: asdict(v) for k, v in case.entities.items()}),
-            "graph": json.dumps(case.graph),
-            "clusters": json.dumps(case.clusters, default=str),
-        }
-        ph = ",".join("?" * len(case_cols))
-        conn.execute(f"INSERT OR REPLACE INTO cases VALUES ({ph})",
-                     tuple(row.get(c, "") for c in case_cols))
+        conn.execute(CASE_UPSERT_SQL, (
+            case.case_id, case.target, case.target_type, case.created,
+            case.notes, json.dumps(case.pins),
+            json.dumps({k: asdict(v) for k, v in case.entities.items()}),
+            json.dumps(case.graph),
+            json.dumps(case.clusters, default=str)))
         conn.execute("DELETE FROM hits WHERE case_id=?", (case.case_id,))
-        hph = ",".join("?" * len(hit_cols))
         for h in case.hits:
-            hd = {
-                "case_id": case.case_id, "source": h.source, "kind": h.kind,
-                "title": h.title, "detail": h.detail, "url": h.url,
-                "confidence": h.confidence,
-                "extra": json.dumps(_safe_extra(h.extra)),
-                "via": getattr(h, "via", "") or "",
-                "scope": getattr(h, "scope", "") or "",
-            }
-            conn.execute(f"INSERT INTO hits VALUES ({hph})",
-                         tuple(hd.get(c, "") for c in hit_cols))
+            conn.execute(HIT_INSERT_SQL, (
+                case.case_id, h.source, h.kind, h.title, h.detail, h.url,
+                h.confidence, json.dumps(_safe_extra(h.extra)),
+                getattr(h, "via", "") or "",
+                getattr(h, "scope", "") or ""))
         conn.execute("DELETE FROM site_results WHERE case_id=?",
                      (case.case_id,))
         for name, reason in (case.site_results or {}).items():
@@ -2266,54 +2712,43 @@ def save_case(conn, case):
 
 def load_cases(conn):
     cases = []
-    case_cols = _cols(conn, "cases")
-    hit_cols = _cols(conn, "hits")
-    if not case_cols:
-        return cases
     try:
-        rows = list(conn.execute("SELECT * FROM cases ORDER BY created DESC"))
-    except Exception:
+        rows = list(conn.execute(CASE_SELECT_SQL))
+    except sqlite3.OperationalError as exc:
+        debug_log("load_cases", exc)
         return []
-    for row in rows:
-        d = dict(zip(case_cols, row))
+    for (case_id, target, target_type, created, notes, pins, entities,
+            graph, clusters) in rows:
         ents = {}
-        for k, v in _j(d.get("entities"), {}).items():
+        for k, v in _j(entities, {}).items():
             try:
                 ents[k] = Entity(**v)
-            except Exception:
-                pass
+            except (TypeError, ValueError) as exc:
+                debug_log("load_cases entity", exc)
         case = Case(
-            case_id=d.get("case_id", "") or "",
-            target=d.get("target", "") or "",
-            target_type=d.get("target_type", "") or "",
-            created=d.get("created", "") or "",
-            notes=d.get("notes", "") or "",
-            pins=_j(d.get("pins"), []),
-            entities=ents,
-            graph=_j(d.get("graph"), {}),
-            clusters=_j(d.get("clusters"), []),
+            case_id=case_id or "", target=target or "",
+            target_type=target_type or "", created=created or "",
+            notes=notes or "", pins=_j(pins, []), entities=ents,
+            graph=_j(graph, {}), clusters=_j(clusters, []),
         )
-        for hrow in conn.execute("SELECT * FROM hits WHERE case_id=?",
-                                 (case.case_id,)):
-            hd = dict(zip(hit_cols, hrow))
-            case.hits.append(Hit(
-                source=hd.get("source", "") or "",
-                kind=hd.get("kind", "") or "",
-                title=hd.get("title", "") or "",
-                detail=hd.get("detail", "") or "",
-                url=hd.get("url", "") or "",
-                confidence=int(hd.get("confidence", 0) or 0),
-                extra=_j(hd.get("extra"), {}),
-                via=hd.get("via", "") or "",
-                scope=hd.get("scope", "") or "",
-            ))
+        try:
+            hit_rows = conn.execute(HIT_SELECT_SQL, (case.case_id,))
+            for (source, kind, title, detail, url, confidence, extra,
+                    via, scope) in hit_rows:
+                case.hits.append(Hit(
+                    source=source or "", kind=kind or "", title=title or "",
+                    detail=detail or "", url=url or "",
+                    confidence=int(confidence or 0), extra=_j(extra, {}),
+                    via=via or "", scope=scope or ""))
+        except sqlite3.OperationalError as exc:
+            debug_log("load_cases hits", exc)
         try:
             result_rows = conn.execute(
                 "SELECT name, reason FROM site_results WHERE case_id=?",
                 (case.case_id,))
             case.site_results = {name: reason for name, reason in result_rows}
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            debug_log("load_cases site_results", exc)
         cases.append(case)
     return cases
 
@@ -2327,7 +2762,7 @@ def _cache_conn():
         if _CACHE_CONN is not None:
             try:
                 _CACHE_CONN.close()
-            except Exception:
+            except sqlite3.Error:
                 pass
         _CACHE_CONN = sqlite3.connect(str(CASE_DB))
         _CACHE_CONN.execute("PRAGMA busy_timeout=5000")
@@ -2490,7 +2925,7 @@ def filter_sites(sites: Iterable[dict]) -> List[dict]:
 def load_custom_sites(path: str) -> List[dict]:
     try:
         data = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
-    except Exception as exc:
+    except FILE_ERRORS as exc:
         sys.stderr.write(f"  sites file ignored: {exc}\n")
         return []
     if isinstance(data, dict):
@@ -2696,7 +3131,18 @@ class Stream:
         try:
             sys.stderr.write(text)
             sys.stderr.flush()
-        except Exception:
+        except OSError:
+            pass
+
+    def note(self, text: str, color: str = "") -> None:
+        """One status line through the Stream, so the progress bar stays clean."""
+        if CFG.quiet or self.silent:
+            return
+        self._clear_line()
+        line = f"  {c(color, text)}" if color else f"  {text}"
+        try:
+            print(line, file=sys.stderr)
+        except OSError:
             pass
 
     def _clear_line(self) -> None:
@@ -2768,10 +3214,11 @@ async def fetch_maigret_data(session, stream):
             try:
                 data = json.loads(MAIGRET_CACHE.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and "sites" in data:
-                    print(f"  {c('32', '✓')} maigret cache hit", file=sys.stderr)
+                    if stream is not None:
+                        stream.note("✓ maigret cache hit", "32")
                     return data
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError) as exc:
+                debug_log("maigret cache", exc)
 
     if CFG.offline:
         if MAIGRET_CACHE.exists():
@@ -2779,7 +3226,7 @@ async def fetch_maigret_data(session, stream):
                 data = json.loads(MAIGRET_CACHE.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and "sites" in data:
                     return data
-            except Exception:
+            except (OSError, ValueError, TypeError):
                 pass
         if CFG.verbose:
             sys.stderr.write("  registry: offline, no cached copy\n")
@@ -2800,7 +3247,7 @@ async def fetch_maigret_data(session, stream):
                         if isinstance(obj, dict) and "content" in obj:
                             text = base64.b64decode(obj["content"]).decode(
                                 "utf-8", errors="ignore")
-                    except Exception:
+                    except B64_ERRORS:
                         continue
 
                 data = json.loads(text)
@@ -2811,7 +3258,7 @@ async def fetch_maigret_data(session, stream):
                 except OSError:
                     pass
                 return data
-        except Exception as exc:
+        except NET_B64_ERRORS as exc:
             if CFG.verbose:
                 sys.stderr.write(f"  registry fetch failed: "
                                  f"{type(exc).__name__}: {exc}\n")
@@ -2893,7 +3340,7 @@ def wmn_sites_from_data(data: Any) -> List[dict]:
 def _read_json_cache(path: Path) -> Optional[dict]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError, TypeError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -2928,7 +3375,7 @@ async def fetch_wmn_data(session, stream):
                     except OSError:
                         pass
                     return data
-    except Exception as exc:
+    except NET_B64_ERRORS as exc:
         if CFG.verbose:
             sys.stderr.write(f"  wmn fetch failed: "
                              f"{type(exc).__name__}: {exc}\n")
@@ -3123,7 +3570,8 @@ def _urlopen_page(method: str, url: str, *, headers=None, data=None,
         raw = exc.read(MAX_BODY)
         return Page(exc.code, raw.decode("utf-8", errors="replace"), url,
                     (exc.headers.get("Content-Type") or "").lower(), "", 0.0)
-    except Exception as exc:
+    except FETCH_ERRORS as exc:
+        debug_log("fetch_page", exc)
         return Page(error=type(exc).__name__, elapsed=0.0)
 
 
@@ -3248,7 +3696,7 @@ async def fetch_image_hash(session, url: str,
                 if not ctype.startswith("image/"):
                     return "", 0
                 raw = await _read_capped(r.content, 2 * 1024 * 1024)
-    except Exception:
+    except NET_ERRORS:
         return "", 0
     if not raw or len(raw) < 256:
         return "", 0
@@ -3264,7 +3712,7 @@ async def tryhackme_check(session, username: str,
         return None
     try:
         data = json.loads(page.body)
-    except Exception:
+    except PARSE_ERRORS:
         return None
     if not isinstance(data, dict) or not data or data.get("error"):
         return None
@@ -3275,47 +3723,85 @@ async def tryhackme_check(session, username: str,
                confidence=85, extra={"bio": bio})
 
 
+def parse_tiktok(body: str, username: str = "") -> dict:
+    """Public TikTok fields from the embedded JSON, not fragile regexes."""
+    body = body or ""
+    data = None
+    for marker in (r'<script[^>]+id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>',
+                   r'<script[^>]+id="SIGI_STATE"[^>]*>'):
+        match = re.search(marker, body, re.I)
+        if match:
+            data = parse_embedded_json(body, marker)
+        if data is not None:
+            break
+    if data is None:
+        data = parse_embedded_json(
+            body, r'"__DEFAULT_SCOPE__"\s*:')
+    if not isinstance(data, (dict, list)):
+        return {}
+
+    user = None
+    for item in iter_dicts(data):
+        uid = item.get("uniqueId")
+        if isinstance(uid, str) and uid and (
+                not username or uid.lower() == username.lower()):
+            user = item
+            break
+    if user is None:
+        return {}
+    stats: dict = {}
+    for item in iter_dicts(data):
+        if "stats" in item and isinstance(item["stats"], dict):
+            candidate = item["stats"]
+            if any(key in candidate for key in
+                   ("followerCount", "heartCount", "videoCount")):
+                stats = candidate
+                break
+    for key in ("followerCount", "followingCount", "videoCount",
+                "heartCount", "likeCount"):
+        if stats.get(key) is None and isinstance(user.get(key), int):
+            stats[key] = user[key]
+    verified = user.get("verified")
+    return {"username": str(user.get("uniqueId") or ""),
+            "nickname": str(user.get("nickname") or ""),
+            "bio": str(user.get("signature") or ""),
+            "verified": bool(verified) if isinstance(verified, bool)
+            else str(verified).lower() == "true",
+            "followers": stats.get("followerCount"),
+            "following": stats.get("followingCount"),
+            "videos": stats.get("videoCount"),
+            "likes": stats.get("heartCount", stats.get("likeCount"))}
+
+
 async def tiktok_check(session, username: str,
                        limiter: Optional[HostLimiter] = None):
-    """Public TikTok profile. The page embeds the owner's uniqueId."""
+    """Public TikTok profile from its embedded page JSON."""
     page = await fetch_page(
         session, "GET", f"https://www.tiktok.com/@{quote(username, safe='')}",
         headers={**HEADERS, "Accept-Language": "en-US,en;q=0.9"},
         limiter=limiter, timeout=20)
     if page.error or page.status != 200:
         return None
-    body = page.body or ""
-    owner = re.search(r'"uniqueId":"([^"]+)"', body)
-    if not owner or owner.group(1).lower() != username.lower():
+    info = parse_tiktok(page.body, username)
+    if not info or info["username"].lower() != username.lower():
         return None
-
-    def number(key: str) -> Optional[int]:
-        match = re.search(r'"%s":(\d+)' % key, body)
-        return int(match.group(1)) if match else None
-
-    nickname = re.search(r'"nickname":"([^"]*)"', body)
-    signature = re.search(r'"signature":"([^"]*)"', body)
-    verified = re.search(r'"verified":(true|false)', body)
-    followers = number("followerCount")
-    following = number("followingCount")
-    videos = number("videoCount")
-    likes = number("heartCount")
     parts = []
-    for label, value in (("followers", followers), ("following", following),
-                         ("videos", videos), ("likes", likes)):
+    for label, value in (("followers", info["followers"]),
+                         ("following", info["following"]),
+                         ("videos", info["videos"]), ("likes", info["likes"])):
         if value is not None:
-            parts.append(f"{label}={value:,}")
-    if verified and verified.group(1) == "true":
+            parts.append(f"{label}={int(value):,}")
+    if info["verified"]:
         parts.append("verified")
-    bio = signature.group(1) if signature else ""
+    bio = info["bio"]
     if bio:
         parts.append(f"bio={bio[:80]}")
-    extra = {"bio": bio, "followers": followers, "following": following,
-             "videos": videos, "likes": likes,
-             "verified": bool(verified and verified.group(1) == "true"),
+    extra = {"bio": bio, "followers": info["followers"],
+             "following": info["following"], "videos": info["videos"],
+             "likes": info["likes"], "verified": info["verified"],
              "username": username}
     return Hit("tiktok", "profile:video",
-               nickname.group(1) if nickname else username,
+               info["nickname"] or username,
                detail="  ".join(parts) or "profile exists",
                url=f"https://www.tiktok.com/@{username}",
                confidence=90, extra=extra)
@@ -3535,14 +4021,16 @@ async def check_site(session, site: dict, username: str, sem,
         return None
     if site.get("check") == "wmn":
         found, reason, confidence = wmn_verdict(page, site, probe_user)
-        await stream.site_done(name, "ok" if found else reason)
         if not found:
+            await stream.site_done(name, reason)
             return None
         if CFG.strict and await site_catch_all(
                 session, site, username, limiter, sem):
             await stream.site_done(name, "catch-all")
             return None
-        bio = extract_bio(page.body)
+        signals = parse_signals(page.body)
+        bio = bio_from_signals(signals)
+        await stream.site_done(name, "ok")
         hit = Hit(name, f"profile:{site.get('category', 'other')}",
                   username, detail=bio or "profile exists",
                   url=target_url, confidence=confidence,
@@ -3581,8 +4069,8 @@ async def check_site(session, site: dict, username: str, sem,
                     session, site, username, limiter, sem):
                 await stream.site_done(name, "catch-all")
                 return None
+            bio = bio_from_signals(parse_signals(page.body))
             await stream.site_done(name, "ok")
-            bio = extract_bio(page.body)
             hit = Hit(name, f"profile:{site.get('category', 'other')}",
                       username, detail=bio or "presence match",
                       url=target_url, confidence=72,
@@ -3592,7 +4080,7 @@ async def check_site(session, site: dict, username: str, sem,
             return hit
         # A message check with no rule strings falls back to signal checks.
 
-    ok, reason, confidence = verify_profile(
+    ok, reason, confidence, signals = verify_profile_signals(
         page.body, username, target_url, page.final_url,
         name, page.content_type)
     if not ok:
@@ -3604,8 +4092,8 @@ async def check_site(session, site: dict, username: str, sem,
         await stream.site_done(name, "catch-all")
         return None
 
+    bio = bio_from_signals(signals)
     await stream.site_done(name, "ok")
-    bio = extract_bio(page.body)
     hit = Hit(name, f"profile:{site.get('category', 'other')}", username,
               detail=bio or "profile exists", url=target_url,
               confidence=confidence,
@@ -3684,7 +4172,36 @@ def _str_field(obj, key):
     return ""
 
 
-async def youtube_about(session, username, stream):
+def parse_youtube_about(body: str) -> dict:
+    """Channel about fields from the ytInitialData JSON block."""
+    data = parse_embedded_json(body, r'ytInitialData"?\s*[:=]\s*')
+    about: dict = {}
+    if isinstance(data, dict):
+        about = _find_key(data, "aboutChannelViewModel") or {}
+        if not about:
+            about = _find_key(data, "channelAboutFullMetadataRenderer") or {}
+    if not isinstance(about, dict):
+        about = {}
+    out = {"bio": "", "subs": "", "videos": "", "views": "",
+           "country": "", "joined": ""}
+    if about:
+        out["bio"] = _str_field(about, "description")
+        out["subs"] = _str_field(about, "subscriberCountText")
+        vc_text = _str_field(about, "videoCountText")
+        if vc_text and ("video" in vc_text.lower()
+                        or "subscriber" not in vc_text.lower()):
+            out["videos"] = vc_text
+        if not out["subs"] and "subscriber" in vc_text.lower():
+            out["subs"] = vc_text
+        out["views"] = _str_field(about, "viewCountText")
+        out["joined"] = _str_field(about, "joinedDateText")
+        out["country"] = _str_field(about, "country")
+    if not out["bio"]:
+        out["bio"] = parse_signals(body).meta.get("og:description", "")
+    return out
+
+
+async def youtube_about(session, username: str, stream: Stream):
     url = f"https://www.youtube.com/@{username}/about"
     try:
         async with session.get(url, headers=HEADERS, timeout=NORMAL,
@@ -3692,98 +4209,13 @@ async def youtube_about(session, username, stream):
             if r.status != 200:
                 return []
             body = await r.text(errors="ignore")
-    except Exception:
+    except NET_ERRORS as exc:
+        debug_log("youtube_about", exc)
         return []
 
-    bio = subs = videos = views = joined = country = ""
-    data = None
-    patterns = [
-        r'var ytInitialData\s*=\s*({.+?});\s*</script>',
-        r'window\["ytInitialData"\]\s*=\s*({.+?});\s*</script>',
-        r'ytInitialData"\s*:\s*({.+?})\s*,\s*"ytInitialPlayerResponse"',
-        r'ytInitialData\s*=\s*({.+?});',
-        r'"aboutChannelViewModel":\s*({.+?})\s*,\s*"',
-        r'"channelAboutFullMetadataRenderer":\s*({.+?})\s*,\s*"',
-    ]
-    for pat in patterns:
-        m = re.search(pat, body, re.S)
-        if not m:
-            continue
-        try:
-            cand = json.loads(m.group(1))
-            if pat.startswith('"aboutChannelViewModel'):
-                cand = {"aboutChannelViewModel": cand}
-            elif pat.startswith('"channelAboutFullMetadataRenderer'):
-                cand = {"channelAboutFullMetadataRenderer": cand}
-            data = cand
-            break
-        except Exception:
-            continue
-
-    if data:
-        about = _find_key(data, "aboutChannelViewModel") or {}
-        if not about:
-            about = _find_key(data, "channelAboutFullMetadataRenderer") or {}
-        if about:
-            bio = _str_field(about, "description")
-            subs = _str_field(about, "subscriberCountText")
-            vc_text = _str_field(about, "videoCountText")
-            if vc_text and "video" in vc_text.lower():
-                videos = vc_text
-            elif vc_text and "subscriber" not in vc_text.lower():
-                videos = vc_text
-            if not subs and "subscriber" in vc_text.lower():
-                subs = vc_text
-            views = _str_field(about, "viewCountText")
-            joined = _str_field(about, "joinedDateText")
-            country = _str_field(about, "country")
-
-    if not subs:
-        for p in (r'"subscriberCountText":"([^"]+)"',
-                  r'"subscriberCountText":\{"simpleText":"([^"]+)"'):
-            m = re.search(p, body, re.S)
-            if m:
-                subs = m.group(1)
-                break
-    if not videos:
-        for p in (r'"videoCountText":"([^"]+)"',
-                  r'"videoCountText":\{"simpleText":"([^"]+)"',
-                  r'(\d[\d,]*\s+videos?)'):
-            m = re.search(p, body, re.S)
-            if m:
-                cand = m.group(1)
-                if "video" in cand.lower() and "subscriber" not in cand.lower():
-                    videos = cand
-                    break
-    if not views:
-        for p in (r'"viewCountText":"([^"]+)"',
-                  r'"viewCountText":\{"simpleText":"([^"]+)"'):
-            m = re.search(p, body, re.S)
-            if m:
-                views = m.group(1)
-                break
-    if not joined:
-        for p in (r'"joinedDateText":\{"content":"([^"]+)"',
-                  r'"joinedDateText":\{"runs":\[\{"text":"([^"]+)"',
-                  r'Joined\s+([A-Z][a-z]+\s+\d+,\s+\d{4})'):
-            m = re.search(p, body, re.S)
-            if m:
-                joined = m.group(1)
-                break
-    if not country:
-        for p in (r'"country":"([^"]+)"', r'"country":\{"simpleText":"([^"]+)"'):
-            m = re.search(p, body, re.S)
-            if m:
-                country = m.group(1)
-                break
-    if not bio:
-        for p in (r'"description":"([^"]{4,300})"',
-                  r'"description":\{"simpleText":"([^"]+)"'):
-            m = re.search(p, body, re.S)
-            if m:
-                bio = m.group(1)
-                break
-
+    info = parse_youtube_about(body)
+    bio, subs, videos = info["bio"], info["subs"], info["videos"]
+    views, joined, country = info["views"], info["joined"], info["country"]
     parts = []
     if bio: parts.append(f"bio: {bio[:100]}")
     if subs: parts.append(f"subs: {subs}")
@@ -4003,9 +4435,12 @@ async def steam_profile_page(session, target: str, limiter=None):
                   "error": page.error}
 
 
-def _steam_note(message: str) -> None:
-    """Say why Steam returned nothing. Silent only with --quiet."""
-    if not CFG.quiet:
+def _steam_note(message: str,
+                stream: Optional[Stream] = None) -> None:
+    """Say why Steam returned nothing, through the Stream when available."""
+    if stream is not None:
+        stream.note(f"steam: {message}")
+    elif not CFG.quiet:
         sys.stderr.write(f"  steam: {message}\n")
 
 
@@ -4143,7 +4578,7 @@ async def steam_comments(session, steam_id: str, stream, limiter=None):
         return []
     try:
         data = json.loads(page.body)
-    except Exception:
+    except PARSE_ERRORS:
         return []
     if not isinstance(data, dict):
         return []
@@ -4182,15 +4617,18 @@ async def steam_full(session, target, stream, limiter=None):
     if not info:
         status = meta.get("status")
         if status == 429:
-            _steam_note("HTTP 429 rate limit; wait a minute, then retry")
+            _steam_note("HTTP 429 rate limit; wait a minute, then retry", stream)
         elif status in (401, 403):
-            _steam_note(f"HTTP {status}; Steam blocks this network, use --proxy")
+            _steam_note(f"HTTP {status}; Steam blocks this network, use --proxy",
+                        stream)
         elif status == 404:
-            _steam_note("no such Steam profile")
+            _steam_note("no such Steam profile", stream)
         elif meta.get("error"):
-            _steam_note("profile request failed: " + str(meta.get("error")))
+            _steam_note("profile request failed: " + str(meta.get("error")),
+                        stream)
         else:
-            _steam_note("no public profile XML; bad vanity or private profile")
+            _steam_note("no public profile XML; bad vanity or private profile",
+                        stream)
         return []
     steam_id = str(info.get("steamID64") or "")
     if not STEAM_ID_RE.fullmatch(steam_id):
@@ -4275,7 +4713,7 @@ async def steam_full(session, target, stream, limiter=None):
     if alias_page.status == 200:
         try:
             aliases = parse_steam_aliases(json.loads(alias_page.body))
-        except Exception:
+        except PARSE_ERRORS:
             aliases = []
     if aliases:
         names = [row["name"] for row in aliases[:6]]
@@ -4296,7 +4734,7 @@ async def steam_full(session, target, stream, limiter=None):
     if not friends and not (os.environ.get("STEAM_API_KEY")
                             or os.environ.get("STEAM_COOKIE")):
         _steam_note("friend list needs STEAM_API_KEY or STEAM_COOKIE; "
-                    "the rest of the profile is public")
+                    "the rest of the profile is public", stream)
     hits.extend(friends)
     return hits
 
@@ -4339,7 +4777,7 @@ async def roblox_groups(session, userid: str, stream, limiter=None):
         return []
     try:
         rows = parse_roblox_groups(json.loads(page.body))
-    except Exception:
+    except PARSE_ERRORS:
         return []
     hits: List[Hit] = []
     for row in rows[:8]:
@@ -4381,7 +4819,7 @@ async def roblox_lookup(session, userid, stream, limiter=None):
         return hits
     try:
         d = json.loads(page.body)
-    except Exception:
+    except PARSE_ERRORS:
         return hits
     if not isinstance(d, dict):
         return hits
@@ -4406,7 +4844,7 @@ async def roblox_lookup(session, userid, stream, limiter=None):
     if not hist_page.error and hist_page.status == 200:
         try:
             old_names = parse_roblox_history(json.loads(hist_page.body))
-        except Exception:
+        except PARSE_ERRORS:
             old_names = []
         if old_names:
             hist_hit = Hit("roblox-history", "identity",
@@ -4455,7 +4893,7 @@ def spotify_initial_state(body: str, userid: str) -> dict:
     try:
         decoded = base64.b64decode(raw + "=" * (-len(raw) % 4))
         data = json.loads(decoded.decode("utf-8", "ignore"))
-    except Exception:
+    except PARSE_ERRORS:
         return {}
     entity = (((data.get("entities") or {}).get("items") or {})
               .get(f"spotify:user:{userid}")) or {}
@@ -4589,7 +5027,7 @@ async def _spotify_home(session):
     try:
         status, raw, date = await asyncio.to_thread(
             _spotify_fetch_sync, "https://open.spotify.com/")
-    except Exception:
+    except (OSError, ValueError, TypeError):
         return "", time.time()
     if status != 200 or not raw:
         return "", time.time()
@@ -4605,7 +5043,7 @@ async def _spotify_bundle_secret(session, bundle_url: str):
     try:
         status, raw, _date = await asyncio.to_thread(
             _spotify_fetch_sync, bundle_url, 8 * 1024 * 1024, 60.0)
-    except Exception:
+    except (OSError, ValueError, TypeError):
         return None
     if status != 200 or not raw:
         return None
@@ -4638,40 +5076,11 @@ async def _spotify_token_request(session, key: bytes, version: int,
             if r.status != 200:
                 return None
             data = await r.json(content_type=None)
-    except Exception:
+    except NET_PARSE_ERRORS:
         return None
     if not isinstance(data, dict) or not data.get("accessToken"):
         return None
     return data
-
-
-SPOTIFY_SECRET_URL = ("https://raw.githubusercontent.com/xyloflake/"
-                      "spot-secrets-go/main/secrets/secretDict.json")
-
-
-async def _spotify_secret_table(session) -> List[Tuple[str, int]]:
-    """Community mirror of the TOTP secrets. Used when the bundle fails."""
-    page = await fetch_page(session, "GET", SPOTIFY_SECRET_URL,
-                            headers=HEADERS, timeout=CFG.timeout)
-    if page.error or page.status != 200:
-        return []
-    try:
-        data = json.loads(page.body)
-    except ValueError:
-        return []
-    out: List[Tuple[str, int]] = []
-    if not isinstance(data, dict):
-        return out
-    for version, values in data.items():
-        if not str(version).isdigit() or not isinstance(values, list):
-            continue
-        try:
-            secret = "".join(chr(int(value)) for value in values)
-        except (TypeError, ValueError):
-            continue
-        if secret:
-            out.append((secret, int(version)))
-    return sorted(out, key=lambda row: row[1], reverse=True)[:4]
 
 
 async def spotify_anonymous_token(session, force: bool = False) -> Optional[dict]:
@@ -4708,14 +5117,6 @@ async def spotify_anonymous_token(session, force: bool = False) -> Optional[dict
         if data is not None:
             break
     if data is None:
-        for secret, version in await _spotify_secret_table(session):
-            if (secret, version) in candidates:
-                continue
-            data = await _spotify_token_request(
-                session, _spotify_key_bytes(secret), version, server_time)
-            if data is not None:
-                break
-    if data is None:
         return None
     try:
         expires_at = float(data["accessTokenExpirationTimestampMs"]) / 1000.0
@@ -4739,7 +5140,7 @@ async def _spotify_profile_json(session, userid: str, token: str):
             if r.status != 200:
                 return r.status, None
             data = await r.json(content_type=None)
-    except Exception:
+    except NET_PARSE_ERRORS:
         return 0, None
     return 200, data if isinstance(data, dict) else None
 
@@ -4821,7 +5222,7 @@ async def spotify_lookup(session, userid, stream):
                                    timeout=NORMAL) as r:
                 body = (await r.text(errors="ignore")
                         if r.status == 200 else "")
-        except Exception:
+        except NET_PARSE_ERRORS:
             body = ""
         entity = spotify_initial_state(body, userid) if body else {}
         counts = spotify_counts(body) if body else {}
@@ -5034,12 +5435,12 @@ async def discord_profile_full(session, user_id, stream,
                     profile = await r.json()
                     break
                 if r.status == 401:
-                    print(f"\n  {c('33', '!')} discord token invalid",
-                          file=sys.stderr)
+                    stream.note("! discord token invalid", "33")
                     return hits
                 if r.status == 429:
                     await asyncio.sleep(2)
-        except Exception:
+        except NET_PARSE_ERRORS as exc:
+            debug_log("discord profile", exc)
             continue
     if not profile:
         return hits
@@ -5099,7 +5500,8 @@ async def discord_profile_full(session, user_id, stream,
             hits.extend(await _lookup_connection(
                 session, conn.get("type"), conn.get("name"),
                 conn.get("id"), stream))
-        except Exception:
+        except Exception as exc:
+            debug_log("discord connection", exc)
             continue
 
     seen = set()
@@ -5124,7 +5526,7 @@ async def discord_username_search(session, username, stream):
             if r.status != 200:
                 return []
             guilds = await r.json()
-    except Exception:
+    except NET_PARSE_ERRORS:
         return []
     if not isinstance(guilds, list):
         return []
@@ -5140,7 +5542,7 @@ async def discord_username_search(session, username, stream):
                 if r.status != 200:
                     continue
                 members = await r.json()
-        except Exception:
+        except NET_PARSE_ERRORS:
             continue
         if not isinstance(members, list):
             continue
@@ -5231,7 +5633,7 @@ async def discord_public_connections(session, user_id,
             if r.status != 200:
                 return [], []
             data = await r.json()
-    except Exception:
+    except NET_PARSE_ERRORS:
         return [], []
     rows = data.get("data") if isinstance(data, dict) else None
     if not isinstance(rows, list):
@@ -5351,7 +5753,8 @@ async def discord_id_full(session, user_id, stream):
                 hits.extend(await _lookup_connection(
                     session, conn.get("type"), conn.get("name"),
                     conn.get("id"), stream))
-            except Exception:
+            except Exception as exc:
+                debug_log("discord connection", exc)
                 continue
     hits.extend(await discord_risk_pass(
         session, user_id, user, connections, created, stream))
@@ -5529,7 +5932,8 @@ async def mastodon_webfinger(session, username, stream):
                             url=purl, confidence=85)
                     await stream.emit(h)
                     hits.append(h)
-        except Exception:
+        except NET_PARSE_ERRORS as exc:
+            debug_log("mastodon webfinger", exc)
             pass
     await asyncio.gather(*(probe(i) for i in MASTODON_INSTANCES))
     return hits
@@ -5671,7 +6075,7 @@ async def wayback_username(session, username, stream):
             if r.status != 200:
                 return hits
             data = await r.json()
-    except Exception:
+    except NET_PARSE_ERRORS:
         return hits
     if not isinstance(data, list) or len(data) < 2:
         return hits
@@ -5790,7 +6194,8 @@ async def _json_page(session, url, *, headers=None, limiter=None,
         return None
     try:
         return json.loads(page.body)
-    except Exception:
+    except PARSE_ERRORS as exc:
+        debug_log(f"json {url[:60]}", exc)
         return None
 
 
@@ -5804,11 +6209,38 @@ async def _post_json(session, url, payload, *, headers=None, limiter=None,
         return None
     try:
         return json.loads(page.body)
-    except Exception:
+    except PARSE_ERRORS as exc:
+        debug_log(f"json {url[:60]}", exc)
         return None
 
 
-async def gitlab_full(session, username, stream, limiter=None):
+def _profile_parts(info: dict, specs: Iterable[Tuple[str, str]],
+                   limit: int = 60) -> List[str]:
+    """Map parsed profile fields into 'label=value' detail parts."""
+    parts: List[str] = []
+    for label, key in specs:
+        value = info.get(key)
+        if value:
+            parts.append(f"{label}={str(value)[:limit]}")
+    return parts
+
+
+async def _emit_profile(stream: Stream, *, source: str, kind: str,
+                        username: str, url: str, confidence: int,
+                        info: dict, specs: Iterable[Tuple[str, str]],
+                        extra: dict, avatar_key: str = "avatar") -> List[Hit]:
+    """One shared tail for JSON profile modules: detail, avatar, emit."""
+    parts = _profile_parts(info, specs)
+    if avatar_key and info.get(avatar_key):
+        extra.setdefault("avatar", info[avatar_key])
+    hit = Hit(source, kind, username, detail="  ".join(parts) or "profile",
+              url=url, confidence=confidence, extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+async def gitlab_full(session, username: str, stream: Stream,
+                      limiter: Optional[HostLimiter] = None) -> List[Hit]:
     data = await _json_page(
         session,
         "https://gitlab.com/api/v4/users",
@@ -5820,53 +6252,89 @@ async def gitlab_full(session, username, stream, limiter=None):
                 None)
     if not user:
         return []
-    parts = []
-    for label, key in (("name", "name"), ("bio", "bio"),
-                       ("location", "location"), ("company", "organization")):
-        if user.get(key):
-            parts.append(f"{label}={str(user[key])[:60]}")
-    if user.get("created_at"):
-        parts.append(f"joined={str(user['created_at'])[:10]}")
+    info = {"name": user.get("name"), "bio": user.get("bio"),
+            "location": user.get("location"),
+            "organization": user.get("organization"),
+            "joined": str(user.get("created_at") or "")[:10],
+            "avatar": user.get("avatar_url")}
     extra = {"id": user.get("id"), "name": user.get("name"),
              "bio": user.get("bio"), "location": user.get("location"),
              "organization": user.get("organization"),
              "created_at": user.get("created_at"),
              "avatar_url": user.get("avatar_url")}
-    if user.get("avatar_url"):
-        extra["avatar"] = user["avatar_url"]
-    hit = Hit("gitlab", "enriched", user.get("username", username),
-              detail="  ".join(parts) or "profile",
-              url=user.get("web_url", ""), confidence=92, extra=extra)
-    await stream.emit(hit)
-    return [hit]
+    return await _emit_profile(
+        stream, source="gitlab", kind="enriched",
+        username=user.get("username", username), url=user.get("web_url", ""),
+        confidence=92, info=info, extra=extra,
+        specs=(("name", "name"), ("bio", "bio"),
+               ("location", "location"), ("company", "organization"),
+               ("joined", "joined")))
 
 
-async def codeberg_full(session, username, stream, limiter=None):
+def parse_gitea(data: Any, username: str = "") -> dict:
+    """Gitea/Codeberg user JSON: name, bio, place, website and join date."""
+    if not isinstance(data, dict) or not data.get("login"):
+        return {}
+    login = str(data.get("login") or "")
+    if username and login.lower() != username.lower():
+        return {}
+    email = str(data.get("email") or "")
+    if "noreply" in email.lower():
+        email = ""
+    return {"username": login, "name": str(data.get("full_name") or ""),
+            "bio": str(data.get("description") or ""),
+            "location": str(data.get("location") or ""),
+            "website": str(data.get("website") or ""),
+            "email": email, "joined": str(data.get("created") or "")[:10],
+            "avatar": str(data.get("avatar_url") or "")}
+
+
+async def codeberg_full(session, username: str, stream: Stream,
+                        limiter: Optional[HostLimiter] = None) -> List[Hit]:
     data = await _json_page(
         session, f"https://codeberg.org/api/v1/users/{quote(username, safe='')}",
         limiter=limiter)
-    if not isinstance(data, dict) or not data.get("login"):
+    info = parse_gitea(data, username)
+    if not info:
         return []
-    parts = []
-    for label, key in (("name", "full_name"), ("email", "email"),
-                       ("location", "location"), ("website", "website")):
-        if data.get(key):
-            parts.append(f"{label}={str(data[key])[:60]}")
-    if data.get("created"):
-        parts.append(f"joined={str(data['created'])[:10]}")
-    extra = {"id": data.get("id"), "full_name": data.get("full_name"),
-             "bio": data.get("description"), "location": data.get("location"),
-             "website": data.get("website"), "email": data.get("email"),
-             "avatar_url": data.get("avatar_url"),
-             "created": data.get("created")}
-    if data.get("avatar_url"):
-        extra["avatar"] = data["avatar_url"]
-    hit = Hit("codeberg", "enriched", data["login"],
-              detail="  ".join(parts) or "profile",
-              url=f"https://codeberg.org/{username}", confidence=92,
-              extra=extra)
-    await stream.emit(hit)
-    return [hit]
+    info["joined"] = str((data or {}).get("created") or "")[:10]
+    extra = {"id": (data or {}).get("id"),
+             "full_name": (data or {}).get("full_name"),
+             "bio": (data or {}).get("description"),
+             "location": (data or {}).get("location"),
+             "website": (data or {}).get("website"),
+             "email": (data or {}).get("email"),
+             "avatar_url": (data or {}).get("avatar_url"),
+             "created": (data or {}).get("created")}
+    return await _emit_profile(
+        stream, source="codeberg", kind="enriched", username=info["username"],
+        url=f"https://codeberg.org/{username}", confidence=92, info=info,
+        extra=extra,
+        specs=(("name", "name"), ("email", "email"),
+               ("location", "location"), ("website", "website"),
+               ("joined", "joined")))
+
+
+async def gitea_full(session, username: str, stream: Stream,
+                     limiter: Optional[HostLimiter] = None) -> List[Hit]:
+    """Public gitea.com profile (same API shape as Codeberg)."""
+    data = await _json_page(
+        session, f"https://gitea.com/api/v1/users/{quote(username, safe='')}",
+        limiter=limiter)
+    info = parse_gitea(data, username)
+    if not info:
+        return []
+    extra = {"id": (data or {}).get("id"), "name": info["name"],
+             "bio": info["bio"], "location": info["location"],
+             "website": info["website"], "email": info["email"],
+             "joined": info["joined"]}
+    return await _emit_profile(
+        stream, source="gitea", kind="profile:code", username=info["username"],
+        url=f"https://gitea.com/{info['username']}", confidence=92,
+        info=info, extra=extra,
+        specs=(("name", "name"), ("bio", "bio"),
+               ("location", "location"), ("website", "website"),
+               ("joined", "joined")))
 
 
 async def hackernews_full(session, username, stream, limiter=None):
@@ -6035,6 +6503,31 @@ def _iso_date(value: Any) -> str:
     return text[:10]
 
 
+def parse_codewars(data: Any, username: str = "") -> dict:
+    """Public Codewars user: name, clan, honour, rank and solved katas."""
+    if not isinstance(data, dict) or not data.get("username"):
+        return {}
+    uname = str(data.get("username") or "")
+    if username and uname.lower() != username.lower():
+        return {}
+    ranks = data.get("ranks") if isinstance(data.get("ranks"), dict) else {}
+    overall = ranks.get("overall") if isinstance(
+        ranks.get("overall"), dict) else {}
+    clan = str(data.get("clan") or "")
+    if clan.lower() in ("none", "null"):
+        clan = ""
+    skills = [str(skill) for skill in (data.get("skills") or [])
+              if str(skill).strip()]
+    challenges = data.get("codeChallenges") if isinstance(
+        data.get("codeChallenges"), dict) else {}
+    return {"username": uname, "name": str(data.get("name") or ""),
+            "clan": clan, "honor": data.get("honor"),
+            "rank": str(overall.get("name") or ""),
+            "leaderboard": data.get("leaderboardPosition"),
+            "skills": skills[:8],
+            "solved": challenges.get("totalCompleted")}
+
+
 def parse_devto(data: Any) -> dict:
     """Dev.to user: real name, location, blog, GitHub and X handle."""
     if not isinstance(data, dict) or not data.get("username"):
@@ -6052,33 +6545,27 @@ def parse_devto(data: Any) -> dict:
     }
 
 
-async def devto_full(session, username, stream, limiter=None):
+async def devto_full(session, username: str, stream: Stream,
+                     limiter: Optional[HostLimiter] = None) -> List[Hit]:
     data = await _json_page(
         session, "https://dev.to/api/users/by_username",
         params={"url": username}, limiter=limiter, timeout=15)
     info = parse_devto(data)
     if not info:
         return []
-    parts = [f"{label}={value[:60]}" for label, value in
-             (("name", info["name"]), ("location", info["location"]),
-              ("website", info["website"]), ("github", info["github"]),
-              ("twitter", info["twitter"])) if value]
-    if info["joined"]:
-        parts.append(f"joined={info['joined']}")
     extra = {"name": info["name"] or None, "bio": info["bio"],
              "location": info["location"] or None,
              "website": info["website"] or None,
              "twitter_username": info["twitter"] or None,
              "github_username": info["github"] or None,
              "joined": info["joined"], "links": _social_links_from(info)}
-    if info["avatar"]:
-        extra["avatar"] = info["avatar"]
-    hit = Hit("devto", "profile:code", info["username"],
-              detail="  ".join(parts) or "profile",
-              url=f"https://dev.to/{info['username']}", confidence=92,
-              extra=extra)
-    await stream.emit(hit)
-    return [hit]
+    return await _emit_profile(
+        stream, source="devto", kind="profile:code",
+        username=info["username"], url=f"https://dev.to/{info['username']}",
+        confidence=92, info=info, extra=extra,
+        specs=(("name", "name"), ("location", "location"),
+               ("website", "website"), ("github", "github"),
+               ("twitter", "twitter"), ("joined", "joined")))
 
 
 def parse_codeforces(data: Any) -> dict:
@@ -6111,34 +6598,28 @@ def parse_codeforces(data: Any) -> dict:
     }
 
 
-async def codeforces_full(session, username, stream, limiter=None):
+async def codeforces_full(session, username: str, stream: Stream,
+                          limiter: Optional[HostLimiter] = None) -> List[Hit]:
     data = await _json_page(
         session, "https://codeforces.com/api/user.info",
         params={"handles": username}, limiter=limiter, timeout=15)
     info = parse_codeforces(data)
     if not info:
         return []
-    parts = []
-    for label, key in (("name", "name"), ("location", "location"),
-                       ("org", "organization"), ("rating", "rating"),
-                       ("max", "max_rating"), ("rank", "rank")):
-        if info.get(key):
-            parts.append(f"{label}={info[key]}")
-    if info["joined"]:
-        parts.append(f"joined={info['joined']}")
     extra = {"name": info["name"] or None,
              "location": info["location"] or None,
              "organization": info["organization"] or None,
              "rating": info["rating"], "max_rating": info["max_rating"],
              "joined": info["joined"]}
-    if info["avatar"]:
-        extra["avatar"] = info["avatar"]
-    hit = Hit("codeforces", "profile:code", info["username"],
-              detail="  ".join(parts) or "profile",
-              url=f"https://codeforces.com/profile/{info['username']}",
-              confidence=92, extra=extra)
-    await stream.emit(hit)
-    return [hit]
+    return await _emit_profile(
+        stream, source="codeforces", kind="profile:code",
+        username=info["username"],
+        url=f"https://codeforces.com/profile/{info['username']}",
+        confidence=92, info=info, extra=extra,
+        specs=(("name", "name"), ("location", "location"),
+               ("org", "organization"), ("rating", "rating"),
+               ("max", "max_rating"), ("rank", "rank"),
+               ("joined", "joined")))
 
 
 LEETCODE_QUERY = ("query($u:String!){matchedUser(username:$u){username "
@@ -6313,32 +6794,25 @@ def parse_crates(data: Any) -> dict:
     }
 
 
-async def crates_full(session, username, stream, limiter=None):
+async def crates_full(session, username: str, stream: Stream,
+                      limiter: Optional[HostLimiter] = None) -> List[Hit]:
     data = await _json_page(
         session, f"https://crates.io/api/v1/users/{quote(username, safe='')}",
         limiter=limiter, timeout=15)
     info = parse_crates(data)
     if not info:
         return []
-    parts = []
-    if info["name"]:
-        parts.append(f"name={info['name'][:60]}")
-    if info["website"]:
-        parts.append(f"github={info['website'][:60]}")
-    if info["joined"]:
-        parts.append(f"joined={info['joined']}")
+    info["github"] = info["website"]
     extra = {"name": info["name"] or None,
              "website": info["website"] or None,
              "joined": info["joined"],
              "links": _social_links_from(info)}
-    if info["avatar"]:
-        extra["avatar"] = info["avatar"]
-    hit = Hit("crates", "profile:code", info["username"],
-              detail="  ".join(parts) or "profile",
-              url=f"https://crates.io/users/{info['username']}", confidence=90,
-              extra=extra)
-    await stream.emit(hit)
-    return [hit]
+    return await _emit_profile(
+        stream, source="crates", kind="profile:code",
+        username=info["username"], url=f"https://crates.io/users/{info['username']}",
+        confidence=90, info=info, extra=extra,
+        specs=(("name", "name"), ("github", "github"),
+               ("joined", "joined")))
 
 
 TWITCH_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
@@ -6421,36 +6895,27 @@ def parse_duolingo(data: Any, username: str = "") -> dict:
     }
 
 
-async def duolingo_full(session, username, stream, limiter=None):
+async def duolingo_full(session, username: str, stream: Stream,
+                        limiter: Optional[HostLimiter] = None) -> List[Hit]:
     data = await _json_page(
         session, "https://www.duolingo.com/2017-06-30/users",
         params={"username": username}, limiter=limiter, timeout=15)
     info = parse_duolingo(data, username)
     if not info:
         return []
-    parts = [f"{label}={value[:60]}" for label, value in
-             (("name", info["name"]), ("country", info["location"]))
-             if value]
-    if info["courses"]:
-        parts.append(f"courses={','.join(info['courses'][:4])}")
-    if info["streak"]:
-        parts.append(f"streak={info['streak']}")
-    if info["xp"]:
-        parts.append(f"xp={info['xp']}")
-    if info["joined"]:
-        parts.append(f"joined={info['joined']}")
+    info["courses_text"] = ",".join(info["courses"][:4])
     extra = {"name": info["name"] or None, "bio": info["bio"],
              "location": info["location"] or None,
              "streak": info["streak"], "xp": info["xp"],
              "joined": info["joined"]}
-    if info["avatar"]:
-        extra["avatar"] = info["avatar"]
-    hit = Hit("duolingo", "profile:social", info["username"],
-              detail="  ".join(parts) or "profile",
-              url=f"https://www.duolingo.com/profile/{info['username']}",
-              confidence=88, extra=extra)
-    await stream.emit(hit)
-    return [hit]
+    return await _emit_profile(
+        stream, source="duolingo", kind="profile:social",
+        username=info["username"],
+        url=f"https://www.duolingo.com/profile/{info['username']}",
+        confidence=88, info=info, extra=extra,
+        specs=(("name", "name"), ("country", "location"),
+               ("courses", "courses_text"), ("streak", "streak"),
+               ("xp", "xp"), ("joined", "joined")))
 
 
 THREADS_TITLE_RE = re.compile(r"^(.+?)\s*\(@([A-Za-z0-9._]+)\)")
@@ -6626,7 +7091,7 @@ def pgp_fingerprint(armor: str) -> str:
         return ""
     try:
         raw = base64.b64decode(payload, validate=False)
-    except Exception:
+    except B64_ERRORS:
         return ""
     tag, body = _pgp_packet_body(raw)
     if tag != 6 or len(body) < 6 or body[0] != 4:
@@ -6677,7 +7142,7 @@ async def roblox_username(session, username, stream, limiter=None):
         return []
     try:
         data = json.loads(page.body)
-    except Exception:
+    except PARSE_ERRORS:
         return []
     items = data.get("data") if isinstance(data, dict) else None
     if not items:
@@ -6758,7 +7223,7 @@ async def doh_query(session, name, rtype, limiter=None):
         return []
     try:
         data = json.loads(page.body)
-    except Exception:
+    except PARSE_ERRORS:
         return []
     return parse_dns(data).get(rtype, [])
 
@@ -7045,14 +7510,49 @@ def parse_ipapi_is(data: Any) -> dict:
     return out
 
 
+class _TableParser(HTMLParser):
+    """Collect table rows as lists of cell text."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.rows: List[List[str]] = []
+        self._row: Optional[List[str]] = None
+        self._cell: Optional[List[str]] = None
+
+    def handle_starttag(self, tag: str,
+                        attrs: List[Tuple[str, Optional[str]]]) -> None:
+        tag = tag.lower()
+        if tag == "tr":
+            self._row = []
+        elif tag in ("td", "th") and self._row is not None:
+            self._cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in ("td", "th") and self._cell is not None:
+            if self._row is not None:
+                self._row.append(_clean_text("".join(self._cell)))
+            self._cell = None
+        elif tag == "tr" and self._row is not None:
+            self.rows.append(self._row)
+            self._row = None
+            self._cell = None
+
+    def handle_data(self, data: str) -> None:
+        if self._cell is not None:
+            self._cell.append(data)
+
+
 def parse_rapiddns(text: str) -> List[str]:
-    """Hostnames from a RapidDNS same-IP table."""
+    """Hostnames from a RapidDNS same-IP table, parsed as HTML."""
+    parser = _TableParser()
+    try:
+        parser.feed(str(text or ""))
+        parser.close()
+    except (ValueError, UnicodeError) as exc:
+        debug_log("parse_rapiddns", exc)
     out: List[str] = []
-    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", str(text or ""),
-                          re.S | re.I):
-        cells = [html.unescape(re.sub(r"<[^>]+>", "", cell)).strip()
-                 for cell in re.findall(r"<td[^>]*>(.*?)</td>", row,
-                                        re.S | re.I)]
+    for cells in parser.rows:
         if len(cells) < 2:
             continue
         host = cells[0].lower().strip(".")
@@ -7070,7 +7570,7 @@ async def rdap_lookup(session, domain, stream, limiter=None):
         return []
     try:
         data = json.loads(page.body)
-    except Exception:
+    except PARSE_ERRORS:
         return []
     info = parse_rdap(data)
     if not any((info["registrar"], info["created"], info["nameservers"])):
@@ -7103,7 +7603,7 @@ async def ip_rdap(session, ip, stream, limiter=None):
             continue
         try:
             data = json.loads(page.body)
-        except Exception:
+        except PARSE_ERRORS:
             data = None
         if isinstance(data, dict):
             break
@@ -7439,7 +7939,7 @@ async def gravatar_check(session, email, stream, limiter=None):
     if not page.error and page.status == 200:
         try:
             data = json.loads(page.body)
-        except Exception:
+        except PARSE_ERRORS:
             data = {}
         entries = data.get("entry") if isinstance(data, dict) else None
         if isinstance(entries, list) and entries \
@@ -7452,7 +7952,7 @@ async def gravatar_check(session, email, stream, limiter=None):
     if not v3_page.error and v3_page.status == 200:
         try:
             v3 = parse_gravatar_v3(json.loads(v3_page.body))
-        except Exception:
+        except PARSE_ERRORS:
             v3 = {}
     if not profile and not v3:
         return []
@@ -7935,7 +8435,7 @@ async def domain_full(session, domain, stream, limiter=None):
     if page.status == 200:
         try:
             data = json.loads(page.body)
-        except Exception:
+        except PARSE_ERRORS:
             data = []
         seen = set()
         if isinstance(data, list):
@@ -8127,80 +8627,150 @@ def geo_consensus(rows: Iterable[dict]) -> Optional[dict]:
                                             "abuser"})}
 
 
+def _geo_row(city: Any = "", region: Any = "", country: Any = "",
+             country_code: Any = "", isp: Any = "", org: Any = "",
+             asn: Any = None, flags: Optional[List[str]] = None,
+             hostname: Any = "", loc: Any = "") -> dict:
+    """One normalised geo provider row. Every parser maps into this shape."""
+    return {"city": str(city or "").strip(),
+            "region": str(region or "").strip(),
+            "country": str(country or "").strip(),
+            "country_code": str(country_code or "").strip(),
+            "isp": str(isp or "").strip(),
+            "org": str(org or "").strip(),
+            "asn": asn, "hostname": str(hostname or "").strip(),
+            "loc": str(loc or "").strip(),
+            "flags": [str(flag) for flag in (flags or []) if flag]}
+
+
+def _geo_mapped(data: Any, mapping: Dict[str, Any],
+                required: Tuple[str, ...] = ("city", "country")) -> Optional[dict]:
+    """Map provider JSON keys into a geo row, or None when unusable."""
+    if not isinstance(data, dict):
+        return None
+    values = {field: data.get(key) for field, key in mapping.items()
+              if field != "flags"}
+    row = _geo_row(**values)
+    flag_fields = mapping.get("flags") or []
+    if isinstance(flag_fields, str):
+        flag_fields = (flag_fields,)
+    row["flags"] = [name for name in flag_fields
+                    if data.get(name) is True]
+    if not any(row.get(field) for field in required):
+        return None
+    return row
+
+
 def parse_ipwhois_geo(data: Any) -> Optional[dict]:
     if not isinstance(data, dict) or not data.get("success"):
         return None
     conn = data.get("connection") if isinstance(
         data.get("connection"), dict) else {}
-    return {"city": str(data.get("city") or ""),
-            "region": str(data.get("region") or ""),
-            "country": str(data.get("country") or ""),
-            "country_code": str(data.get("country_code") or ""),
-            "isp": str(conn.get("isp") or ""),
-            "org": str(conn.get("org") or ""),
-            "asn": conn.get("asn"), "flags": []}
+    row = _geo_mapped(data, {"city": "city", "region": "region",
+                             "country": "country",
+                             "country_code": "country_code"})
+    if row is None:
+        return None
+    row.update({"isp": str(conn.get("isp") or ""),
+                "org": str(conn.get("org") or ""), "asn": conn.get("asn")})
+    return row
 
 
 def parse_ip_api_geo(data: Any) -> Optional[dict]:
+    """Legacy parser kept for imported data. The live lookup uses HTTPS."""
     if not isinstance(data, dict) or data.get("status") != "success":
         return None
-    flags = [name for name in ("proxy", "hosting", "mobile")
-             if data.get(name) is True]
-    return {"city": str(data.get("city") or ""),
-            "region": str(data.get("regionName") or ""),
-            "country": str(data.get("country") or ""),
-            "country_code": str(data.get("countryCode") or ""),
-            "isp": str(data.get("isp") or ""),
-            "org": str(data.get("org") or ""),
-            "asn": data.get("as"), "flags": flags}
+    return _geo_mapped(data, {"city": "city", "region": "regionName",
+                              "country": "country", "country_code": "countryCode",
+                              "isp": "isp", "org": "org", "asn": "as",
+                              "flags": ("proxy", "hosting", "mobile")})
 
 
 def parse_ipinfo_geo(data: Any) -> Optional[dict]:
     if not isinstance(data, dict) or data.get("error"):
         return None
-    if not (data.get("city") or data.get("country")):
-        return None
-    return {"city": str(data.get("city") or ""),
-            "region": str(data.get("region") or ""),
-            "country": "", "country_code": str(data.get("country") or ""),
-            "org": str(data.get("org") or ""),
-            "hostname": str(data.get("hostname") or ""),
-            "loc": str(data.get("loc") or ""), "flags": []}
+    # ipinfo gives the country code in "country" and no country name.
+    row = _geo_mapped(data, {"city": "city", "region": "region",
+                             "country_code": "country", "org": "org",
+                             "hostname": "hostname", "loc": "loc"})
+    if row is not None:
+        row["country"] = ""
+    return row
 
 
 def parse_ipapi_co_geo(data: Any) -> Optional[dict]:
     if not isinstance(data, dict) or data.get("error"):
         return None
-    return {"city": str(data.get("city") or ""),
-            "region": str(data.get("region") or ""),
-            "country": str(data.get("country_name") or data.get("country") or ""),
-            "country_code": str(data.get("country_code")
-                               or data.get("country") or ""),
-            "org": str(data.get("org") or ""),
-            "asn": data.get("asn"), "flags": []}
+    row = _geo_mapped(data, {"city": "city", "region": "region",
+                             "country": "country_name", "country_code": "country_code",
+                             "org": "org", "asn": "asn"})
+    if row is None:
+        return None
+    if not row["country"]:
+        row["country"] = str(data.get("country") or "")
+    if not row["country_code"]:
+        row["country_code"] = str(data.get("country") or "")
+    return row
 
 
 def parse_geojs_geo(data: Any) -> Optional[dict]:
-    if not isinstance(data, dict) or not (data.get("city")
-                                          or data.get("country")):
+    if not isinstance(data, dict):
         return None
-    return {"city": str(data.get("city") or ""),
-            "region": str(data.get("region") or ""),
-            "country": str(data.get("country") or ""),
-            "country_code": str(data.get("country_code") or ""),
-            "org": str(data.get("organization_name")
-                       or data.get("organization") or ""),
-            "asn": data.get("asn"), "flags": []}
+    return _geo_mapped(data, {"city": "city", "region": "region",
+                              "country": "country", "country_code": "country_code",
+                              "org": "organization_name", "asn": "asn"},
+                       required=("city", "country", "country_code"))
 
 
 def parse_ipapi_is_geo(data: Any) -> Optional[dict]:
     info = parse_ipapi_is(data)
     if not any((info["city"], info["country"])):
         return None
-    return {"city": info["city"], "region": info["region"],
-            "country": info["country"], "country_code": "",
-            "org": info["org"] or info["company"],
-            "asn": info["asn"], "flags": info["flags"]}
+    return _geo_row(city=info["city"], region=info["region"],
+                    country=info["country"], org=info["org"] or info["company"],
+                    asn=info["asn"], flags=info["flags"])
+
+
+def parse_freeipapi_geo(data: Any) -> Optional[dict]:
+    """FreeIPAPI (HTTPS, keyless): city, region, country and proxy flag."""
+    if not isinstance(data, dict) or data.get("error"):
+        return None
+    row = _geo_mapped(data, {"city": "cityName", "region": "regionName",
+                             "country": "countryName", "country_code": "countryCode",
+                             "asn": "asn", "org": "asnOrganization",
+                             "flags": ("isProxy",)})
+    if row is not None and "isProxy" in row["flags"]:
+        row["flags"] = ["proxy" if flag == "isProxy" else flag
+                        for flag in row["flags"]]
+    return row
+
+
+def parse_iplocation_geo(data: Any) -> Optional[dict]:
+    """iplocation.net (HTTPS, keyless): country and ISP."""
+    if not isinstance(data, dict) or str(data.get("response_code")) != "200":
+        return None
+    return _geo_mapped(data, {"country": "country_name",
+                              "country_code": "country_code2",
+                              "isp": "isp"}, required=("country", "country_code"))
+
+
+def parse_ipguide_geo(data: Any) -> Optional[dict]:
+    """ip.guide (HTTPS, keyless): location and announcing ASN."""
+    if not isinstance(data, dict) or not data.get("ip"):
+        return None
+    location = data.get("location") if isinstance(
+        data.get("location"), dict) else {}
+    network = data.get("network") if isinstance(
+        data.get("network"), dict) else {}
+    asn_row = network.get("autonomous_system") if isinstance(
+        network.get("autonomous_system"), dict) else {}
+    loc = ""
+    if location.get("latitude") is not None and location.get("longitude") is not None:
+        loc = f"{location.get('latitude')},{location.get('longitude')}"
+    row = _geo_row(city=location.get("city"), country=location.get("country"),
+                   org=asn_row.get("organization") or asn_row.get("name"),
+                   asn=asn_row.get("asn"), loc=loc)
+    return row if any((row["city"], row["country"])) else None
 
 
 async def _geo_provider(session, ip, source, url, parser, limiter=None,
@@ -8211,7 +8781,8 @@ async def _geo_provider(session, ip, source, url, parser, limiter=None,
         return None, None
     try:
         data = json.loads(page.body)
-    except Exception:
+    except PARSE_ERRORS as exc:
+        debug_log(f"geo {source}", exc)
         return None, None
     row = parser(data)
     if not row:
@@ -8243,29 +8814,33 @@ async def _geo_provider(session, ip, source, url, parser, limiter=None,
 
 async def ip_full(session, ip, stream, limiter=None):
     hits = []
+    # Every geo provider below uses HTTPS. No lookup IP travels in cleartext.
+    safe_ip = quote(ip, safe='')
     geo_jobs = [
         _geo_provider(session, ip, "ipwhois",
-                      f"https://ipwho.is/{quote(ip, safe='')}",
+                      f"https://ipwho.is/{safe_ip}",
                       parse_ipwhois_geo, limiter),
-        _geo_provider(
-            session, ip, "ip-api",
-            f"http://ip-api.com/json/{quote(ip, safe='')}",
-            parse_ip_api_geo, limiter,
-            params={"fields": "status,message,country,countryCode,"
-                              "regionName,city,isp,org,as,proxy,hosting,"
-                              "mobile,query"}),
+        _geo_provider(session, ip, "freeipapi",
+                      f"https://freeipapi.com/api/json/{safe_ip}",
+                      parse_freeipapi_geo, limiter),
         _geo_provider(session, ip, "ipinfo",
-                      f"https://ipinfo.io/{quote(ip, safe='')}/json",
+                      f"https://ipinfo.io/{safe_ip}/json",
                       parse_ipinfo_geo, limiter),
         _geo_provider(session, ip, "ipapi.co",
-                      f"https://ipapi.co/{quote(ip, safe='')}/json/",
+                      f"https://ipapi.co/{safe_ip}/json/",
                       parse_ipapi_co_geo, limiter),
         _geo_provider(
             session, ip, "geojs",
-            f"https://get.geojs.io/v1/ip/geo/{quote(ip, safe='')}.json",
+            f"https://get.geojs.io/v1/ip/geo/{safe_ip}.json",
             parse_geojs_geo, limiter),
         _geo_provider(session, ip, "ipapi.is", "https://api.ipapi.is/",
                       parse_ipapi_is_geo, limiter, params={"q": ip},
+                      emit=False),
+        _geo_provider(session, ip, "ip.guide",
+                      f"https://ip.guide/{safe_ip}",
+                      parse_ipguide_geo, limiter),
+        _geo_provider(session, ip, "iplocation", "https://api.iplocation.net/",
+                      parse_iplocation_geo, limiter, params={"ip": ip},
                       emit=False),
     ]
     geo_rows: List[dict] = []
@@ -8303,7 +8878,7 @@ async def ip_full(session, ip, stream, limiter=None):
     if page.status == 200:
         try:
             data = json.loads(page.body)
-        except Exception:
+        except PARSE_ERRORS:
             data = None
         if isinstance(data, dict) and (data.get("ports") or data.get("vulns")
                                        or data.get("hostnames")
@@ -8328,7 +8903,7 @@ async def ip_full(session, ip, stream, limiter=None):
     if page.status == 200:
         try:
             data = json.loads(page.body)
-        except Exception:
+        except PARSE_ERRORS:
             data = None
         # A 404 means GreyNoise never saw the host scan the internet.
         if isinstance(data, dict) and data.get("ip"):
@@ -8395,18 +8970,19 @@ async def ip_lookup(session, target, stream, limiter=None):
 
 
 PIVOT_CAPS = {"email": 4, "name": 2, "ip": 4, "domain": 4,
-              "steam": 2, "roblox": 2}
+              "steam": 2, "roblox": 2, "url": 2}
 PIVOT_IP_SKIP = {"mail-ip", "urlscan-ip", "dnsbl", "ptr"}
 # Abuse and policy mailboxes are infrastructure, not the target's mailbox.
 PIVOT_EMAIL_SKIP = {"rdap-ip", "rdap", "email-policy", "mail-ip"}
-PIVOT_CAPS_DEEP = {"email": 8, "name": 3, "ip": 8, "domain": 6,
-                   "steam": 4, "roblox": 4}
+PIVOT_CAPS_DEEP = {"email": 10, "name": 4, "ip": 10, "domain": 8,
+                   "steam": 5, "roblox": 5, "url": 4}
 
 
 def _pivot_buckets(hits: Iterable[Hit]) -> dict:
-    """Emails, names, IPs and domains that a hit set already published."""
+    """Emails, names, IPs, domains and bio links that hits already published."""
     buckets: Dict[str, List[str]] = {"email": [], "name": [], "ip": [],
-                                     "domain": [], "steam": [], "roblox": []}
+                                     "domain": [], "steam": [], "roblox": [],
+                                     "url": []}
     for hit in hits:
         extra = hit.extra or {}
         text = " ".join((hit.detail or "", hit.title or "",
@@ -8458,10 +9034,13 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
             host = (urlparse(url).hostname or "").lower()
             if host.startswith("www."):
                 host = host[4:]
-            if not host or host in TRACE_PLATFORM_HOSTS or " " in host:
-                continue
             if _is_bio_host(host):
                 # A bio hub is read as a page, not as a domain to scan.
+                if url.startswith("http") and len(url) <= 200 \
+                        and url not in buckets["url"]:
+                    buckets["url"].append(url)
+                continue
+            if not host or host in TRACE_PLATFORM_HOSTS or " " in host:
                 continue
             if not DOMAIN_RE.fullmatch(host) or host in buckets["domain"]:
                 continue
@@ -8478,6 +9057,7 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
     A domain gives DNS and the security.txt mailbox.
     """
     pivot_hits: List[Hit] = []
+    crawled_links: List[str] = []
     if crawl:
         links: List[str] = []
         for hit in hits:
@@ -8487,9 +9067,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
                     links.append(link)
         for link in links[:crawl]:
             stream.phase = "pivot:link"
-            if not CFG.quiet:
-                print(f"\n  {c('33', '⟳ pivot link=' + _clip(link, 70))}",
-                      file=sys.stderr)
+            stream.note("⟳ pivot link=" + _clip(link, 70), "33")
+            crawled_links.append(link.lower())
             crawled = await bio_link_lookup(session, link, stream, limiter)
             for hit in crawled:
                 if not hit.via:
@@ -8503,7 +9082,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
     target_low = str(target or "").strip().lower()
     seen = {"email": {target_low} if "@" in target_low else set(),
             "name": {target_low}, "ip": {target_low}, "domain": {target_low},
-            "steam": {target_low}, "roblox": {target_low}}
+            "steam": {target_low}, "roblox": {target_low},
+            "url": set(crawled_links)}
     for name in email_local_handles(target_low):
         seen["name"].add(name.lower())
     # A value that already has its own hit was searched by the scan itself.
@@ -8532,7 +9112,7 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             if seen_id:
                 seen["roblox"].add(seen_id)
     counts = {"email": 0, "name": 0, "ip": 0, "domain": 0,
-              "steam": 0, "roblox": 0}
+              "steam": 0, "roblox": 0, "url": 0}
     caps = PIVOT_CAPS_DEEP if CFG.deep else PIVOT_CAPS
     origin = (f"{target_type or detect_target_type(target)} {target}"
               if target else "")
@@ -8545,7 +9125,9 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
                 tagged.scope = scope
 
     current: List[Hit] = list(hits)
-    for _round in range(2):
+    rounds_done = 0
+    rounds = 3 if CFG.deep else 2
+    for _round in range(rounds):
         found = _pivot_buckets(current)
         work: Dict[str, List[str]] = {}
         for kind, values in found.items():
@@ -8555,14 +9137,13 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
                 work[kind] = fresh[:caps[kind]]
         if not work:
             break
+        rounds_done += 1
         batch: List[Hit] = []
         for email in work.get("email", []):
             seen["email"].add(email.lower())
             counts["email"] += 1
             stream.phase = "pivot:email"
-            if not CFG.quiet:
-                print(f"\n  {c('33', '⟳ pivot email=' + email)}",
-                      file=sys.stderr)
+            stream.note("⟳ pivot email=" + email, "33")
             start = len(batch)
             batch.extend(await identity_pass_email(session, email, stream,
                                                    limiter))
@@ -8571,9 +9152,7 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             seen["name"].add(name.lower())
             counts["name"] += 1
             stream.phase = "pivot:name"
-            if not CFG.quiet:
-                print(f"\n  {c('33', '⟳ pivot name=' + name)}",
-                      file=sys.stderr)
+            stream.note("⟳ pivot name=" + name, "33")
             start = len(batch)
             batch.extend(await identity_pass(session, name, stream, limiter))
             tag(batch, start, f"username {name}", "handle")
@@ -8581,9 +9160,7 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             seen["ip"].add(ip)
             counts["ip"] += 1
             stream.phase = "pivot:ip"
-            if not CFG.quiet:
-                print(f"\n  {c('33', '⟳ pivot ip=' + ip)}",
-                      file=sys.stderr)
+            stream.note("⟳ pivot ip=" + ip, "33")
             start = len(batch)
             batch.extend(await ip_full(session, ip, stream, limiter))
             tag(batch, start, f"ip {ip}", "linked")
@@ -8591,9 +9168,7 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             seen["domain"].add(domain.lower())
             counts["domain"] += 1
             stream.phase = "pivot:domain"
-            if not CFG.quiet:
-                print(f"\n  {c('33', '⟳ pivot domain=' + domain)}",
-                      file=sys.stderr)
+            stream.note("⟳ pivot domain=" + domain, "33")
             start = len(batch)
             batch.extend(await dns_full(session, domain, stream, limiter))
             batch.extend(await security_txt(session, domain, stream, limiter))
@@ -8602,9 +9177,7 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             seen["steam"].add(steam.lower())
             counts["steam"] += 1
             stream.phase = "pivot:steam"
-            if not CFG.quiet:
-                print(f"\n  {c('33', '⟳ pivot steam=' + steam)}",
-                      file=sys.stderr)
+            stream.note("⟳ pivot steam=" + steam, "33")
             start = len(batch)
             batch.extend(await steam_full(session, steam, stream, limiter))
             tag(batch, start, f"steam {steam}", "linked")
@@ -8612,12 +9185,18 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             seen["roblox"].add(roblox.lower())
             counts["roblox"] += 1
             stream.phase = "pivot:roblox"
-            if not CFG.quiet:
-                print(f"\n  {c('33', '⟳ pivot roblox=' + roblox)}",
-                      file=sys.stderr)
+            stream.note("⟳ pivot roblox=" + roblox, "33")
             start = len(batch)
             batch.extend(await roblox_any(session, roblox, stream, limiter))
             tag(batch, start, f"roblox {roblox}", "linked")
+        for url in work.get("url", []):
+            seen["url"].add(url.lower())
+            counts["url"] += 1
+            stream.phase = "pivot:url"
+            stream.note("⟳ pivot bio=" + _clip(url, 70), "33")
+            start = len(batch)
+            batch.extend(await bio_link_lookup(session, url, stream, limiter))
+            tag(batch, start, f"bio link {_clip(url, 60)}", "linked")
         for hit in batch:
             hit.extra.setdefault("pivot", True)
         pivot_hits.extend(batch)
@@ -8627,8 +9206,9 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
     parts = [f"{kind}={count}" for kind, count in counts.items() if count]
     summary = Hit("auto-pivot", "pivot",
                   f"{len(pivot_hits)} new hits from found clues",
-                  detail="searched " + ", ".join(parts),
-                  confidence=80, extra={"counts": counts})
+                  detail=f"{rounds_done} rounds · searched " + ", ".join(parts),
+                  confidence=80,
+                  extra={"counts": counts, "rounds": rounds_done})
     await stream.emit(summary)
     pivot_hits.append(summary)
     return pivot_hits
@@ -8645,10 +9225,15 @@ TRACE_TECH_SOURCES = {"dns", "ptr", "dnsbl", "ipwhois", "ip-api",
                       "crt.sh", "headers", "wayback", "mail-ip",
                       "security-txt", "urlscan", "urlscan-ip",
                       "telegram-site", "telegram-contact", "rdap-ip",
-                      "ipapi.is", "rapiddns", "hackertarget", "resolve"}
+                      "ipapi.is", "rapiddns", "hackertarget", "resolve",
+                      "freeipapi", "iplocation", "ip.guide"}
 TRACE_LIMITS = {"email": (6, 12), "username": (3, 6),
-                "domain": (4, 8), "ip": (4, 8), "url": (2, 4),
-                "steam": (3, 6), "roblox": (2, 4), "discord_id": (2, 4)}
+                "domain": (4, 8), "ip": (4, 8), "url": (3, 6),
+                "steam": (3, 6), "roblox": (2, 4), "discord_id": (2, 4),
+                "phone": (1, 2), "wallet": (1, 3)}
+TRACE_KIND_PRIORITY = {"email": 0, "discord_id": 1, "steam": 2,
+                       "roblox": 3, "username": 4, "domain": 5,
+                       "ip": 6, "url": 7, "wallet": 8, "phone": 9}
 TRACE_FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com",
                    "hotmail.com", "live.com", "yahoo.com", "ymail.com",
                    "icloud.com", "me.com", "proton.me", "protonmail.com",
@@ -8673,6 +9258,7 @@ TRACE_PLATFORM_HOSTS = {
     "emailrep.io", "hackerone.com", "bugcrowd.com", "spotify.link",
     "dev.to", "codeforces.com", "leetcode.com", "huggingface.co",
     "crates.io", "duolingo.com", "soundcloud.com", "snapchat.com",
+    "codewars.com", "gitea.com", "mixcloud.com", "liberapay.com",
 }
 TRACE_SKIP_NAMES = {"profile", "user", "users", "search", "login",
                     "signin", "signup", "settings", "about", "home",
@@ -8705,8 +9291,11 @@ def _handle_from_url(url: str) -> str:
     if not parts:
         return ""
     handle = ""
-    if host in ("github.com", "gitlab.com", "codeberg.org", "keybase.io"):
+    if host in ("github.com", "gitlab.com", "codeberg.org", "keybase.io",
+                "gitea.com", "mixcloud.com", "liberapay.com"):
         handle = parts[0]
+    elif host == "codewars.com":
+        handle = parts[1] if parts[0] == "users" and len(parts) > 1 else ""
     elif host in ("x.com", "twitter.com"):
         if parts[0].lower() in ("i", "intent", "share", "home", "search",
                                 "hashtag"):
@@ -8805,11 +9394,13 @@ TRACE_RELATED_SOURCES = {"steam-comment", "steam-group", "steam-friend",
                          "steam-friend-contact", "roblox-group"}
 
 
-def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
+def trace_candidates(hits: Iterable[Hit], target: str = "",
+                     weak_parent: bool = False) -> dict:
     """New leads from hits, each with the source that produced it."""
     found: Dict[str, Dict[str, dict]] = {
         "email": {}, "username": {}, "domain": {}, "ip": {}, "url": {},
-        "steam": {}, "roblox": {}, "discord_id": {}}
+        "steam": {}, "roblox": {}, "discord_id": {}, "phone": {},
+        "wallet": {}}
     target_low = str(target or "").strip().lower()
     if "@" in target_low:
         mail_domain = target_low.rsplit("@", 1)[-1]
@@ -8845,6 +9436,11 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
             return
         if kind == "discord_id" and not SNOWFLAKE_RE.fullmatch(text):
             return
+        if kind == "phone" and not PHONE_RE.fullmatch(text):
+            return
+        if kind == "wallet" and not (BTC_RE.fullmatch(text)
+                                      or ETH_RE.fullmatch(text)):
+            return
         existing = found[kind].get(key)
         if existing is None:
             found[kind][key] = {"value": text, "via": via,
@@ -8877,6 +9473,27 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
             for email in email_list if isinstance(email_list, list) else []:
                 if isinstance(email, str) and "@" in email:
                     put("email", email, hit.source, email_weak)
+        for key in ("phone", "phones"):
+            phone_values = extra.get(key)
+            for value in (phone_values if isinstance(phone_values, list)
+                          else [phone_values]):
+                if isinstance(value, str) and PHONE_RE.fullmatch(value.strip()):
+                    put("phone", value.strip(), hit.source, weak)
+        if hit.kind == "number" and hit.source == "phone" \
+                and PHONE_RE.fullmatch(str(hit.title or "").strip()):
+            put("phone", str(hit.title).strip(), hit.source)
+        for key in ("wallet", "wallets", "address"):
+            wallet_values = extra.get(key)
+            for value in (wallet_values if isinstance(wallet_values, list)
+                          else [wallet_values]):
+                if isinstance(value, str) and (
+                        BTC_RE.fullmatch(value.strip())
+                        or ETH_RE.fullmatch(value.strip())):
+                    put("wallet", value.strip(), hit.source, weak)
+        for wallet in re.findall(
+                r"\b(?:bc1[02-9ac-hj-np-z]{11,71}|0x[a-fA-F0-9]{40})\b",
+                text):
+            put("wallet", wallet, hit.source, weak)
         for key in ("username", "login"):
             value = extra.get(key)
             if isinstance(value, str):
@@ -8987,6 +9604,11 @@ def trace_candidates(hits: Iterable[Hit], target: str = "") -> dict:
                  "lead": bool(email.get("lead"))})
         for handle in email_local_handles(email["value"]):
             put("username", handle, f"{email['via']} local", True)
+    if weak_parent:
+        # Children of a lead are leads too, even when a strong site names them.
+        for values in found.values():
+            for item in values.values():
+                item["lead"] = True
     return {kind: list(values.values()) for kind, values in found.items()}
 
 
@@ -8997,9 +9619,8 @@ async def trace_node(session, kind, value, stream, limiter=None, deep=False):
         jobs.append(identity_pass(session, value, stream, limiter))
         if deep:
             jobs.extend([
-                npm_full(session, value, stream, limiter),
-                pypi_full(session, value, stream, limiter),
-                tiktok_lookup(session, value, stream, limiter),
+                wayback_username(session, value, stream),
+                hn_mentions(session, value, stream, limiter),
             ])
     elif kind == "email":
         jobs.extend([
@@ -9021,6 +9642,8 @@ async def trace_node(session, kind, value, stream, limiter=None, deep=False):
         jobs.append(bio_link_lookup(session, value, stream, limiter))
         if not _is_bio_host(_host_of(value)):
             jobs.append(url_full(session, value, stream, limiter))
+        if deep:
+            jobs.append(http_headers(session, value, stream, limiter))
     elif kind == "phone":
         jobs.append(phone_full(session, value, stream, limiter))
     elif kind == "discord_id":
@@ -9050,18 +9673,29 @@ async def trace_chain(session, target, target_type, stream, limiter=None,
     if target_type not in TRACE_NODE_KINDS:
         return [], []
     depth = max(1, min(4, int(depth or 2)))
-    max_nodes = 120 if deep else 60
-    queue: "asyncio.Queue" = asyncio.Queue()
-    await queue.put((1, target_type, target, "target", None, False))
+    max_nodes = 180 if deep else 80
+    queue: "asyncio.PriorityQueue" = asyncio.PriorityQueue()
+    sequence = 0
+
+    def enqueue(level: int, kind: str, value: str, via: str,
+                parent: Optional[int], weak: bool) -> None:
+        nonlocal sequence
+        priority = (1 if weak else 0, level,
+                    TRACE_KIND_PRIORITY.get(kind, 9), sequence)
+        sequence += 1
+        queue.put_nowait((priority,
+                          (level, kind, value, via, parent, weak)))
+
+    enqueue(1, target_type, target, "target", None, False)
     seen = {(target_type, _trace_key(target_type, target))}
     steps: List[dict] = []
     hits: List[Hit] = []
     while not queue.empty() and len(steps) < max_nodes:
-        level, kind, value, via, parent, weak = await queue.get()
+        _priority, payload = await queue.get()
+        level, kind, value, via, parent, weak = payload
         stream.phase = f"trace:{kind}"
         if not CFG.quiet:
-            print(f"\n  {c('36', '→')} {kind} {_clip(value, 60)}"
-                  f"  {c('90', 'from ' + via)}", file=sys.stderr)
+            stream.note(f"→ {kind} {_clip(value, 60)}  from {via}", "36")
         node_hits = await trace_node(session, kind, value, stream, limiter,
                                      deep)
         ranked = sort_hits(dedupe_hits(node_hits))
@@ -9114,17 +9748,19 @@ async def trace_chain(session, target, target_type, stream, limiter=None,
         hits.extend(node_hits)
         if level >= depth:
             continue
-        found = trace_candidates(ranked, target)
+        found = trace_candidates(ranked, target, weak_parent=bool(weak))
         for child_kind in TRACE_NODE_KINDS:
             allowed = TRACE_LIMITS.get(child_kind, (2, 4))[1 if deep else 0]
+            if weak:
+                # A lead is not proof. Expand fewer children from a stranger.
+                allowed = max(1, allowed // 2)
             for item in found.get(child_kind, [])[:allowed]:
                 key = (child_kind, _trace_key(child_kind, item["value"]))
                 if key in seen or len(seen) >= max_nodes:
                     continue
                 seen.add(key)
-                await queue.put((level + 1, child_kind, item["value"],
-                                 item["via"], index,
-                                 bool(item.get("lead"))))
+                enqueue(level + 1, child_kind, item["value"],
+                        item["via"], index, bool(item.get("lead")))
     return hits, steps
 
 
@@ -9619,7 +10255,7 @@ def _json_script(body: str, script_id: str = "") -> Any:
         return None
     try:
         return json.loads(html.unescape(match.group(1)))
-    except Exception:
+    except PARSE_ERRORS:
         return None
 
 
@@ -9630,7 +10266,7 @@ def _jsonld_objects(body: str) -> List[Any]:
             r'(.*?)</script>', body or "", re.S | re.I):
         try:
             data = json.loads(html.unescape(raw))
-        except Exception:
+        except PARSE_ERRORS:
             continue
         if isinstance(data, list):
             out.extend(data)
@@ -9647,7 +10283,7 @@ def _next_flight_text(body: str) -> str:
             body or "", re.S):
         try:
             chunks.append(json.loads('"' + raw + '"'))
-        except Exception:
+        except PARSE_ERRORS:
             continue
     return "\n".join(chunks)
 
@@ -9689,7 +10325,7 @@ def _find_embedded_profile(text: str) -> Optional[dict]:
             r'\{"(?:data|props|pageProps|config|username|uid)"', text or ""):
         try:
             data, _end = decoder.raw_decode(text, match.start())
-        except Exception:
+        except PARSE_ERRORS:
             continue
         found = _profile_from_payload(data)
         if found:
@@ -9704,7 +10340,7 @@ def _decode_social_email(value: str) -> str:
     try:
         padded = text + "=" * (-len(text) % 4)
         decoded = base64.b64decode(padded).decode("utf-8", "replace").strip()
-    except Exception:
+    except B64_ERRORS:
         return ""
     return decoded if EMAIL_RE.fullmatch(decoded) else ""
 
@@ -10128,6 +10764,124 @@ async def emailrep_check(session, email, stream, limiter=None):
     return [hit]
 
 
+async def codewars_full(session, username: str, stream: Stream,
+                        limiter: Optional[HostLimiter] = None) -> List[Hit]:
+    """Codewars public profile: clan, rank, honour and solved katas."""
+    data = await _json_page(
+        session,
+        f"https://www.codewars.com/api/v1/users/{quote(username, safe='')}",
+        limiter=limiter, timeout=15)
+    info = parse_codewars(data, username)
+    if not info:
+        return []
+    extra = {"name": info["name"] or None, "clan": info["clan"] or None,
+             "honor": info["honor"], "rank": info["rank"] or None,
+             "leaderboard": info["leaderboard"], "skills": info["skills"],
+             "solved": info["solved"]}
+    return await _emit_profile(
+        stream, source="codewars", kind="profile:code",
+        username=info["username"],
+        url=f"https://www.codewars.com/users/{info['username']}",
+        confidence=90, info=info, extra=extra, avatar_key="",
+        specs=(("name", "name"), ("rank", "rank"), ("honor", "honor"),
+               ("clan", "clan"), ("solved", "solved")))
+
+
+def parse_mixcloud(data: Any, username: str = "") -> dict:
+    """Mixcloud public user: name, bio, city, country and counts."""
+    if not isinstance(data, dict) or not data.get("username"):
+        return {}
+    uname = str(data.get("username") or "")
+    if username and uname.lower() != username.lower():
+        return {}
+    pictures = data.get("pictures") if isinstance(data.get("pictures"), dict) else {}
+    city = str(data.get("city") or "")
+    country = str(data.get("country") or "")
+    return {"username": uname, "name": str(data.get("name") or ""),
+            "bio": str(data.get("biog") or ""), "city": city,
+            "country": country,
+            "location": ", ".join(part for part in (city, country) if part),
+            "followers": data.get("follower_count"),
+            "following": data.get("following_count"),
+            "shows": data.get("cloudcast_count"),
+            "listens": data.get("listen_count"),
+            "joined": _iso_date(data.get("created_time")),
+            "avatar": str(pictures.get("large") or pictures.get("medium")
+                          or "")}
+
+
+async def mixcloud_full(session, username: str, stream: Stream,
+                        limiter: Optional[HostLimiter] = None) -> List[Hit]:
+    """Mixcloud open API, no key needed."""
+    data = await _json_page(
+        session, f"https://api.mixcloud.com/{quote(username, safe='')}/",
+        limiter=limiter, timeout=15)
+    info = parse_mixcloud(data, username)
+    if not info:
+        return []
+    extra = {"name": info["name"] or None, "bio": info["bio"],
+             "location": info["location"] or None,
+             "followers": info["followers"], "following": info["following"],
+             "shows": info["shows"], "listens": info["listens"],
+             "joined": info["joined"]}
+    return await _emit_profile(
+        stream, source="mixcloud", kind="profile:music",
+        username=info["username"],
+        url=f"https://www.mixcloud.com/{info['username']}/",
+        confidence=90, info=info, extra=extra,
+        specs=(("name", "name"), ("location", "location"),
+               ("followers", "followers"), ("shows", "shows"),
+               ("joined", "joined"), ("bio", "bio")))
+
+
+def parse_liberapay(data: Any, username: str = "") -> dict:
+    """Liberapay public JSON: display name, bio statement, patrons."""
+    if not isinstance(data, dict) or not data.get("username"):
+        return {}
+    uname = str(data.get("username") or "")
+    if username and uname.lower() != username.lower():
+        return {}
+    bio = ""
+    statements = data.get("statements")
+    if isinstance(statements, list):
+        for row in statements:
+            if isinstance(row, dict) and str(row.get("content") or "").strip():
+                bio = str(row["content"]).strip()[:300]
+                break
+    receiving = data.get("receiving") if isinstance(
+        data.get("receiving"), dict) else {}
+    receiving_text = ""
+    if receiving.get("amount"):
+        receiving_text = (f"{receiving.get('amount')} "
+                          f"{receiving.get('currency') or ''}").strip()
+    return {"username": uname, "name": str(data.get("display_name") or ""),
+            "bio": bio, "kind": str(data.get("kind") or ""),
+            "patrons": data.get("npatrons"), "receiving": receiving_text,
+            "avatar": str(data.get("avatar") or "")}
+
+
+async def liberapay_full(session, username: str, stream: Stream,
+                         limiter: Optional[HostLimiter] = None) -> List[Hit]:
+    """Liberapay public profile JSON."""
+    data = await _json_page(
+        session,
+        f"https://liberapay.com/{quote(username, safe='')}/public.json",
+        limiter=limiter, timeout=15)
+    info = parse_liberapay(data, username)
+    if not info:
+        return []
+    extra = {"name": info["name"] or None, "bio": info["bio"],
+             "kind": info["kind"] or None, "patrons": info["patrons"],
+             "receiving": info["receiving"] or None}
+    return await _emit_profile(
+        stream, source="liberapay", kind="profile:social",
+        username=info["username"],
+        url=f"https://liberapay.com/{info['username']}/",
+        confidence=88, info=info, extra=extra,
+        specs=(("name", "name"), ("kind", "kind"),
+               ("patrons", "patrons"), ("bio", "bio")))
+
+
 async def dockerhub_full(session, username, stream, limiter=None):
     data = await _json_page(
         session, f"https://hub.docker.com/v2/users/{quote(username, safe='')}/",
@@ -10510,7 +11264,7 @@ async def telegram_archive(session, handle, stream, limiter=None,
             continue
         try:
             data = json.loads(page.body)
-        except Exception:
+        except PARSE_ERRORS:
             continue
         if not isinstance(data, list) or len(data) < 2:
             continue
@@ -10918,7 +11672,7 @@ async def wayback_domain(session, domain, stream, limiter=None):
         return []
     try:
         data = json.loads(page.body)
-    except Exception:
+    except PARSE_ERRORS:
         return []
     if not isinstance(data, list) or len(data) < 2:
         return []
@@ -11184,7 +11938,7 @@ async def hibp_check(session, email, stream):
         return []
     try:
         rows = json.loads(page.body)
-    except Exception:
+    except PARSE_ERRORS:
         return []
     if not isinstance(rows, list):
         return []
@@ -11280,7 +12034,8 @@ IDENTITY_WEIGHTS = {
     "lichess": 1, "reddit": 1, "pypi": 1, "npm": 1, "discord": 2,
     "devto": 3, "codeforces": 3, "leetcode": 3, "huggingface": 3,
     "crates": 2, "twitch": 2, "duolingo": 2, "threads": 2,
-    "soundcloud": 3, "snapchat": 3, "openpgp": 3,
+    "soundcloud": 3, "snapchat": 3, "openpgp": 3, "gitea": 3,
+    "codewars": 2, "mixcloud": 3, "liberapay": 3,
     "pgp-keyserver": 3, "proton-pgp": 3, "orcid": 3,
     "duolingo-email": 3, "roblox-history": 1,
     "bio-link": 3, "guns.lol": 3, "solo.to": 3, "web-profile": 1,
@@ -11299,6 +12054,7 @@ IDENTITY_PRIORITY = {
     "reddit": 1, "hackernews": 1,
     "stackoverflow": 1, "lichess": 1, "npm": 1, "pypi": 1, "bluesky": 1,
     "devto": 4, "codeforces": 3, "leetcode": 3, "huggingface": 3,
+    "gitea": 4, "codewars": 3, "mixcloud": 4, "liberapay": 4,
     "crates": 2, "twitch": 2, "duolingo": 2, "threads": 3,
     "soundcloud": 3, "snapchat": 2, "openpgp": 4,
     "pgp-keyserver": 4, "proton-pgp": 4, "orcid": 4,
@@ -11395,7 +12151,7 @@ def ssh_fingerprint(line: str) -> str:
         return ""
     try:
         blob = base64.b64decode(parts[1], validate=True)
-    except Exception:
+    except B64_ERRORS:
         return ""
     if not blob:
         return ""
@@ -11611,6 +12367,11 @@ async def identity_pass(session, username, stream, limiter=None):
         codeberg_full(session, username, stream, limiter),
         gitlab_full(session, username, stream, limiter),
         dockerhub_full(session, username, stream, limiter),
+        gitea_full(session, username, stream, limiter),
+        codewars_full(session, username, stream, limiter),
+        mixcloud_full(session, username, stream, limiter),
+        liberapay_full(session, username, stream, limiter),
+        youtube_about(session, username, stream),
         hackernews_full(session, username, stream, limiter),
         stackexchange_full(session, username, stream, limiter),
         telegram_full(session, username, stream, limiter),
@@ -11638,6 +12399,8 @@ async def identity_pass_email(session, email, stream, limiter=None):
         mail_exchanger_ips(session, email, stream, limiter),
         github_email_search(session, email, stream, limiter),
         emailrep_check(session, email, stream, limiter),
+        gravatar_check(session, email, stream, limiter),
+        hn_mentions(session, email, stream, limiter),
         openpgp_check(session, email, stream, limiter),
         xposedornot(session, email, stream),
         leakcheck(session, email, stream),
@@ -12180,9 +12943,11 @@ IDENTITY_TECH_SOURCES = {"dns", "mx", "ptr", "dnsbl", "ipwhois",
                          "geo-consensus", "shodan", "rdap", "rdap-ip",
                          "urlscan", "urlscan-ip", "crt.sh", "mail-ip",
                          "headers", "wayback", "email-policy", "rapiddns",
-                         "ipapi.is", "ipapi"}
+                         "ipapi.is", "ipapi", "freeipapi", "iplocation",
+                         "ip.guide"}
 IDENTITY_GEO_SOURCES = {"ipwhois", "ip-api", "ipinfo", "ipapi.co",
-                        "geojs", "ipapi.is", "geo-consensus", "rdap-ip"}
+                        "geojs", "ipapi.is", "freeipapi", "iplocation",
+                        "ip.guide", "geo-consensus", "rdap-ip"}
 IDENTITY_RELATED_SOURCES = {"steam-comment", "steam-group", "steam-friend",
                             "steam-friend-contact", "roblox-group"}
 IDENTITY_ROLE_EMAILS = {"abuse", "hostmaster", "postmaster", "webmaster",
@@ -12331,7 +13096,8 @@ async def dossier_lookup(session, target, target_type, stream, limiter=None):
         hits = await identity_pass(session, target, stream, limiter)
     if not CFG.offline:
         hits.extend(await follow_bio_links(
-            session, hits, stream, limiter, target=target,
+            session, hits, stream, limiter,
+            limit=8 if CFG.deep else 4, target=target,
             target_type=target_type))
     return hits
 
@@ -12490,6 +13256,17 @@ TOOLKIT: Dict[str, dict] = {
                "func": lambda s, t, st, l: gitlab_full(s, t, st, l)},
     "codeberg": {"kinds": ("username",), "help": "Codeberg profile fields",
                  "func": lambda s, t, st, l: codeberg_full(s, t, st, l)},
+    "gitea": {"kinds": ("username",), "help": "Gitea profile fields",
+              "func": lambda s, t, st, l: gitea_full(s, t, st, l)},
+    "codewars": {"kinds": ("username",),
+                 "help": "clan, rank, honour and solved katas",
+                 "func": lambda s, t, st, l: codewars_full(s, t, st, l)},
+    "mixcloud": {"kinds": ("username",),
+                 "help": "name, bio, city, country and followers",
+                 "func": lambda s, t, st, l: mixcloud_full(s, t, st, l)},
+    "liberapay": {"kinds": ("username",),
+                  "help": "display name, bio statement and patrons",
+                  "func": lambda s, t, st, l: liberapay_full(s, t, st, l)},
     "dockerhub": {"kinds": ("username",), "help": "Docker Hub profile",
                   "func": lambda s, t, st, l: dockerhub_full(s, t, st, l)},
     "npm": {"kinds": ("username",), "help": "npm packages by maintainer",
@@ -12987,7 +13764,7 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
         await stream.stop()
         try:
             await spin
-        except Exception:
+        except (RuntimeError, OSError):
             pass
 
     stream.duration = time.monotonic() - stream.started
@@ -14898,7 +15675,7 @@ def doctor_command() -> int:
         try:
             __import__(module)
             row(module, True, "installed")
-        except Exception:
+        except ImportError:
             row(module, note != "phone details", note)
             if note == "required":
                 failures += 1
@@ -14947,7 +15724,7 @@ def doctor_command() -> int:
             row(label, good, f"HTTP {code} · {time.time() - started:.2f}s")
             if not good:
                 failures += 1
-        except Exception as exc:
+        except NET_PARSE_ERRORS as exc:
             row(label, False, f"{type(exc).__name__}: {exc}")
             failures += 1
     print()

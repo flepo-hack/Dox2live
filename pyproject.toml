@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tdox"
+version = "43.0"
+description = "TDOX: local, read-only OSINT checks with an identity card"
+requires-python = ">=3.9"
+dependencies = ["aiohttp>=3.9,<4"]
+
+[project.optional-dependencies]
+phone = ["phonenumbers>=8"]
+crypto = ["pycryptodome>=3.20"]
+keyring = ["keyring>=24"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+tdox = "Tdox:main"
+
+[tool.setuptools]
+py-modules = ["Tdox"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
