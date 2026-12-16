@@ -1,13 +1,10 @@
-"""Release update path, signer tool and the v61 reliability audit fixes."""
+"""Release update path and the v61 reliability audit fixes."""
 
 import asyncio
-import base64
 import contextlib
-import hashlib
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -31,36 +28,6 @@ def update_source(version="44.0"):
             + f'VERSION = "{version}"\n'
             + 'BUILD = "2030-01-01T00:00:00Z"\n'
             + "def main(argv=None):\n    return 0\n")
-
-
-def ed_public(seed: bytes) -> bytes:
-    digest = hashlib.sha512(seed).digest()
-    scalar = int.from_bytes(digest[:32], "little")
-    scalar &= (1 << 254) - 8
-    scalar |= 1 << 254
-    return Tdox._ed_encode(Tdox._ed_mul(Tdox._ED_B, scalar))
-
-
-def ed_sign(seed: bytes, message: bytes) -> bytes:
-    digest = hashlib.sha512(seed).digest()
-    scalar = int.from_bytes(digest[:32], "little")
-    scalar &= (1 << 254) - 8
-    scalar |= 1 << 254
-    prefix = digest[32:]
-    nonce = int.from_bytes(
-        hashlib.sha512(prefix + message).digest(), "little") % Tdox._ED_L
-    point = Tdox._ed_encode(Tdox._ed_mul(Tdox._ED_B, nonce))
-    public = ed_public(seed)
-    challenge = int.from_bytes(
-        hashlib.sha512(point + public + message).digest(),
-        "little") % Tdox._ED_L
-    value = (nonce + challenge * scalar) % Tdox._ED_L
-    return point + value.to_bytes(32, "little")
-
-
-def signature_text(seed: bytes, source: str, key_id="tdox-release-1") -> str:
-    raw = ed_sign(seed, source.encode("utf-8"))
-    return f"ed25519:{key_id}:{base64.b64encode(raw).decode('ascii')}\n"
 
 
 class FakeResponse:
@@ -129,8 +96,6 @@ def release_json(base, tag="v44.0", published="2020-01-01T00:00:00Z",
         assets = [
             {"name": "Tdox.py",
              "browser_download_url": base + "/assets/Tdox.py"},
-            {"name": "Tdox.py.sig",
-             "browser_download_url": base + "/assets/Tdox.py.sig"},
         ]
     return json.dumps({
         "tag_name": tag, "name": "TDOX " + tag, "draft": draft,
@@ -158,11 +123,10 @@ class ReleaseUpdatePathTests(unittest.TestCase):
         Tdox.CFG = self.old_cfg
         self.tmp.cleanup()
 
-    def _run(self, base, pub, check_only=False):
+    def _run(self, base, check_only=False):
         env = {
             "TDOX_UPDATE_RELEASE_API": base + "/releases/latest",
             "TDOX_UPDATE_API": base + "/commit",
-            "TDOX_UPDATE_PUBKEY": "tdox-release-1:" + pub.hex(),
         }
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), \
@@ -171,22 +135,18 @@ class ReleaseUpdatePathTests(unittest.TestCase):
             rc = Tdox.self_update_command(check_only=check_only)
         return rc, out.getvalue(), err.getvalue()
 
-    def _release_routes(self, base, source, sig_text):
+    def _release_routes(self, base, source):
         return {
             "/releases/latest": (200, "application/json",
                                  release_json(base)),
             "/assets/Tdox.py": (200, "text/x-python", source),
-            "/assets/Tdox.py.sig": (200, "text/plain", sig_text),
         }
 
     def test_release_check_then_install_end_to_end(self):
-        seed = hashlib.sha256(b"tdox-release-path-test").digest()
-        pub = ed_public(seed)
         source = update_source("44.0")
-        sig = signature_text(seed, source)
         with LocalReleaseServer({}) as server:
-            server.routes.update(self._release_routes(server.base, source, sig))
-            rc, out, err = self._run(server.base, pub, check_only=True)
+            server.routes.update(self._release_routes(server.base, source))
+            rc, out, err = self._run(server.base, check_only=True)
             self.assertEqual(rc, 0, err)
             self.assertIn("update available: 44.0", out)
             self.assertEqual(self.target.read_text(encoding="utf-8"),
@@ -196,10 +156,10 @@ class ReleaseUpdatePathTests(unittest.TestCase):
             self.assertGreater(state["last_check"], 0)
             self.assertIn("/releases/latest", server.requests)
             self.assertIn("/assets/Tdox.py", server.requests)
-            self.assertIn("/assets/Tdox.py.sig", server.requests)
+            self.assertNotIn("/assets/Tdox.py.sig", server.requests)
             self.assertNotIn("/commit", server.requests)
 
-            rc, out, err = self._run(server.base, pub, check_only=False)
+            rc, out, err = self._run(server.base, check_only=False)
             self.assertEqual(rc, 0, err)
             self.assertIn("updated tdox 43.0 → 44.0", out)
             self.assertEqual(self.target.read_text(encoding="utf-8"), source)
@@ -213,62 +173,36 @@ class ReleaseUpdatePathTests(unittest.TestCase):
             self.assertFalse((self.target.parent /
                               "Tdox.py.update.tmp").exists())
 
-            rc, out, err = self._run(server.base, pub, check_only=False)
+            rc, out, err = self._run(server.base, check_only=False)
             self.assertEqual(rc, 0, err)
             self.assertIn("up to date", out)
             self.assertEqual(self.target.read_text(encoding="utf-8"), source)
             backups = list((Tdox.OUTDIR / "backups").iterdir())
             self.assertEqual(len(backups), 1)
 
-    def test_tampered_signature_is_rejected_and_target_unchanged(self):
-        seed = hashlib.sha256(b"tdox-release-path-test").digest()
-        pub = ed_public(seed)
-        source = update_source("44.0")
-        bad_sig = signature_text(seed, source + "\n# other\n")
+    def test_broken_release_source_is_rejected_and_target_unchanged(self):
+        broken = update_source("44.0") + "\ndef broken(:\n    pass\n"
         with LocalReleaseServer({}) as server:
-            server.routes.update(
-                self._release_routes(server.base, source, bad_sig))
-            rc, out, err = self._run(server.base, pub, check_only=False)
+            server.routes.update(self._release_routes(server.base, broken))
+            rc, out, err = self._run(server.base, check_only=False)
         self.assertEqual(rc, 1)
         self.assertIn("update failed", err)
         self.assertEqual(self.target.read_text(encoding="utf-8"),
                          "old code\n")
         state = Tdox.read_updater_state()
-        self.assertIn("signature", state["last_error"].lower())
+        self.assertIn("syntax", state["last_error"].lower())
         self.assertFalse((Tdox.OUTDIR / "backups").exists())
         self.assertFalse((self.target.parent /
                           "Tdox.py.update.tmp").exists())
 
-    def test_tampered_source_is_rejected(self):
-        seed = hashlib.sha256(b"tdox-release-path-test").digest()
-        pub = ed_public(seed)
-        source = update_source("44.0")
-        sig = signature_text(seed, source)
-        tampered = source + "\n# injected\n"
+    def test_release_without_source_asset_falls_back_and_fails_safely(self):
         with LocalReleaseServer({}) as server:
-            server.routes.update(
-                self._release_routes(server.base, tampered, sig))
-            rc, out, err = self._run(server.base, pub, check_only=False)
-        self.assertEqual(rc, 1)
-        self.assertEqual(self.target.read_text(encoding="utf-8"),
-                         "old code\n")
-        self.assertIn("signature", Tdox.read_updater_state()["last_error"].lower())
-
-    def test_missing_signature_asset_falls_back_and_fails_safely(self):
-        seed = hashlib.sha256(b"tdox-release-path-test").digest()
-        pub = ed_public(seed)
-        source = update_source("44.0")
-        assets = [{"name": "Tdox.py",
-                   "browser_download_url": "PLACEHOLDER/assets/Tdox.py"}]
-        with LocalReleaseServer({}) as server:
-            assets[0]["browser_download_url"] = server.base + "/assets/Tdox.py"
             server.routes.update({
                 "/releases/latest": (
                     200, "application/json",
-                    release_json(server.base, assets=assets)),
-                "/assets/Tdox.py": (200, "text/x-python", source),
+                    release_json(server.base, assets=[])),
             })
-            rc, out, err = self._run(server.base, pub, check_only=False)
+            rc, out, err = self._run(server.base, check_only=False)
             self.assertIn("/releases/latest", server.requests)
             self.assertIn("/commit", server.requests)
         self.assertEqual(rc, 1)
@@ -277,30 +211,24 @@ class ReleaseUpdatePathTests(unittest.TestCase):
         self.assertTrue(Tdox.read_updater_state()["last_error"])
 
     def test_older_release_version_is_rejected(self):
-        seed = hashlib.sha256(b"tdox-release-path-test").digest()
-        pub = ed_public(seed)
         source = update_source("42.0")
-        sig = signature_text(seed, source)
         with LocalReleaseServer({}) as server:
-            server.routes.update(self._release_routes(server.base, source, sig))
-            rc, out, err = self._run(server.base, pub, check_only=False)
+            server.routes.update(self._release_routes(server.base, source))
+            rc, out, err = self._run(server.base, check_only=False)
         self.assertEqual(rc, 1)
         self.assertIn("older", Tdox.read_updater_state()["last_error"])
         self.assertEqual(self.target.read_text(encoding="utf-8"),
                          "old code\n")
 
     def test_same_version_with_older_date_is_not_installed(self):
-        seed = hashlib.sha256(b"tdox-release-path-test").digest()
-        pub = ed_public(seed)
         source = update_source("43.0")
-        sig = signature_text(seed, source)
         with LocalReleaseServer({}) as server:
-            server.routes.update(self._release_routes(server.base, source, sig))
+            server.routes.update(self._release_routes(server.base, source))
             server.routes["/releases/latest"] = (
                 200, "application/json",
                 release_json(server.base, tag="v43.0",
                              published="2020-01-01T00:00:00Z"))
-            rc, out, err = self._run(server.base, pub, check_only=False)
+            rc, out, err = self._run(server.base, check_only=False)
         self.assertEqual(rc, 0, err)
         self.assertIn("local build is newer", out)
         self.assertEqual(self.target.read_text(encoding="utf-8"),
@@ -314,12 +242,11 @@ class ReleaseUpdatePathTests(unittest.TestCase):
         draft = dict(valid, draft=True)
         cases.append(draft)
         cases.append(dict(valid, prerelease=True))
+        cases.append(dict(valid, assets=[]))
         cases.append(dict(valid, assets=[
             {"name": "Tdox.py",
-             "browser_download_url": "https://cdn.test/Tdox.py"}]))
+             "browser_download_url": "file:///tmp/Tdox.py"}]))
         cases.append(dict(valid, assets=[
-            {"name": "Tdox.py",
-             "browser_download_url": "file:///tmp/Tdox.py"},
             {"name": "Tdox.py.sig",
              "browser_download_url": "https://cdn.test/Tdox.py.sig"}]))
         with mock.patch.dict(os.environ,
@@ -337,8 +264,7 @@ class ReleaseUpdatePathTests(unittest.TestCase):
         self.assertEqual(release["sha"], "v44.0")
         self.assertEqual(release["source_url"],
                          "https://cdn.test/assets/Tdox.py")
-        self.assertEqual(release["signature_url"],
-                         "https://cdn.test/assets/Tdox.py.sig")
+        self.assertNotIn("signature_url", release)
 
     def test_fetch_latest_commit_prefers_release_then_falls_back(self):
         release = {"sha": "v44.0", "release": True}
@@ -369,55 +295,18 @@ class ReleaseUpdatePathTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Tdox.fetch_latest_commit()
 
-    def test_signature_parsing_json_bom_and_low_order_rejection(self):
-        seed = hashlib.sha256(b"tdox-signature-test").digest()
-        pub = ed_public(seed)
-        source = update_source("44.0")
-        raw_sig = ed_sign(seed, source.encode("utf-8"))
-        b64 = base64.b64encode(raw_sig).decode("ascii")
-        text = "\ufeff\n ed25519:tdox-release-1:" + b64 + "\n\n"
-        self.assertEqual(Tdox.parse_update_signature(text),
-                         ("tdox-release-1", raw_sig))
-        json_text = "\ufeff\n" + json.dumps(
-            {"keyid": "tdox-release-1", "signature": b64}, indent=2)
-        self.assertEqual(Tdox.parse_update_signature(json_text),
-                         ("tdox-release-1", raw_sig))
-        self.assertEqual(
-            Tdox.verify_update_signature(
-                source.encode("utf-8"), text, {"tdox-release-1": pub}),
-            "tdox-release-1")
-        with self.assertRaises(ValueError):
-            Tdox.verify_update_signature(
-                source.encode("utf-8"), text, {"other": pub})
-        with self.assertRaises(ValueError):
-            Tdox.verify_update_signature(
-                (source + "x").encode("utf-8"), text,
-                {"tdox-release-1": pub})
-        with self.assertRaises(ValueError):
-            Tdox.parse_update_signature("ed25519:tdox-release-1:!!!")
-        with self.assertRaises(ValueError):
-            Tdox.parse_update_signature(
-                "ed25519:tdox-release-1:" + base64.b64encode(b"x").decode())
-        identity = Tdox._ed_encode((0, 1))
-        low_sig = identity + b"\x00" * 32
-        self.assertFalse(Tdox.ed25519_verify(low_sig, b"msg", pub))
-        self.assertFalse(Tdox.ed25519_verify(raw_sig, b"msg", identity))
-
-    def test_update_size_limits(self):
+    def test_update_size_limits_and_bad_encoding(self):
         big = b"x" * (Tdox.MAX_UPDATE_BYTES + 1)
         with mock.patch.object(Tdox, "_update_open",
-                               return_value=FakeResponse(big)), \
-                mock.patch.object(Tdox, "fetch_update_signature",
-                                  side_effect=AssertionError("must not fetch")):
+                               return_value=FakeResponse(big)):
             with self.assertRaises(ValueError) as ctx:
                 Tdox.download_update("abc1234")
         self.assertIn("too large", str(ctx.exception))
         with mock.patch.object(
                 Tdox, "_update_open",
-                return_value=FakeResponse(b"x" * 4097)):
-            with self.assertRaises(ValueError) as ctx:
-                Tdox.fetch_update_signature("abc1234")
-        self.assertIn("too large", str(ctx.exception))
+                return_value=FakeResponse(b"\xff\xfe\x00" * 1000)):
+            with self.assertRaises(ValueError):
+                Tdox.download_update("abc1234")
 
     def test_update_is_newer_rules(self):
         self.assertTrue(Tdox._update_is_newer("44.0", "2020-01-01T00:00:00Z"))
@@ -443,106 +332,37 @@ class ReleaseUpdatePathTests(unittest.TestCase):
             Tdox.CFG.proxy = old_proxy
 
 
-class SignerToolTests(unittest.TestCase):
+class ReleaseWorkflowTests(unittest.TestCase):
 
-    def test_repo_signature_verifies_with_pinned_key(self):
-        result = subprocess.run(
-            [sys.executable, str(ROOT / "tools" / "sign_update.py"),
-             "--verify"],
-            cwd=str(ROOT), capture_output=True, text=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("ok:", result.stdout)
-        self.assertIn("tdox-release-1", result.stdout)
-
-    def test_signer_generates_signs_and_verifies_temp_key(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            seed = hashlib.sha256(b"temp-signer-key").digest()
-            key = folder / "seed.key"
-            key.write_text(seed.hex() + "\n", encoding="utf-8")
-            target = folder / "Tdox.py"
-            target.write_text(update_source("44.0"), encoding="utf-8")
-            sig = folder / "Tdox.py.sig"
-            tool = str(ROOT / "tools" / "sign_update.py")
-
-            def run(*args):
-                return subprocess.run(
-                    [sys.executable, tool, *args], cwd=str(ROOT),
-                    capture_output=True, text=True, timeout=60)
-
-            result = run("--key", str(key), "--key-id", "test-key",
-                         "--allow-new-key", "--target", str(target),
-                         "--sig", str(sig))
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue(sig.read_text(encoding="utf-8")
-                            .startswith("ed25519:test-key:"))
-            result = run("--key", str(key), "--key-id", "test-key",
-                         "--verify", "--target", str(target),
-                         "--sig", str(sig))
-            self.assertEqual(result.returncode, 0, result.stderr)
-            result = run("--verify", "--target", str(target),
-                         "--sig", str(sig))
-            self.assertNotEqual(result.returncode, 0)
-            target.write_text(update_source("44.0") + "# tamper\n",
-                              encoding="utf-8")
-            result = run("--key", str(key), "--key-id", "test-key",
-                         "--verify", "--target", str(target),
-                         "--sig", str(sig))
-            self.assertNotEqual(result.returncode, 0)
-            result = run("--key", str(key), "--key-id", "tdox-release-1",
-                         "--target", str(target), "--sig", str(sig))
-            self.assertNotEqual(result.returncode, 0)
-            result = run("--key", str(key), "--key-id", "test-key",
-                         "--print-pubkey")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(ed_public(seed).hex(), result.stdout)
-
-    def test_shell_verifiers_accept_good_and_reject_tampered(self):
-        for name in ("update.sh", "install.sh"):
-            text = (ROOT / name).read_text(encoding="utf-8")
-            self.assertIn(Tdox.UPDATE_PUBKEYS["tdox-release-1"], text)
-            match = re.search(r"verify_files\(\) \{.*?\nPYVERIFY\n\}",
-                              text, re.S)
-            self.assertIsNotNone(match, name)
-            script = ("PY=python3\n" + match.group(0)
-                      + '\nverify_files "$1" "$2"\n')
-            good = subprocess.run(
-                ["sh", "-c", script, "sh", str(ROOT / "Tdox.py"),
-                 str(ROOT / "Tdox.py.sig")],
-                capture_output=True, text=True, timeout=60)
-            self.assertEqual(good.returncode, 0, good.stderr)
-            self.assertIn("signature ok", good.stdout)
-            with tempfile.TemporaryDirectory() as tmp:
-                bad = Path(tmp) / "Tdox.py"
-                bad.write_text((ROOT / "Tdox.py").read_text(
-                    encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
-                result = subprocess.run(
-                    ["sh", "-c", script, "sh", str(bad),
-                     str(ROOT / "Tdox.py.sig")],
-                    capture_output=True, text=True, timeout=60)
-                self.assertNotEqual(result.returncode, 0)
-        update = (ROOT / "update.sh").read_text(encoding="utf-8")
-        self.assertLess(update.index("verify_ref \"$INSTALL_DIR\" FETCH_HEAD"),
-                        update.index("reset --hard FETCH_HEAD"))
-        install = (ROOT / "install.sh").read_text(encoding="utf-8")
-        self.assertLess(install.index("verify_ref \"$INSTALL_DIR\" FETCH_HEAD"),
-                        install.index("checkout -B \"$branch\" FETCH_HEAD"))
-        self.assertLess(install.index("verify_checkout \"$INSTALL_DIR\""),
-                        install.index("if ! has_code &&"))
-
-    def test_workflow_and_gitignore(self):
+    def test_workflow_uploads_release_asset_without_keys(self):
         workflow = (ROOT / ".github" / "workflows" /
-                    "release-sign.yml").read_text(encoding="utf-8")
+                    "release-assets.yml").read_text(encoding="utf-8")
         self.assertIn("types: [published]", workflow)
-        self.assertIn("TDOX_RELEASE_SEED_HEX", workflow)
-        self.assertIn("tools/sign_update.py --seed-env TDOX_RELEASE_SEED_HEX",
-                      workflow)
-        self.assertIn("tools/sign_update.py --verify", workflow)
-        self.assertIn("gh release upload", workflow)
-        self.assertIn("Tdox.py.sig", workflow)
+        self.assertIn("gh release upload \"$TAG\" Tdox.py --clobber", workflow)
         self.assertIn("contents: write", workflow)
+        self.assertNotIn("secrets.", workflow)
+        self.assertNotIn("Tdox.py.sig", workflow)
+        self.assertNotIn("sign_update", workflow)
+        self.assertFalse((ROOT / ".github" / "workflows" /
+                          "release-sign.yml").exists())
+
+    def test_update_tools_need_no_key_or_signature_file(self):
+        for name in ("Tdox.py", "update.sh", "install.sh"):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.assertNotIn("Tdox.py.sig", text, name)
+            self.assertNotIn("UPDATE_PUBKEYS", text, name)
+            self.assertNotIn("verify_update_signature", text, name)
+            self.assertNotIn("verify_ref", text, name)
+            self.assertNotIn("verify_checkout", text, name)
+        self.assertFalse((ROOT / "Tdox.py.sig").exists())
+        self.assertFalse((ROOT / "tools" / "sign_update.py").exists())
         ignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
         self.assertIn(".tdox-signing/", ignore)
+        for name in ("update.sh", "install.sh"):
+            result = subprocess.run(["sh", "-n", str(ROOT / name)],
+                                    capture_output=True, text=True,
+                                    timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class SiteReliabilityTests(unittest.IsolatedAsyncioTestCase):

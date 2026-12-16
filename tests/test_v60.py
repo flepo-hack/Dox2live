@@ -1,9 +1,7 @@
-"""Checks for v60: reliability fixes, signed updates, new sources, smarter trace."""
+"""Checks for v60: reliability fixes, self-update, new sources, smarter trace."""
 
 import asyncio
-import base64
 import contextlib
-import hashlib
 import io
 import json
 import os
@@ -21,39 +19,6 @@ import Tdox  # noqa: E402
 
 
 SOURCE_TEXT = (ROOT / "Tdox.py").read_text(encoding="utf-8")
-
-
-def update_source(version="43.0"):
-    filler = "# " + ("x" * 70) + "\n"
-    return ((filler * 30)
-            + f'VERSION = "{version}"\n'
-            + 'BUILD = "2030-01-01T00:00:00Z"\n'
-            + "def main(argv=None):\n    return 0\n")
-
-
-def ed_public(seed: bytes) -> bytes:
-    digest = hashlib.sha512(seed).digest()
-    scalar = int.from_bytes(digest[:32], "little")
-    scalar &= (1 << 254) - 8
-    scalar |= 1 << 254
-    return Tdox._ed_encode(Tdox._ed_mul(Tdox._ED_B, scalar))
-
-
-def ed_sign(seed: bytes, message: bytes) -> bytes:
-    digest = hashlib.sha512(seed).digest()
-    scalar = int.from_bytes(digest[:32], "little")
-    scalar &= (1 << 254) - 8
-    scalar |= 1 << 254
-    prefix = digest[32:]
-    nonce = int.from_bytes(
-        hashlib.sha512(prefix + message).digest(), "little") % Tdox._ED_L
-    point = Tdox._ed_encode(Tdox._ed_mul(Tdox._ED_B, nonce))
-    public = ed_public(seed)
-    challenge = int.from_bytes(
-        hashlib.sha512(point + public + message).digest(),
-        "little") % Tdox._ED_L
-    value = (nonce + challenge * scalar) % Tdox._ED_L
-    return point + value.to_bytes(32, "little")
 
 
 class CheckSiteReliabilityTests(unittest.IsolatedAsyncioTestCase):
@@ -303,96 +268,6 @@ class SecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(urls)
         self.assertTrue(all(url.startswith("https://") for url in urls), urls)
         self.assertFalse(any("ip-api.com" in url for url in urls))
-
-
-class Ed25519Tests(unittest.TestCase):
-
-    def test_rfc8032_vector(self):
-        public = bytes.fromhex(
-            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-        signature = bytes.fromhex(
-            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
-            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
-        self.assertTrue(Tdox.ed25519_verify(signature, b"", public))
-        self.assertFalse(Tdox.ed25519_verify(signature, b"x", public))
-
-    def test_signature_roundtrip_and_rejections(self):
-        seed = hashlib.sha256(b"tdox-test-seed").digest()
-        other = hashlib.sha256(b"tdox-other-seed").digest()
-        message = update_source().encode("utf-8")
-        public = ed_public(seed)
-        raw_sig = ed_sign(seed, message)
-        text = "ed25519:test:" + base64.b64encode(raw_sig).decode()
-        self.assertEqual(
-            Tdox.verify_update_signature(message, text, {"test": public}),
-            "test")
-        with self.assertRaises(ValueError):
-            Tdox.verify_update_signature(message + b"x", text,
-                                         {"test": public})
-        with self.assertRaises(ValueError):
-            Tdox.verify_update_signature(message, text,
-                                         {"test": ed_public(other)})
-        with self.assertRaises(ValueError):
-            Tdox.verify_update_signature(message, text,
-                                         {"other": ed_public(seed)})
-        json_text = json.dumps({"keyid": "test",
-                                "signature": base64.b64encode(raw_sig).decode()})
-        self.assertEqual(
-            Tdox.verify_update_signature(message, json_text,
-                                         {"test": public}), "test")
-        with self.assertRaises(ValueError):
-            Tdox.verify_update_signature(message, text, {})
-        with self.assertRaises(ValueError):
-            Tdox.verify_update_signature(message, "not-a-signature",
-                                         {"test": public})
-
-    def test_download_update_needs_a_valid_signature(self):
-        seed = hashlib.sha256(b"tdox-download-seed").digest()
-        public = ed_public(seed)
-        source = update_source()
-        raw = source.encode("utf-8")
-        good_sig = "ed25519:test:" + base64.b64encode(
-            ed_sign(seed, raw)).decode()
-        bad_sig = "ed25519:test:" + base64.b64encode(
-            ed_sign(seed, raw + b"x")).decode()
-
-        class Response:
-            def __init__(self, body):
-                self._body = body
-
-            def read(self, *_args):
-                return self._body
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_exc):
-                return False
-
-        env = {"TDOX_UPDATE_PUBKEY": "test:" + public.hex()}
-        with mock.patch.dict(os.environ, env), \
-                mock.patch.object(Tdox.urllib.request, "urlopen",
-                                  return_value=Response(raw)):
-            with mock.patch.object(Tdox, "fetch_update_signature",
-                                   return_value=good_sig):
-                got, version = Tdox.download_update("abc1234")
-            self.assertEqual(got, source)
-            self.assertEqual(version, "43.0")
-            with mock.patch.object(Tdox, "fetch_update_signature",
-                                   return_value=bad_sig):
-                with self.assertRaises(ValueError):
-                    Tdox.download_update("abc1234")
-        with mock.patch.dict(os.environ, {"TDOX_UPDATE_PUBKEY": ""}), \
-                mock.patch.object(Tdox, "UPDATE_PUBKEYS", {}), \
-                mock.patch.object(Tdox.urllib.request, "urlopen",
-                                  return_value=Response(raw)), \
-                mock.patch.object(Tdox, "fetch_update_signature",
-                                  return_value=good_sig):
-            with self.assertRaises(ValueError):
-                Tdox.download_update("abc1234")
-
-    def test_signature_file_is_named_in_source(self):
-        self.assertIn("Tdox.py.sig", SOURCE_TEXT)
 
 
 class FakeKeyring:

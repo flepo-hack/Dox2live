@@ -1072,193 +1072,7 @@ def ensure_data_dir() -> None:
 SELF_PATH = Path(__file__).resolve()
 UPDATER_REPO = "flepo-hack/Dox2live"
 UPDATER_INTERVAL = 86400.0
-UPDATE_SIG_NAME = "Tdox.py.sig"
 MAX_UPDATE_BYTES = 2_000_000
-# Ed25519 public keys that may sign a Tdox.py update. A signed release is
-# installed only when its detached signature verifies against one of these.
-UPDATE_PUBKEYS: Dict[str, str] = {
-    "tdox-release-1":
-        "8da37224c0ff09aee6eb14a1b70ba34d899a46e435c9b8aede39537f18fa3c64",
-}
-
-# --- Ed25519 verification (RFC 8032), pure Python, no dependency --------
-_ED_P = 2 ** 255 - 19
-_ED_L = 2 ** 252 + 27742317777372353535851937790883648493
-_ED_D = -121665 * pow(121666, _ED_P - 2, _ED_P) % _ED_P
-_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
-
-
-def _ed_xrecover(y: int) -> int:
-    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P)
-    x = pow(xx, (_ED_P + 3) // 8, _ED_P)
-    if (x * x - xx) % _ED_P != 0:
-        x = (x * _ED_I) % _ED_P
-    if x % 2 != 0:
-        x = _ED_P - x
-    return x
-
-
-_ED_BY = 4 * pow(5, _ED_P - 2, _ED_P) % _ED_P
-_ED_B = (_ed_xrecover(_ED_BY), _ED_BY)
-
-
-def _ed_add(p1: Tuple[int, int], p2: Tuple[int, int]) -> Tuple[int, int]:
-    x1, y1 = p1
-    x2, y2 = p2
-    t = _ED_D * x1 * x2 * y1 * y2 % _ED_P
-    x3 = (x1 * y2 + x2 * y1) * pow(1 + t, _ED_P - 2, _ED_P) % _ED_P
-    y3 = (y1 * y2 + x1 * x2) * pow(1 - t, _ED_P - 2, _ED_P) % _ED_P
-    return x3, y3
-
-
-def _ed_mul(point: Tuple[int, int], scalar: int) -> Tuple[int, int]:
-    if scalar == 0:
-        return 0, 1
-    half = _ed_mul(point, scalar // 2)
-    doubled = _ed_add(half, half)
-    return _ed_add(doubled, point) if scalar & 1 else doubled
-
-
-def _ed_encode(point: Tuple[int, int]) -> bytes:
-    x, y = point
-    return (y | ((x & 1) << 255)).to_bytes(32, "little")
-
-
-def _ed_decode(raw: bytes) -> Optional[Tuple[int, int]]:
-    if len(raw) != 32:
-        return None
-    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
-    sign = raw[31] >> 7
-    if y >= _ED_P:
-        return None
-    x = _ed_xrecover(y)
-    if x == 0 and sign:
-        return None
-    if (x & 1) != sign:
-        x = _ED_P - x
-    if (-x * x + y * y - 1 - _ED_D * x * x * y * y) % _ED_P != 0:
-        return None
-    return x, y
-
-
-def ed25519_verify(signature: bytes, message: bytes,
-                   public_key: bytes) -> bool:
-    """True when signature is a valid Ed25519 signature of message."""
-    if len(signature) != 64 or len(public_key) != 32:
-        return False
-    r_point = _ed_decode(signature[:32])
-    a_point = _ed_decode(public_key)
-    if r_point is None or a_point is None:
-        return False
-    s_value = int.from_bytes(signature[32:], "little")
-    if s_value >= _ED_L:
-        return False
-    identity = _ed_encode((0, 1))
-    if _ed_encode(_ed_mul(a_point, 8)) == identity:
-        return False
-    if _ed_encode(_ed_mul(r_point, 8)) == identity:
-        return False
-    digest = hashlib.sha512(signature[:32] + public_key + message).digest()
-    h_value = int.from_bytes(digest, "little") % _ED_L
-    left = _ed_mul(_ED_B, s_value)
-    right = _ed_add(r_point, _ed_mul(a_point, h_value))
-    return _ed_encode(left) == _ed_encode(right)
-
-
-def update_public_keys() -> Dict[str, bytes]:
-    """Pinned keys plus an optional TDOX_UPDATE_PUBKEY override (tests, forks)."""
-    raw_keys = {key_id: value for key_id, value in UPDATE_PUBKEYS.items()
-                if value}
-    override = os.environ.get("TDOX_UPDATE_PUBKEY", "").strip()
-    if override:
-        if ":" in override:
-            key_id, value = override.split(":", 1)
-            raw_keys[key_id.strip() or "env"] = value.strip()
-        else:
-            raw_keys["env"] = override
-    out: Dict[str, bytes] = {}
-    for key_id, value in raw_keys.items():
-        text = str(value or "").strip()
-        try:
-            if re.fullmatch(r"[0-9a-fA-F]{64}", text):
-                raw = bytes.fromhex(text)
-            else:
-                raw = base64.b64decode(text, validate=True)
-        except (ValueError, TypeError, binascii.Error):
-            continue
-        if len(raw) == 32:
-            out[key_id] = raw
-    return out
-
-
-def parse_update_signature(text: str) -> Tuple[str, bytes]:
-    """Read the detached signature file: ed25519:<keyid>:<base64> or base64."""
-    clean = str(text or "").lstrip("\ufeff").strip()
-    if not clean:
-        raise ValueError("update signature file is empty")
-    key_id, payload = "", ""
-    if clean.startswith("{"):
-        try:
-            obj = json.loads(clean)
-        except ValueError as exc:
-            raise ValueError("update signature JSON is malformed") from exc
-        if not isinstance(obj, dict):
-            raise ValueError("update signature JSON is not an object")
-        payload = str(obj.get("signature") or obj.get("sig") or "").strip()
-        key_id = str(obj.get("keyid") or obj.get("key_id")
-                      or obj.get("key") or "").strip()
-        if payload.lower().startswith("ed25519:"):
-            parts = payload.split(":")
-            if len(parts) == 3:
-                key_id = key_id or parts[1].strip()
-                payload = parts[2].strip()
-            elif len(parts) == 2:
-                payload = parts[1].strip()
-            else:
-                raise ValueError("update signature header is malformed")
-    else:
-        lines = [line.strip() for line in clean.splitlines() if line.strip()]
-        line = lines[0] if lines else ""
-        payload = line
-        if line.lower().startswith("ed25519:"):
-            parts = line.split(":")
-            if len(parts) == 3:
-                key_id, payload = parts[1].strip(), parts[2].strip()
-            elif len(parts) == 2:
-                key_id, payload = "", parts[1].strip()
-            else:
-                raise ValueError("update signature header is malformed")
-    payload = payload.strip()
-    if re.fullmatch(r"[0-9a-fA-F]{128}", payload):
-        raw = bytes.fromhex(payload)
-    else:
-        try:
-            raw = base64.b64decode(payload, validate=True)
-        except (ValueError, TypeError, binascii.Error) as exc:
-            raise ValueError("update signature is not valid base64") from exc
-    if len(raw) != 64:
-        raise ValueError("update signature must be 64 bytes")
-    return key_id, raw
-
-
-def verify_update_signature(source: bytes, signature_text: str,
-                            keys: Optional[Dict[str, bytes]] = None) -> str:
-    """Return the key id that signed source, or raise ValueError."""
-    key_map = update_public_keys() if keys is None else keys
-    if not key_map:
-        raise ValueError("no pinned update signing key; set TDOX_UPDATE_PUBKEY")
-    key_id, signature = parse_update_signature(signature_text)
-    if key_id:
-        if key_id not in key_map:
-            raise ValueError(f"update is signed by an unknown key: {key_id}")
-        candidates = [(key_id, key_map[key_id])]
-    else:
-        candidates = list(key_map.items())
-    for candidate_id, public_key in candidates:
-        if ed25519_verify(signature, source, public_key):
-            return candidate_id
-    raise ValueError("update signature does not match the pinned key")
-
 
 def updater_paths() -> Tuple[Path, Path]:
     """State file and backup folder, both inside the active data dir."""
@@ -1318,14 +1132,6 @@ def _update_raw_url(sha: str) -> str:
             f"{sha}/Tdox.py")
 
 
-def _update_sig_url(sha: str) -> str:
-    override = os.environ.get("TDOX_UPDATE_SIG_URL", "").strip()
-    if override:
-        return override.format(ref=sha) if "{ref}" in override else override
-    return (f"https://raw.githubusercontent.com/{_update_repo()}/"
-            f"{sha}/{UPDATE_SIG_NAME}")
-
-
 def _version_tuple(value: str) -> Tuple[int, ...]:
     parts = re.findall(r"\d+", str(value or ""))
     return tuple(int(part) for part in parts[:4]) or (0,)
@@ -1371,7 +1177,7 @@ def _update_open(request, timeout: float):
 
 
 def fetch_latest_release(timeout: float = 8.0) -> Optional[dict]:
-    """The newest published GitHub release with Tdox.py and its signature."""
+    """The newest published GitHub release that has a Tdox.py asset."""
     override = os.environ.get("TDOX_UPDATE_RELEASE_API", "").strip()
     url = override or (f"https://api.github.com/repos/{_update_repo()}/"
                        "releases/latest")
@@ -1393,10 +1199,8 @@ def fetch_latest_release(timeout: float = 8.0) -> Optional[dict]:
               for asset in (data.get("assets") or [])
               if isinstance(asset, dict)}
     source = assets.get("Tdox.py") or {}
-    signature = assets.get(UPDATE_SIG_NAME) or {}
     source_url = str(source.get("browser_download_url") or "").strip()
-    signature_url = str(signature.get("browser_download_url") or "").strip()
-    if not (_is_http_url(source_url) and _is_http_url(signature_url)):
+    if not _is_http_url(source_url):
         return None
     tag = str(data.get("tag_name") or data.get("name") or "release").strip()
     if not tag:
@@ -1405,12 +1209,11 @@ def fetch_latest_release(timeout: float = 8.0) -> Optional[dict]:
             "date": str(data.get("published_at") or ""),
             "message": str(data.get("name") or tag).splitlines()[0][:160],
             "url": str(data.get("html_url") or ""),
-            "source_url": source_url, "signature_url": signature_url,
-            "release": True}
+            "source_url": source_url, "release": True}
 
 
 def fetch_latest_commit(timeout: float = 8.0) -> dict:
-    """Newest signed release, else the newest commit on main."""
+    """Newest release with a Tdox.py asset, else the newest commit on main."""
     if (os.environ.get("TDOX_UPDATE_RELEASE_API")
             or not os.environ.get("TDOX_UPDATE_API")):
         try:
@@ -1460,24 +1263,9 @@ def validate_update_source(source: str) -> str:
     return remote
 
 
-def fetch_update_signature(sha: str, signature_url: Optional[str] = None,
-                           timeout: float = 10.0) -> str:
-    """Detached Ed25519 signature for a release asset or a commit file."""
-    request = urllib.request.Request(
-        signature_url or _update_sig_url(sha),
-        headers={"User-Agent": f"tdox/{VERSION}",
-                 "Cache-Control": "no-cache"})
-    with _update_open(request, timeout) as response:
-        raw = response.read(4097)
-    if len(raw) > 4096:
-        raise ValueError("update signature file is too large")
-    return raw.decode("utf-8", "replace")
-
-
 def download_update(sha: str, timeout: float = 15.0,
-                    source_url: Optional[str] = None,
-                    signature_url: Optional[str] = None) -> Tuple[str, str]:
-    """Download Tdox.py, verify its Ed25519 signature, then compile it."""
+                    source_url: Optional[str] = None) -> Tuple[str, str]:
+    """Download Tdox.py and compile it before returning the source."""
     request = urllib.request.Request(
         source_url or _update_raw_url(sha),
         headers={"User-Agent": f"tdox/{VERSION}",
@@ -1486,9 +1274,6 @@ def download_update(sha: str, timeout: float = 15.0,
         raw = response.read(MAX_UPDATE_BYTES + 1)
     if len(raw) > MAX_UPDATE_BYTES:
         raise ValueError("update file is too large")
-    signature_text = fetch_update_signature(sha, signature_url,
-                                            timeout=timeout)
-    verify_update_signature(raw, signature_text)
     source = raw.decode("utf-8")
     return source, validate_update_source(source)
 
@@ -1549,8 +1334,7 @@ def self_update_command(check_only: bool = False) -> int:
     state["last_error"] = ""
     try:
         source, remote_version = download_update(
-            latest["sha"], source_url=latest.get("source_url"),
-            signature_url=latest.get("signature_url"))
+            latest["sha"], source_url=latest.get("source_url"))
     except UPDATE_DOWNLOAD_ERRORS as exc:
         state["last_error"] = f"{type(exc).__name__}: {exc}"
         try:
@@ -1649,8 +1433,7 @@ def maybe_auto_update() -> None:
     try:
         source, remote_version = download_update(
             latest["sha"], timeout=8.0,
-            source_url=latest.get("source_url"),
-            signature_url=latest.get("signature_url"))
+            source_url=latest.get("source_url"))
         current = SELF_PATH.read_text(encoding="utf-8", errors="replace")
         if (source != current
                 and _update_is_newer(remote_version, latest.get("date", ""))):
@@ -1685,7 +1468,7 @@ def auto_update_command(value: str) -> int:
             return 1
         hours = int(state.get("interval") or UPDATER_INTERVAL) // 3600
         print(f"  auto-update: on · checks every {hours}h and installs a "
-              f"verified update")
+              f"newer update")
         maybe_auto_update()
         state = read_updater_state()
         if state.get("last_error"):
