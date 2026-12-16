@@ -1,0 +1,37 @@
+name: sign-release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to sign and upload"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Sign Tdox.py and upload the release assets
+        env:
+          TDOX_RELEASE_SEED_HEX: ${{ secrets.TDOX_RELEASE_SEED_HEX }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$TDOX_RELEASE_SEED_HEX" ]; then
+            echo "::error::repository secret TDOX_RELEASE_SEED_HEX is missing"
+            exit 1
+          fi
+          python3 tools/sign_update.py --seed-env TDOX_RELEASE_SEED_HEX
+          python3 tools/sign_update.py --verify
+          gh release upload "$TAG" Tdox.py Tdox.py.sig --clobber

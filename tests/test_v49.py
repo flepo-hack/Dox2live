@@ -55,9 +55,19 @@ class AutoPivotTests(unittest.IsolatedAsyncioTestCase):
 
         hit = Tdox.Hit("telegram", "channel", "Ops",
                        detail="mail ops@cashnode.dev 8.8.8.8", confidence=90)
+
+        async def fake_none(*args, **kwargs):
+            return []
+
         with mock.patch.object(Tdox, "identity_pass_email",
                                side_effect=fake_email), \
-                mock.patch.object(Tdox, "ip_full", side_effect=fake_ip):
+                mock.patch.object(Tdox, "ip_full", side_effect=fake_ip), \
+                mock.patch.object(Tdox, "identity_pass",
+                                  side_effect=fake_none), \
+                mock.patch.object(Tdox, "dns_full",
+                                  side_effect=fake_none), \
+                mock.patch.object(Tdox, "security_txt",
+                                  side_effect=fake_none):
             hits = await Tdox.auto_pivot(None, [hit], Tdox.Stream())
         self.assertIn(("email", "ops@cashnode.dev"), calls)
         self.assertIn(("ip", "8.8.8.8"), calls)

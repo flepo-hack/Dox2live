@@ -102,7 +102,32 @@ checks once a day and installs only a verified newer build; `--auto-update
 off` disables it. Cases, tokens and settings stay untouched. For a fork or
 test key, set `TDOX_UPDATE_PUBKEY=keyid:hex` (or change `UPDATE_PUBKEYS`).
 
+`update.sh` and `install.sh` also verify `Tdox.py.sig` with the same pinned
+key before they reset, merge or use a checkout. A failed check leaves the
+installed files unchanged.
+
 `sh install.sh` still does a fresh install.
+
+## Release signing
+
+The release key is `tdox-release-1` (Ed25519). Its public key is pinned in
+`Tdox.py` (`UPDATE_PUBKEYS`), `tools/sign_update.py` and both shell scripts.
+The private seed is never committed: keep it in `.tdox-signing/release.key`
+(mode `600`, gitignored) with a backup outside the repository, and add the
+same 32-byte hex seed as the GitHub Actions secret
+`TDOX_RELEASE_SEED_HEX`.
+
+```sh
+python3 tools/sign_update.py                 # sign Tdox.py -> Tdox.py.sig
+python3 tools/sign_update.py --verify        # verify with the pinned key
+python3 tools/sign_update.py --print-pubkey  # check the local seed
+```
+
+When a GitHub release is published, `.github/workflows/release-sign.yml`
+signs `Tdox.py` from the release tag, verifies the signature and uploads
+`Tdox.py` and `Tdox.py.sig` as release assets. The workflow can also be run
+manually with a tag. If the secret is missing, the workflow fails instead of
+publishing an unsigned build.
 
 ## Menu
 
@@ -982,7 +1007,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-499 tests cover source paths, tiers, similar-handle scoring, stricter
+541 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1002,5 +1027,6 @@ email local-part pivot, the phone leak lookup, the wallet counterparts, the
 automatic pivot rounds, the Telegram bio row, the Telegram account types
 and name hint, the exact-text Telegram channel search, the next-step
 hints, the new CodeWars/Gitea/Mixcloud/Liberapay parsers, HTTPS-only IP
-geo, signed updates, keyring token storage, single-count progress, and
-both shell scripts.
+geo, signed updates, keyring token storage, single-count progress, the
+full release update path with a local HTTP server, the signer tool, the
+inline shell signature checks, and both shell scripts.

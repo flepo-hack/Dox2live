@@ -215,13 +215,19 @@ class DiscordTests(unittest.TestCase):
 
     def test_unverified_and_default_avatar(self):
         flags = Tdox.discord_risk_flags(
-            {}, [{"verified": False}],
+            {"username": "alice", "avatar": "", "global_name": ""},
+            [{"verified": False}],
             datetime.now(timezone.utc) - timedelta(days=400))
         names = {flag[0]: flag[1] for flag in flags}
         self.assertIn("default-avatar", names)
         self.assertIn("unverified-links", names)
         self.assertIn("no-display-name", names)
         self.assertNotIn("new-account", names)
+        # An unknown profile ({}) must not invent avatar or display-name flags.
+        empty = Tdox.discord_risk_flags(
+            {}, [{"verified": False}],
+            datetime.now(timezone.utc) - timedelta(days=400))
+        self.assertEqual([flag[0] for flag in empty], ["unverified-links"])
 
     def test_risk_pass_skips_leaks_for_bots(self):
         async def run():

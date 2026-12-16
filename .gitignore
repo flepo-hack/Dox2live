@@ -6,3 +6,6 @@ out/
 *.db
 *.db-wal
 *.db-shm
+
+# local release signing key - never commit
+.tdox-signing/
