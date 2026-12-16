@@ -1504,7 +1504,7 @@ EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,24}")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 PHONE_RE = re.compile(r"^\+?[0-9][0-9\s().-]{5,20}$")
 BTC_RE = re.compile(
-    r"^(?:bc1[02-9ac-hj-np-z]{11,71}|[13][1-9A-HJ-NP-Za-km-z]{25,34})$", re.I)
+    r"^(?:(?i:bc1[02-9ac-hj-np-z]{11,71})|[13][1-9A-HJ-NP-Za-km-z]{25,34})$")
 ETH_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 URL_RE = re.compile(r"^https?://[^\s]{4,2040}$", re.I)
 PHONE_TYPES = {
@@ -1532,7 +1532,8 @@ DISCORD_INVITE_RE = re.compile(
     r"discord(?:app)?\.(?:gg|com/invite)/([a-zA-Z0-9-]{2,32})", re.I)
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,62})$")
 DOMAIN_RE = re.compile(
-    r"^(?=.{1,253}$)(?!-)(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}$")
+    r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z]{2,63}$")
 FILE_TLDS = {
     "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "avif",
     "css", "js", "json", "map", "woff", "woff2", "ttf", "eot", "mp4",
@@ -1661,8 +1662,14 @@ def _atomic_write_text(path: Path, text: str) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def _expand_url(tpl: str, url_main: str, username: str) -> str:
@@ -1826,6 +1833,7 @@ def normalize_phone(value: str, region: Optional[str] = None) -> dict:
         code = core[:size]
         if code in DIAL_CODES:
             info["country"] = DIAL_CODES[code]
+            info["region"] = info["country"].split("/")[0]
             break
     info["note"] = ("install phonenumbers for carrier, line type and "
                     "timezone data")
@@ -1983,8 +1991,7 @@ class _SignalParser(HTMLParser):
     def handle_startendtag(self, tag: str,
                            attrs: List[Tuple[str, Optional[str]]]) -> None:
         self.handle_starttag(tag, attrs)
-        if tag.lower() in self._SKIP:
-            self._skip_depth = max(0, self._skip_depth - 1)
+        self.handle_endtag(tag)
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
@@ -2235,11 +2242,11 @@ def verify_profile_signals(body: str, username: str, target_url: str,
     if wall:
         return False, "bot-wall", 0, signals
 
-    identity = " ".join((
+    identity = " ".join(part for part in (
         signals.title, signals.h1,
         signals.meta.get("og:title", ""),
         signals.meta.get("twitter:title", ""),
-    ))
+    ) if part).strip()
     identity_low = identity.lower()
 
     if _contains_any(identity_low, SOFT_404_TITLE):
@@ -4145,11 +4152,12 @@ async def username_grid(session, username: str, sem, stream,
         elif isinstance(result, BaseException):
             if isinstance(result, asyncio.CancelledError):
                 raise result
-            stream.reject_reasons["internal-error"] = \
-                stream.reject_reasons.get("internal-error", 0) + 1
             name = str(site.get("name") or "")
-            if name and name not in stream.site_results:
-                stream.site_done(name, "internal-error")
+            if name:
+                await stream.site_done(name, "internal-error")
+            else:
+                stream.reject_reasons["internal-error"] = \
+                    stream.reject_reasons.get("internal-error", 0) + 1
     return hits
 
 
@@ -5849,9 +5857,13 @@ async def github_budget(session, headers, limiter=None) -> int:
                             headers=headers, limiter=limiter, timeout=10)
     remaining = 60
     if isinstance(data, dict):
-        core = (data.get("resources") or {}).get("core") or {}
+        resources = data.get("resources")
+        core = resources.get("core") if isinstance(resources, dict) else None
+        if not isinstance(core, dict):
+            core = {}
+        raw = core.get("remaining")
         try:
-            remaining = int(core.get("remaining") or 60)
+            remaining = 60 if raw is None else int(raw)
         except (TypeError, ValueError):
             remaining = 60
     _GITHUB_BUDGET["remaining"] = remaining
@@ -5948,8 +5960,10 @@ async def reddit_full(session, username, stream, limiter=None):
         limiter=limiter)
     if not isinstance(data, dict):
         return []
-    d = data.get("data") or {}
-    if not d.get("name"):
+    d = data.get("data")
+    if not isinstance(d, dict) or not d.get("name"):
+        return []
+    if str(d.get("name")).strip().lower() != str(username).strip().lower():
         return []
     parts = [f"karma={d.get('total_karma')}"]
     if d.get("link_karma") is not None:
@@ -5989,9 +6003,19 @@ async def mastodon_webfinger(session, username, stream):
                 timeout=FAST) as r:
                 if r.status == 200:
                     d = await r.json()
-                    purl = next((l.get("href") for l in d.get("links", [])
-                                 if l.get("rel") == "http://webfinger.net/rel/profile-page"),
-                                f"https://{inst}/@{username}")
+                    if not isinstance(d, dict):
+                        return
+                    links = d.get("links")
+                    if links is not None and not isinstance(links, list):
+                        return
+                    href = ""
+                    for item in links or []:
+                        if not isinstance(item, dict):
+                            return
+                        if item.get("rel") == "http://webfinger.net/rel/profile-page":
+                            href = str(item.get("href") or "")
+                            break
+                    purl = href or f"https://{inst}/@{username}"
                     h = Hit("mastodon", "profile:social",
                             f"@{username}@{inst}",
                             detail=f"instance={inst}",
@@ -6319,7 +6343,8 @@ async def gitlab_full(session, username: str, stream: Stream,
     if not isinstance(data, list) or not data:
         return []
     user = next((item for item in data
-                 if str(item.get("username", "")).lower() == username.lower()),
+                 if isinstance(item, dict)
+                 and str(item.get("username", "")).lower() == username.lower()),
                 None)
     if not user:
         return []
@@ -6414,6 +6439,8 @@ async def hackernews_full(session, username, stream, limiter=None):
         limiter=limiter)
     if not isinstance(data, dict) or not data.get("username"):
         return []
+    if str(data.get("username")).strip().lower() != str(username).strip().lower():
+        return []
     about = data.get("about") or ""
     parts = [f"karma={data.get('karma', 0)}"]
     if data.get("created_at"):
@@ -6439,8 +6466,12 @@ async def stackexchange_full(session, username, stream, limiter=None):
         limiter=limiter)
     if not isinstance(data, dict):
         return []
-    user = next((item for item in data.get("items") or []
-                 if str(item.get("display_name", "")).lower() == username.lower()),
+    items = data.get("items")
+    if not isinstance(items, list):
+        return []
+    user = next((item for item in items
+                 if isinstance(item, dict)
+                 and str(item.get("display_name", "")).lower() == username.lower()),
                 None)
     if not user:
         return []
@@ -6481,6 +6512,8 @@ async def lichess_full(session, username, stream, limiter=None):
         limiter=limiter)
     if not isinstance(data, dict) or not data.get("username"):
         return []
+    if str(data.get("username")).strip().lower() != str(username).strip().lower():
+        return []
     profile = data.get("profile") or {}
     parts = []
     if data.get("title"):
@@ -6509,6 +6542,8 @@ async def chesscom_full(session, username, stream, limiter=None):
         session, f"https://api.chess.com/pub/player/{quote(username.lower(), safe='')}",
         limiter=limiter)
     if not isinstance(data, dict) or not data.get("username"):
+        return []
+    if str(data.get("username")).strip().lower() != str(username).strip().lower():
         return []
     parts = []
     for label, key in (("name", "name"), ("followers", "followers"),
@@ -6629,6 +6664,8 @@ async def devto_full(session, username: str, stream: Stream,
     info = parse_devto(data)
     if not info:
         return []
+    if info["username"].strip().lower() != str(username).strip().lower():
+        return []
     extra = {"name": info["name"] or None, "bio": info["bio"],
              "location": info["location"] or None,
              "website": info["website"] or None,
@@ -6682,6 +6719,8 @@ async def codeforces_full(session, username: str, stream: Stream,
     info = parse_codeforces(data)
     if not info:
         return []
+    if info["username"].strip().lower() != str(username).strip().lower():
+        return []
     extra = {"name": info["name"] or None,
              "location": info["location"] or None,
              "organization": info["organization"] or None,
@@ -6707,7 +6746,8 @@ def parse_leetcode(data: Any) -> dict:
     """LeetCode GraphQL profile: real name, country, company, school, links."""
     if not isinstance(data, dict):
         return {}
-    user = (data.get("data") or {}).get("matchedUser")
+    body = data.get("data")
+    user = body.get("matchedUser") if isinstance(body, dict) else None
     if not isinstance(user, dict) or not user.get("username"):
         return {}
     profile = user.get("profile") if isinstance(user.get("profile"), dict) else {}
@@ -6735,6 +6775,8 @@ async def leetcode_full(session, username, stream, limiter=None):
     info = parse_leetcode(data)
     if not info:
         return []
+    if info["username"].strip().lower() != str(username).strip().lower():
+        return []
     parts = [f"{label}={value[:60]}" for label, value in
              (("name", info["name"]), ("country", info["location"]),
               ("company", info["organization"]), ("school", info["school"]))
@@ -6760,7 +6802,8 @@ def parse_huggingface(data: Any) -> dict:
     """Hugging Face user overview: full name, orgs and model counts."""
     if not isinstance(data, dict) or not data.get("user"):
         return {}
-    orgs = [str(row.get("name")) for row in data.get("orgs") or []
+    raw_orgs = data.get("orgs")
+    orgs = [str(row.get("name")) for row in (raw_orgs if isinstance(raw_orgs, list) else [])
             if isinstance(row, dict) and row.get("name")]
     return {
         "username": str(data.get("user") or ""),
@@ -6824,6 +6867,8 @@ async def huggingface_full(session, username, stream, limiter=None):
     info = parse_huggingface(data)
     if not info:
         return []
+    if info["username"].strip().lower() != str(username).strip().lower():
+        return []
     socials = parse_hf_socials(await _json_page(
         session,
         f"https://huggingface.co/api/users/{quote(username, safe='')}/socials",
@@ -6878,6 +6923,8 @@ async def crates_full(session, username: str, stream: Stream,
     info = parse_crates(data)
     if not info:
         return []
+    if info["username"].strip().lower() != str(username).strip().lower():
+        return []
     info["github"] = info["website"]
     extra = {"name": info["name"] or None,
              "website": info["website"] or None,
@@ -6901,7 +6948,8 @@ def parse_twitch(data: Any) -> dict:
     """Twitch public GQL user: display name, bio, followers, join date."""
     if not isinstance(data, dict):
         return {}
-    user = (data.get("data") or {}).get("user")
+    body = data.get("data")
+    user = body.get("user") if isinstance(body, dict) else None
     if not isinstance(user, dict):
         return {}
     login = str(user.get("login") or "").strip()
@@ -6928,6 +6976,8 @@ async def twitch_full(session, username, stream, limiter=None):
         limiter=limiter, timeout=15)
     info = parse_twitch(data)
     if not info:
+        return []
+    if info["username"].strip().lower() != str(username).strip().lower():
         return []
     parts = []
     if info["followers"]:
@@ -7299,7 +7349,8 @@ def parse_dns(data: dict) -> Dict[str, List[str]]:
             rtype = int(answer.get("type", 0))
         except (TypeError, ValueError):
             continue
-        value = str(answer.get("data", "")).strip()
+        raw_data = answer.get("data")
+        value = "" if raw_data is None else str(raw_data).strip()
         if not value:
             continue
         key = names.get(rtype, str(rtype))
@@ -7490,7 +7541,10 @@ def parse_rdap(data: dict) -> dict:
                 if isinstance(item, list) and len(item) >= 4 and item[0] == "fn":
                     out["registrar"] = str(item[3])
                     break
-    out["status"] = [str(s) for s in data.get("status") or []]
+    status = data.get("status")
+    if isinstance(status, str):
+        status = [status]
+    out["status"] = [str(s) for s in status or [] if s is not None]
     for nameserver in data.get("nameservers") or []:
         if isinstance(nameserver, dict) and nameserver.get("ldhName"):
             out["nameservers"].append(str(nameserver["ldhName"]).lower())
@@ -7509,7 +7563,7 @@ def _rdap_vcard(entity: dict) -> Tuple[str, List[str]]:
         if not isinstance(item, list) or len(item) < 4:
             continue
         key = str(item[0]).lower()
-        value = str(item[3]).strip()
+        value = "" if item[3] is None else str(item[3]).strip()
         if key == "fn" and value:
             name = value
         elif key == "email" and "@" in value:
@@ -7527,7 +7581,11 @@ def _rdap_entity_rows(entities: Any,
     for entity in entities if isinstance(entities, list) else []:
         if not isinstance(entity, dict):
             continue
-        roles = [str(role).lower() for role in entity.get("roles") or parent]
+        raw_roles = entity.get("roles")
+        if isinstance(raw_roles, str):
+            raw_roles = [raw_roles]
+        roles = [str(role).lower() for role in (raw_roles or parent)
+                 if role is not None and str(role).strip()]
         if not roles:
             roles = list(parent)
         name, emails = _rdap_vcard(entity)
@@ -11329,6 +11387,8 @@ async def dockerhub_full(session, username, stream, limiter=None):
         limiter=limiter)
     if not isinstance(data, dict) or not data.get("username"):
         return []
+    if str(data.get("username")).strip().lower() != str(username).strip().lower():
+        return []
     parts = []
     for label, key in (("name", "full_name"), ("company", "company"),
                        ("location", "location"), ("joined", "date_joined")):
@@ -12620,7 +12680,9 @@ def extract_phones(text: str) -> List[str]:
     out: List[str] = []
     for match in PHONE_EXTRACT_RE.finditer(str(text or "")):
         raw = match.group(1).strip()
-        # An address is not a number, even when it is written with dots.
+        # Do not glue an IP address or a decimal onto the next number.
+        if IPV4_RE.search(raw):
+            continue
         if re.fullmatch(r"\d+\.\d{4,}", raw.replace(" ", "")):
             continue
         if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", raw):
@@ -14608,6 +14670,11 @@ def pin_hit(case: Case, idx: int) -> None:
             case.pins.append(idx)
 
 
+def _change_text(value: Any) -> str:
+    """Show a real zero; only missing values become a dash."""
+    return "-" if value is None or value == "" else str(value)
+
+
 def report(case: Case, stream: Optional[Stream]) -> None:
     print(f"\n{c('36', '═' * 66)}")
     print(f"  {c('1;36', 'REPORT')} — {case.target}")
@@ -14671,8 +14738,8 @@ def report(case: Case, stream: Optional[Stream]) -> None:
     if stream and stream.changes:
         print(f"  {c('36', 'CHANGED FIELDS')}")
         for change in stream.changes[:12]:
-            before = _clip(change.get("before") or "-", 38)
-            after = _clip(change.get("after") or "-", 38)
+            before = _clip(_change_text(change.get("before")), 38)
+            after = _clip(_change_text(change.get("after")), 38)
             print(f"    ~ [{change['source']}] {change['field']}: "
                   f"{before} -> {after}")
         print()
@@ -14752,6 +14819,14 @@ def export_case(case: Case, path: Optional[Path] = None,
     return path
 
 
+def _csv_cell(value: Any) -> Any:
+    """Stop spreadsheet formula injection in a text cell."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@",
+                                                     "\t", "\r")):
+        return "'" + value
+    return value
+
+
 def export_csv(hits: Iterable[Hit], path: Optional[Path] = None,
                target: str = "") -> Path:
     if path is None:
@@ -14765,8 +14840,9 @@ def export_csv(hits: Iterable[Hit], path: Optional[Path] = None,
         writer.writerow(["target", "source", "kind", "title", "detail", "url",
                          "confidence"])
         for hit in sort_hits(hits):
-            writer.writerow([target, hit.source, hit.kind, hit.title,
-                             hit.detail, hit.url, hit.confidence])
+            writer.writerow([_csv_cell(value) for value in (
+                target, hit.source, hit.kind, hit.title,
+                hit.detail, hit.url, hit.confidence)])
     os.replace(tmp, path)
     return path
 
@@ -14953,8 +15029,8 @@ def export_html(case: Case, stream: Optional[Stream] = None,
             for hit in stream.diff_gone)
         changed = "".join(
             f"<li>~ {esc(change['source'])} · {esc(change['field'])}: "
-            f"{esc(str(change.get('before') or '-'))} → "
-            f"{esc(str(change.get('after') or '-'))}</li>"
+            f"{esc(_change_text(change.get('before')))} → "
+            f"{esc(_change_text(change.get('after')))}</li>"
             for change in stream.changes)
         diff = (f"<h2>Changes since last run</h2>"
                 f"<ul>{added}{gone}{changed}</ul>")
@@ -15153,9 +15229,9 @@ def export_batch_csv(cases, path: Path) -> Path:
                          "confidence"])
         for case, _stream in cases:
             for hit in case.hits:
-                writer.writerow([case.target, hit.source, hit.kind,
-                                 hit.title, hit.detail, hit.url,
-                                 hit.confidence])
+                writer.writerow([_csv_cell(value) for value in (
+                    case.target, hit.source, hit.kind,
+                    hit.title, hit.detail, hit.url, hit.confidence)])
     os.replace(tmp, path)
     return path
 
@@ -15176,8 +15252,8 @@ def build_alert(case: Case, stream: Stream) -> dict:
         lines.append(f"- {hit.source}: {hit.title}")
     for change in stream.changes[:10]:
         lines.append(f"~ {change['source']}.{change['field']}: "
-                     f"{change.get('before') or '-'} -> "
-                     f"{change.get('after') or '-'}")
+                     f"{_change_text(change.get('before'))} -> "
+                     f"{_change_text(change.get('after'))}")
     text = "\n".join(lines)
     return {
         "content": text,
@@ -15194,6 +15270,10 @@ def build_alert(case: Case, stream: Stream) -> dict:
 
 
 def send_webhook(url: str, payload: dict, timeout: float = 10.0) -> bool:
+    if not _is_http_url(url):
+        sys.stderr.write("  webhook failed: ValueError: "
+                         "url must be http or https\n")
+        return False
     data = json.dumps(payload, default=str).encode("utf-8")
     request = urllib.request.Request(
         url, data=data, method="POST",
@@ -16122,8 +16202,9 @@ def _export_single(case, stream) -> None:
             writer.writerow(["target", "source", "kind", "title", "detail",
                              "url", "confidence"])
             for hit in case.hits:
-                writer.writerow([case.target, hit.source, hit.kind, hit.title,
-                                 hit.detail, hit.url, hit.confidence])
+                writer.writerow([_csv_cell(value) for value in (
+                    case.target, hit.source, hit.kind, hit.title,
+                    hit.detail, hit.url, hit.confidence)])
         else:
             path = export_csv(case.hits, Path(CFG.csv_out).expanduser(),
                               case.target)
@@ -16157,9 +16238,9 @@ def _export_batch(cases) -> None:
                              "url", "confidence"])
             for case, _stream in cases:
                 for hit in case.hits:
-                    writer.writerow([case.target, hit.source, hit.kind,
-                                     hit.title, hit.detail, hit.url,
-                                     hit.confidence])
+                    writer.writerow([_csv_cell(value) for value in (
+                        case.target, hit.source, hit.kind,
+                        hit.title, hit.detail, hit.url, hit.confidence)])
         else:
             path = export_batch_csv(cases, Path(CFG.csv_out))
             print(f"csv written: {path}", file=sys.stderr)

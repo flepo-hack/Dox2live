@@ -993,7 +993,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-576 tests cover source paths, tiers, similar-handle scoring, stricter
+798 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1017,3 +1017,7 @@ geo, self-update, keyring token storage, single-count progress, the full
 release update path with a local HTTP server, and both shell scripts.
 They also cover keyless release metadata checks, redirects, atomic
 replacement, auto-update error handling and a real git-backed update.sh run.
+The v63-v66 suite widens this to config and token handling, target
+validation, HTML/JSON/RDAP/DNS parsers, the HTTP layer, source lookups
+with wrong-user rejection, reports and exports, CSV injection guards,
+webhook URL checks, the database, the tool registry and CLI dispatch.
