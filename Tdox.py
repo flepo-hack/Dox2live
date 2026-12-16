@@ -1237,9 +1237,10 @@ def fetch_latest_commit(timeout: float = 8.0) -> dict:
     commit = data.get("commit") if isinstance(data.get("commit"), dict) else {}
     committer = commit.get("committer") if isinstance(
         commit.get("committer"), dict) else {}
+    lines = str(commit.get("message") or "").splitlines()
     return {"sha": sha,
             "date": str(committer.get("date") or ""),
-            "message": str(commit.get("message") or "").splitlines()[0][:160],
+            "message": lines[0][:160] if lines else "",
             "url": str(data.get("html_url") or ""),
             "release": False}
 
