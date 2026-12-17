@@ -527,10 +527,32 @@ Eleven read-only modules, all without an API key or an account:
   senders. These are server addresses, not the person's home address.
 - **Link-hub hop.** A bio link to guns.lol, Linktree, Beacons, solo.to,
   AllMyLinks, bio.link, Carrd, about.me or a similar hub is read for its
-  display name, bio, place, emails and social handles. A bare
+  display name, bio, place, emails and social handles. The social links on
+  the hub page are checked too: Instagram, Telegram, YouTube, TikTok,
+  Twitch, GitHub, Discord, Snapchat, Facebook, Bluesky, Spotify and the
+  other platform links (short names or full URLs) run their own lookup
+  module, and the rest become `hub-link` observations. A bare
   `guns.lol/name` in a bio is followed too. A Discord `domain` connection
   or an unknown connection with a domain is read the same way instead of
   being dropped.
+- **Discord trust and candidate comparison.** A Discord profile is the
+  target. A verified connection and its lookup results are `linked`. An
+  unverified connection, and results of searching the Discord name on
+  other sites, are `handle` leads with `weak_link=True`: they appear on
+  the card but cannot raise a name, email, phone, wallet, IP, domain or
+  account id to a stronger tier. Automatic pivots skip contact and id
+  values from leads, follow only names and bio links from them, and mark
+  those children `weak_chain` with "same handle, not proof". Results from
+  a verified connection still pivot fully. Related people (Steam
+  commenters, friends, group members) are never pivoted.
+- **Candidate cards.** Every candidate account is compared with the
+  certain facts from the target and verified connections. The dossier,
+  Markdown and HTML export show one of three verdicts: `different
+  account` (for example a different Steam or Roblox id), `possible
+  match` (shared avatar, email, linked profile, display name, location,
+  similar bio or the same Steam/Roblox account) or `same handle only`.
+  This keeps a same-handle stranger visible without presenting their
+  data as the target's.
 - **Verified fixes.** The User-Agent is a complete Chrome string, a
   username may start with `_`, the two phone regexes have separate jobs,
   `fosstodon.org` is spelled right, and profile verification accepts a
@@ -699,8 +721,10 @@ The card reads these fields from the sources that publish them:
   collected and re-checked.
 - **Bio hubs**: guns.lol, Linktree, Beacons, solo.to, AllMyLinks, bio.link,
   Carrd and about.me pages linked from a bio or a Discord domain connection
-  are read for display name, bio, place, emails and social handles. A bare
-  `guns.lol/name` in a bio is followed too.
+  are read for display name, bio, place, emails and social handles. Links
+  on the hub (Instagram, Telegram, TikTok, Twitch, YouTube, GitHub, Steam,
+  Discord, Facebook, Bluesky and others) are checked with their own
+  modules. A bare `guns.lol/name` in a bio is followed too.
 - **IP consensus**: five geo providers vote on city and country. A city
   needs two matching providers; a split vote keeps the country and lists
   the cities. The card shows the vote, the other places and proxy/hosting
@@ -995,7 +1019,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-977 tests cover source paths, tiers, similar-handle scoring, stricter
+1010 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1030,4 +1054,7 @@ investigations, batch, monitor, case browsing and settings. v69 covers
 Spotify parsing, tokens, cache and lookup, plus Discord profile, public,
 connection, risk and username-search paths. v70 covers Steam, HTTP
 headers, Hacker News mentions, Duolingo, Codewars, Hugging Face socials
-and avatar correlation.
+and avatar correlation. v71 covers hub social-link aliases and lookups,
+Discord profile/connection scope tags, weak-lead pivot blocking, weak
+chain labels and the candidate comparison verdicts in the dossier,
+Markdown and HTML exports.

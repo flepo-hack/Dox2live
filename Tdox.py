@@ -20,6 +20,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import contextvars
 import csv
 import difflib
 import hashlib
@@ -5460,8 +5461,7 @@ async def _lookup_connection(session, ctype, name, cid, stream):
                 for hit in linked:
                     if not hit.via:
                         hit.via = f"discord connection {ctype}: {name}"
-                    if not hit.scope:
-                        hit.scope = "linked"
+                    hit.scope = "linked"
                 hits.extend(linked)
     return hits
 
@@ -5550,6 +5550,27 @@ def discord_handles(hits: Iterable[Hit]) -> List[str]:
     return out[:4]
 
 
+def _tag_connection_results(hits, ctype, name, verified: bool) -> List[Hit]:
+    """A verified Discord connection is a linked record; others are leads."""
+    out: List[Hit] = []
+    label = f"discord connection {ctype}: {name}"
+    for hit in hits if isinstance(hits, list) else []:
+        if not isinstance(hit, Hit):
+            continue
+        if not hit.via:
+            hit.via = label
+        if verified:
+            if not hit.scope:
+                hit.scope = "linked"
+        else:
+            if hit.scope != "target":
+                hit.scope = "handle"
+            hit.extra = dict(hit.extra or {})
+            hit.extra["weak_link"] = True
+        out.append(hit)
+    return out
+
+
 async def discord_profile_full(session, user_id, stream,
                                state: Optional[dict] = None):
     token = discord_token()
@@ -5616,7 +5637,7 @@ async def discord_profile_full(session, user_id, stream,
               detail="  ".join(part for part in parts if part)
               or "discord profile",
               url=f"https://discord.com/users/{user_id}",
-              confidence=95,
+              confidence=95, scope="target",
               extra={"id": user_id, "username": uname,
                      "usernames": [uname] if USERNAME_RE.fullmatch(uname)
                      else [], "global_name": gname, "bio": bio,
@@ -5646,20 +5667,25 @@ async def discord_profile_full(session, user_id, stream,
         hit2 = Hit("discord-connection", "connection", f"{ctype}: {name}",
                    detail=f"verified={verified}  id={conn.get('id', '?')}",
                    url=link, confidence=95 if verified else 85,
+                   scope="linked" if verified else "handle",
                    extra={"type": ctype, "name": name,
                           "id": conn.get("id"), "verified": verified,
+                          "weak_link": not verified,
                           "links": [link] if link else []})
         await stream.emit(hit2)
         hits.append(hit2)
 
     for conn in connections:
         try:
-            hits.extend(await _lookup_connection(
+            found = await _lookup_connection(
                 session, conn.get("type"), conn.get("name"),
-                conn.get("id"), stream))
+                conn.get("id"), stream)
         except Exception as exc:
             debug_log("discord connection", exc)
             continue
+        hits.extend(_tag_connection_results(
+            found, conn.get("type"), conn.get("name"),
+            _as_bool(conn.get("verified", False))))
 
     seen = set()
     out = []
@@ -5786,7 +5812,7 @@ async def discord_public_lookup(session, user_id, stream) -> Tuple[dict, List[Hi
     ) if part) or "public discord user"
     hit = Hit("discord-lookup", "discord", user.get("username", user_id),
               detail=detail, url=f"https://discord.com/users/{user_id}",
-              confidence=90,
+              confidence=90, scope="target",
               extra={"id": user_id, "username": user.get("username"),
                      "usernames": ([str(user.get("username"))]
                                    if USERNAME_RE.fullmatch(
@@ -5842,8 +5868,10 @@ async def discord_public_connections(session, user_id,
         hit = Hit("discord-connection", "connection", f"{ctype}: {name}",
                   detail=f"verified={verified}  id={row.get('id', '?')}",
                   url=link, confidence=95 if verified else 85,
+                  scope="linked" if verified else "handle",
                   extra={"type": ctype, "name": name,
                          "id": row.get("id"), "verified": verified,
+                         "weak_link": not verified,
                          "links": [link] if link else []})
         await stream.emit(hit)
         out.append(hit)
@@ -5951,12 +5979,15 @@ async def discord_id_full(session, user_id, stream):
             if not isinstance(conn, dict):
                 continue
             try:
-                hits.extend(await _lookup_connection(
+                found = await _lookup_connection(
                     session, conn.get("type"), conn.get("name"),
-                    conn.get("id"), stream))
+                    conn.get("id"), stream)
             except Exception as exc:
                 debug_log("discord connection", exc)
                 continue
+            hits.extend(_tag_connection_results(
+                found, conn.get("type"), conn.get("name"),
+                _as_bool(conn.get("verified"))))
     hits.extend(await discord_risk_pass(
         session, user_id, user, connections, created, stream))
 
@@ -9382,6 +9413,17 @@ def _pivot_seen_key(kind: str, value: Any) -> str:
     return str(value or "").strip().lower()
 
 
+def _hit_is_lead(hit: Hit) -> bool:
+    """True when a hit is only a same-handle lead, not a confirmed record."""
+    extra = hit.extra if isinstance(hit.extra, dict) else {}
+    if hit.scope == "handle":
+        return True
+    if extra.get("attribution") == "weak" or extra.get("same_handle") \
+            or extra.get("weak_link"):
+        return True
+    return hit.source in ("discord-pivot", "email-pivot", "auto-pivot")
+
+
 def _pivot_buckets(hits: Iterable[Hit]) -> dict:
     """Emails, names, IPs, domains and bio links that hits already published."""
     buckets: Dict[str, List[str]] = {"email": [], "name": [], "ip": [],
@@ -9389,6 +9431,9 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
                                      "url": [], "phone": [], "wallet": [],
                                      "discord_id": []}
     for hit in hits:
+        # Commenters, friends and group members are other people.
+        if hit.source in TRACE_RELATED_SOURCES:
+            continue
         extra = hit.extra or {}
         text = " ".join((hit.detail or "", hit.title or "",
                          str(extra.get("bio") or "")))
@@ -9474,6 +9519,9 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
             discord = _discord_from_url(url)
             if discord and discord not in buckets["discord_id"]:
                 buckets["discord_id"].append(discord)
+            handle = _handle_from_url(url)
+            if handle and handle not in buckets["name"]:
+                buckets["name"].append(handle)
             host = _platform_base_host(urlparse(url).hostname or "")
             if _is_bio_host(host):
                 # A bio hub is read as a page, not as a domain to scan.
@@ -9489,6 +9537,22 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
     return buckets
 
 
+def _pivot_weak_values(hits: Iterable[Hit]) -> Dict[str, set]:
+    """Pivot values whose only source is a same-handle lead hit."""
+    weak: Dict[str, set] = {}
+    strong: Dict[str, set] = {}
+    for hit in hits:
+        if not isinstance(hit, Hit):
+            continue
+        target = weak if _hit_is_lead(hit) else strong
+        for kind, values in _pivot_buckets([hit]).items():
+            for value in values:
+                target.setdefault(kind, set()).add(
+                    _pivot_seen_key(kind, value))
+    return {kind: keys - strong.get(kind, set())
+            for kind, keys in weak.items()}
+
+
 async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
                      target="", target_type=""):
     """Search every clue the scan already found. Two rounds, bounded.
@@ -9502,26 +9566,40 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
     if crawl:
         links: List[str] = []
         seen_links = set()
+        link_weak: Dict[str, bool] = {}
         for hit in hits:
+            parent_weak = _hit_is_lead(hit)
             for link in _identity_links(hit):
                 key = _pivot_seen_key("url", link)
                 if key in seen_links or not _bio_follow_allowed(link):
                     continue
                 seen_links.add(key)
                 links.append(link)
+                link_weak[key] = parent_weak
+        child_scope = "handle" if target_type == "username" else "linked"
         for link in links[:max(0, int(crawl))]:
+            key = _pivot_seen_key("url", link)
+            weak_link = link_weak.get(key, False)
             stream.phase = "pivot:link"
             stream.note("⟳ pivot link=" + _clip(link, 70), "33")
-            crawled_links.append(_pivot_seen_key("url", link))
+            crawled_links.append(key)
             new_hits = await bio_link_lookup(session, link, stream, limiter)
             for hit in new_hits:
                 hit.extra.setdefault("pivot", True)
                 if not hit.via:
                     hit.via = (f"{target_type or detect_target_type(target)} "
                                f"{target} → bio link" if target else "bio link")
-                if not hit.scope:
-                    hit.scope = ("handle" if target_type == "username"
-                                 else "linked")
+                if weak_link:
+                    if hit.scope != "target":
+                        hit.scope = "handle"
+                    hit.extra["weak_chain"] = True
+                elif hit.extra.get("weak_link"):
+                    if hit.scope != "target":
+                        hit.scope = child_scope
+                    if child_scope == "handle":
+                        hit.extra["weak_chain"] = True
+                elif not hit.scope:
+                    hit.scope = child_scope
             pivot_hits.extend(new_hits)
 
     target_low = str(target or "").strip().lower()
@@ -9587,6 +9665,17 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             seen_id = str(done.extra.get(key) or "").strip().lower()
             if seen_id:
                 seen["discord_id"].add(seen_id)
+        ctype = str((done.extra or {}).get("type") or "").lower()
+        if done.source == "discord-connection" and ctype in ("steam",
+                                                              "roblox"):
+            seen_id = str(done.extra.get("id") or "").strip().lower()
+            if seen_id:
+                seen[ctype].add(seen_id)
+        if done.source == "discord-connection" \
+                and ctype in DISCORD_HANDLED_TYPES:
+            seen_handle = _clean_handle(done.extra.get("name"))
+            if seen_handle:
+                seen["name"].add(seen_handle.lower())
     counts = {"email": 0, "name": 0, "ip": 0, "domain": 0,
               "steam": 0, "roblox": 0, "url": 0, "phone": 0,
               "wallet": 0, "discord_id": 0}
@@ -9595,21 +9684,43 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
     origin = (f"{target_type or detect_target_type(target)}"
               f" {target}" if target else "")
 
-    def tag(batch: List[Hit], start: int, label: str, scope: str) -> None:
+    def tag(batch: List[Hit], start: int, label: str, scope: str,
+            weak: bool = False) -> None:
         for tagged in batch[start:]:
             if not tagged.via:
                 tagged.via = f"{origin} → {label}" if origin else label
-            if not tagged.scope:
+            if weak:
+                # A value taken from a same-handle lead stays a lead. Its
+                # emails and accounts must never become "linked" facts.
+                if tagged.scope != "target":
+                    tagged.scope = "handle"
+                extra = dict(tagged.extra or {})
+                extra["weak_chain"] = True
+                tagged.extra = extra
+                if "same handle" not in (tagged.detail or ""):
+                    tagged.detail = ((tagged.detail + "  same handle, "
+                                      "not proof").strip()
+                                     if tagged.detail
+                                     else "same handle, not proof")
+            elif not tagged.scope:
                 tagged.scope = scope
 
     current: List[Hit] = list(hits)
     rounds_done = 0
     rounds = 3 if CFG.deep else 2
+    # A lead may only share a username or a bio page. Its email, phone,
+    # wallet, IP, domain or account id is not evidence about the target.
+    weak_kinds = ("name", "url")
     for _round in range(rounds):
         found = _pivot_buckets(current)
+        weak_values = _pivot_weak_values(current)
         # An email also yields its local handle and its mail domain.
         for email in found.get("email", []):
-            if _pivot_seen_key("email", email) in seen["email"]:
+            email_key = _pivot_seen_key("email", email)
+            if email_key in seen["email"]:
+                continue
+            if email_key in weak_values.get("email", set()):
+                # Do not expand an unverified profile's email at all.
                 continue
             local, _, mail_domain = email.partition("@")
             handle = _clean_handle(local)
@@ -9625,23 +9736,41 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
         if remaining <= 0:
             break
         work: Dict[str, List[str]] = {}
+        weak_work: Dict[str, set] = {}
         for kind, values in found.items():
             if remaining <= 0:
                 break
             kind_cap = caps.get(kind, 0)
             if kind_cap <= 0:
                 continue
-            fresh = [value for value in values
-                     if _pivot_seen_key(kind, value)
-                     not in seen.get(kind, set())]
+            fresh = []
+            for value in values:
+                key = _pivot_seen_key(kind, value)
+                if key in seen.get(kind, set()):
+                    continue
+                if key in weak_values.get(kind, set()) \
+                        and kind not in weak_kinds:
+                    # Keep it unseen: a confirmed hit may reveal the same
+                    # value in a later round.
+                    continue
+                fresh.append(value)
             if not fresh:
                 continue
             take = min(len(fresh), kind_cap, remaining)
             if take > 0:
                 work[kind] = fresh[:take]
+                weak_work[kind] = {
+                    _pivot_seen_key(kind, value)
+                    for value in fresh[:take]
+                    if _pivot_seen_key(kind, value)
+                    in weak_values.get(kind, set())}
                 remaining -= take
         if not work:
             break
+
+        def is_weak(kind: str, value: str) -> bool:
+            return _pivot_seen_key(kind, value) in weak_work.get(kind, set())
+
         rounds_done += 1
         batch: List[Hit] = []
         for email in work.get("email", []):
@@ -9652,7 +9781,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             start = len(batch)
             batch.extend(await identity_pass_email(session, email, stream,
                                                    limiter))
-            tag(batch, start, f"email {email}", "linked")
+            tag(batch, start, f"email {email}", "linked",
+                weak=is_weak("email", email))
         for name in work.get("name", []):
             seen["name"].add(_pivot_seen_key("name", name))
             counts["name"] += 1
@@ -9660,7 +9790,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             stream.note("⟳ pivot name=" + name, "33")
             start = len(batch)
             batch.extend(await identity_pass(session, name, stream, limiter))
-            tag(batch, start, f"username {name}", "handle")
+            tag(batch, start, f"username {name}", "handle",
+                weak=is_weak("name", name))
         for ip in work.get("ip", []):
             seen["ip"].add(_pivot_seen_key("ip", ip))
             counts["ip"] += 1
@@ -9668,7 +9799,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             stream.note("⟳ pivot ip=" + ip, "33")
             start = len(batch)
             batch.extend(await ip_full(session, ip, stream, limiter))
-            tag(batch, start, f"ip {ip}", "linked")
+            tag(batch, start, f"ip {ip}", "linked",
+                weak=is_weak("ip", ip))
         for domain in work.get("domain", []):
             seen["domain"].add(_pivot_seen_key("domain", domain))
             counts["domain"] += 1
@@ -9677,7 +9809,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             start = len(batch)
             batch.extend(await dns_full(session, domain, stream, limiter))
             batch.extend(await security_txt(session, domain, stream, limiter))
-            tag(batch, start, f"domain {domain}", "linked")
+            tag(batch, start, f"domain {domain}", "linked",
+                weak=is_weak("domain", domain))
         for steam in work.get("steam", []):
             seen["steam"].add(_pivot_seen_key("steam", steam))
             counts["steam"] += 1
@@ -9685,7 +9818,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             stream.note("⟳ pivot steam=" + steam, "33")
             start = len(batch)
             batch.extend(await steam_full(session, steam, stream, limiter))
-            tag(batch, start, f"steam {steam}", "linked")
+            tag(batch, start, f"steam {steam}", "linked",
+                weak=is_weak("steam", steam))
         for roblox in work.get("roblox", []):
             seen["roblox"].add(_pivot_seen_key("roblox", roblox))
             counts["roblox"] += 1
@@ -9693,7 +9827,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             stream.note("⟳ pivot roblox=" + roblox, "33")
             start = len(batch)
             batch.extend(await roblox_any(session, roblox, stream, limiter))
-            tag(batch, start, f"roblox {roblox}", "linked")
+            tag(batch, start, f"roblox {roblox}", "linked",
+                weak=is_weak("roblox", roblox))
         for phone in work.get("phone", []):
             seen["phone"].add(_pivot_seen_key("phone", phone))
             counts["phone"] += 1
@@ -9701,7 +9836,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             stream.note("⟳ pivot phone=" + phone, "33")
             start = len(batch)
             batch.extend(await phone_full(session, phone, stream, limiter))
-            tag(batch, start, f"phone {phone}", "linked")
+            tag(batch, start, f"phone {phone}", "linked",
+                weak=is_weak("phone", phone))
         for wallet in work.get("wallet", []):
             seen["wallet"].add(_pivot_seen_key("wallet", wallet))
             counts["wallet"] += 1
@@ -9709,7 +9845,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             stream.note("⟳ pivot wallet=" + _clip(wallet, 36), "33")
             start = len(batch)
             batch.extend(await wallet_full(session, wallet, stream, limiter))
-            tag(batch, start, f"wallet {_clip(wallet, 36)}", "linked")
+            tag(batch, start, f"wallet {_clip(wallet, 36)}", "linked",
+                weak=is_weak("wallet", wallet))
         for discord_id in work.get("discord_id", []):
             seen["discord_id"].add(_pivot_seen_key("discord_id", discord_id))
             counts["discord_id"] += 1
@@ -9717,15 +9854,23 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             stream.note("⟳ pivot discord_id=" + discord_id, "33")
             start = len(batch)
             batch.extend(await discord_id_full(session, discord_id, stream))
-            tag(batch, start, f"discord_id {discord_id}", "linked")
+            tag(batch, start, f"discord_id {discord_id}", "linked",
+                weak=is_weak("discord_id", discord_id))
         for url in work.get("url", []):
             seen["url"].add(_pivot_seen_key("url", url))
             counts["url"] += 1
             stream.phase = "pivot:url"
             stream.note("⟳ pivot bio=" + _clip(url, 70), "33")
             start = len(batch)
+            weak_url = is_weak("url", url)
             batch.extend(await bio_link_lookup(session, url, stream, limiter))
-            tag(batch, start, f"bio link {_clip(url, 60)}", "linked")
+            tag(batch, start, f"bio link {_clip(url, 60)}", "linked",
+                weak=weak_url)
+            if not weak_url and target_type != "username":
+                for tagged in batch[start:]:
+                    if (tagged.extra or {}).get("weak_link") \
+                            and tagged.scope != "target":
+                        tagged.scope = "linked"
         for hit in batch:
             if hit.extra is None:
                 hit.extra = {}
@@ -9926,6 +10071,14 @@ def _handle_from_url(url: str) -> str:
     elif host == "reddit.com":
         if first in ("user", "u") and len(parts) > 1:
             handle = parts[1]
+    elif host == "facebook.com":
+        if first in ("pages", "groups", "share", "sharer", "watch",
+                     "events", "marketplace", "gaming", "reel", "reels",
+                     "story", "stories", "profile.php", "login", "help",
+                     "privacy", "terms", "policies", "settings",
+                     "messages", "notifications"):
+            return ""
+        handle = parts[0]
     elif host == "bsky.app":
         if first == "profile" and len(parts) > 1:
             handle = parts[1]
@@ -10057,6 +10210,13 @@ def trace_candidates(hits: Iterable[Hit], target: str = "",
         weak = (hit.source not in TRACE_TECH_SOURCES
                 and (IDENTITY_WEIGHTS.get(hit.source, 1) < 3
                      or hit.confidence < 85))
+        # Only an explicit lead mark (weak link or weak chain) overrides
+        # the source rules here. A username node marks all its hits as
+        # "handle" for the identity card, but its published email and
+        # account ids are still real clues in the trace.
+        lead_hit = bool(extra.get("weak_link") or extra.get("weak_chain")
+                        or extra.get("attribution") == "weak"
+                        or extra.get("same_handle"))
         text = " ".join((hit.title or "", hit.detail or "",
                          str(extra.get("bio") or ""),
                          str(extra.get("note") or "")))
@@ -10064,6 +10224,7 @@ def trace_candidates(hits: Iterable[Hit], target: str = "",
         # show it on purpose. A weak profile or a loose mention may belong
         # to someone else, so it stays a lead.
         email_weak = (hit.source == "hn-mention"
+                      or lead_hit
                       or (weak and not hit.source.startswith("telegram")))
         if hit.source not in TRACE_EMAIL_SKIP:
             role_allowed = hit.source == "security-txt"
@@ -10107,30 +10268,30 @@ def trace_candidates(hits: Iterable[Hit], target: str = "",
             if isinstance(value, str):
                 handle = _clean_handle(value)
                 if handle:
-                    put("username", handle, hit.source, weak)
+                    put("username", handle, hit.source, weak or lead_hit)
         for key in ("usernames", "usernames_all", "handles"):
             values = extra.get(key)
             for value in values if isinstance(values, list) else []:
                 if isinstance(value, str):
                     handle = _clean_handle(value)
                     if handle:
-                        put("username", handle, hit.source, weak)
+                        put("username", handle, hit.source, weak or lead_hit)
         ctype = str(extra.get("type") or "").lower()
         if ctype == "steam":
             put("steam", str(extra.get("id") or extra.get("name") or ""),
-                hit.source)
+                hit.source, lead_hit)
         elif ctype == "roblox":
             put("roblox", str(extra.get("id") or extra.get("name") or ""),
-                hit.source)
+                hit.source, lead_hit)
         ids_followed = not hit.source.startswith("steam-friend")
         for key in ("steam_id", "steamid"):
             value = extra.get(key)
             if ids_followed and isinstance(value, str):
-                put("steam", value, hit.source)
+                put("steam", value, hit.source, lead_hit)
         for key in ("roblox_id", "roblox_user_id"):
             value = extra.get(key)
             if isinstance(value, str):
-                put("roblox", value, hit.source)
+                put("roblox", value, hit.source, lead_hit)
         details = extra.get("details")
         if isinstance(details, dict):
             profiles = details.get("profiles")
@@ -10151,24 +10312,24 @@ def trace_candidates(hits: Iterable[Hit], target: str = "",
             host = _platform_base_host(parsed.hostname or "")
             steam = _steam_from_url(url)
             if steam:
-                put("steam", steam, hit.source)
+                put("steam", steam, hit.source, lead_hit)
                 continue
             roblox = _roblox_from_url(url)
             if roblox:
-                put("roblox", roblox, hit.source)
+                put("roblox", roblox, hit.source, lead_hit)
                 continue
             discord = _discord_from_url(url)
             if discord:
-                put("discord_id", discord, hit.source)
+                put("discord_id", discord, hit.source, lead_hit)
                 continue
             handle = _handle_from_url(url)
             if handle:
-                put("username", handle, hit.source, weak)
+                put("username", handle, hit.source, weak or lead_hit)
                 continue
             if _is_bio_host(host):
                 # Read the bio page itself; its links are the next leads.
                 if url.startswith("http") and len(url) <= 200:
-                    put("url", url, hit.source, weak)
+                    put("url", url, hit.source, weak or lead_hit)
                 continue
             if not host or host in TRACE_PLATFORM_HOSTS or " " in host:
                 continue
@@ -10841,6 +11002,15 @@ SOCIAL_URLS = {
     "snapchat": "https://snapchat.com/add/{}",
     "reddit": "https://reddit.com/user/{}",
     "bluesky": "https://bsky.app/profile/{}",
+    "facebook": "https://facebook.com/{}",
+    "threads": "https://threads.net/@/{}",
+}
+SOCIAL_KIND_ALIASES = {
+    "ig": "instagram", "insta": "instagram", "tg": "telegram",
+    "yt": "youtube", "tt": "tiktok", "tw": "twitter",
+    "twt": "twitter", "gh": "github", "dc": "discord",
+    "sc": "snapchat", "snap": "snapchat", "fb": "facebook",
+    "bsky": "bluesky", "mail": "email",
 }
 
 
@@ -10978,6 +11148,7 @@ def _decode_social_email(value: str) -> str:
 
 def _add_social(out: dict, kind: str, value: str) -> None:
     kind = str(kind or "").strip().lower().lstrip("@")
+    kind = SOCIAL_KIND_ALIASES.get(kind, kind)
     value = str(value or "").strip()
     if not value:
         return
@@ -11014,7 +11185,14 @@ def _add_social(out: dict, kind: str, value: str) -> None:
             if not re.fullmatch(r"\d{1,12}", handle):
                 return
         elif not USERNAME_RE.fullmatch(handle):
-            return
+            if "/" not in handle and "." not in handle:
+                return
+            url = (handle if handle.startswith(("http://", "https://"))
+                   else "https://" + handle)
+            found = _handle_from_url(url)
+            if not found:
+                return
+            handle = found
         link = template.format(handle)
         if link not in out["links"]:
             out["links"].append(link)
@@ -11324,7 +11502,17 @@ async def bio_link_lookup(session, url, stream, limiter=None):
                      "avatar": profile.get("avatar") or "",
                      "profile_url": final})
     await stream.emit(hit)
-    return [hit]
+    hits = [hit]
+    if not _HUB_SOCIAL_ACTIVE.get():
+        token = _HUB_SOCIAL_ACTIVE.set(True)
+        try:
+            hits.extend(await hub_social_lookup(
+                session, [hit], stream, limiter))
+        except Exception as exc:
+            debug_log("hub socials", exc)
+        finally:
+            _HUB_SOCIAL_ACTIVE.reset(token)
+    return hits
 
 
 async def bio_hub_check(session, username, stream, limiter=None):
@@ -11342,6 +11530,152 @@ async def bio_hub_check(session, username, stream, limiter=None):
         if isinstance(result, list):
             hits.extend(item for item in result if isinstance(item, Hit))
     return hits
+
+
+HUB_SOCIAL_PLATFORMS = {
+    "github.com": "github", "gitlab.com": "gitlab",
+    "codeberg.org": "codeberg", "gitea.com": "gitea",
+    "t.me": "telegram", "telegram.me": "telegram",
+    "tiktok.com": "tiktok", "twitch.tv": "twitch",
+    "youtube.com": "youtube", "reddit.com": "reddit",
+    "steamcommunity.com": "steam", "roblox.com": "roblox",
+    "soundcloud.com": "soundcloud", "snapchat.com": "snapchat",
+    "threads.net": "threads", "threads.com": "threads",
+    "kick.com": "kick", "x.com": "twitter", "twitter.com": "twitter",
+    "instagram.com": "instagram", "facebook.com": "facebook",
+    "bsky.app": "bluesky", "discord.com": "discord",
+    "open.spotify.com": "spotify",
+}
+_HUB_SOCIAL_ACTIVE = contextvars.ContextVar("tdox_hub_social", default=False)
+
+
+def hub_social_targets(hits: Iterable[Hit], limit: int = 6) -> List[dict]:
+    """Social profiles that a bio hub or profile page links to."""
+    out: List[dict] = []
+    limit = max(0, int(limit))
+    if not limit:
+        return out
+    seen_urls = set()
+    seen_keys = set()
+    for hit in hits or []:
+        if not isinstance(hit, Hit):
+            continue
+        own = _pivot_seen_key("url", hit.url) if hit.url else ""
+        for url in _identity_links(hit):
+            key = _pivot_seen_key("url", url)
+            if key in seen_urls or (own and key == own):
+                continue
+            host = _platform_base_host(urlparse(url).hostname or "")
+            platform = HUB_SOCIAL_PLATFORMS.get(host, "")
+            if not platform:
+                continue
+            if platform == "steam":
+                value = _steam_from_url(url)
+            elif platform == "roblox":
+                value = _roblox_from_url(url)
+            elif platform == "discord":
+                value = _discord_from_url(url)
+            elif platform == "spotify":
+                parts = [p for p in urlparse(url).path.split("/") if p]
+                value = (parts[1] if len(parts) > 1
+                         and parts[0] in ("user", "artist") else "")
+            else:
+                value = _handle_from_url(url)
+            if not value:
+                continue
+            identity = (platform, value.lower())
+            if identity in seen_keys:
+                continue
+            seen_urls.add(key)
+            seen_keys.add(identity)
+            out.append({"platform": platform, "value": value, "url": url,
+                        "parent": hit})
+            if len(out) >= limit:
+                return out
+    return out
+
+
+async def hub_social_lookup(session, hits, stream, limiter=None,
+                            limit: int = 6) -> List[Hit]:
+    """Check the social profiles that bio hubs publish as links."""
+    out: List[Hit] = []
+    for row in hub_social_targets(hits, limit):
+        platform = row["platform"]
+        value = row["value"]
+        url = row["url"]
+        parent = row["parent"]
+        produced: List[Hit] = []
+        try:
+            if platform == "github":
+                produced = await github_full(session, value, stream, limiter)
+            elif platform == "gitlab":
+                produced = await gitlab_full(session, value, stream, limiter)
+            elif platform == "codeberg":
+                produced = await codeberg_full(session, value, stream, limiter)
+            elif platform == "gitea":
+                produced = await gitea_full(session, value, stream, limiter)
+            elif platform == "telegram":
+                produced = await telegram_full(session, value, stream, limiter)
+            elif platform == "tiktok":
+                produced = await tiktok_lookup(session, value, stream, limiter)
+            elif platform == "twitch":
+                produced = await twitch_full(session, value, stream, limiter)
+            elif platform == "youtube":
+                produced = await youtube_about(session, value, stream)
+            elif platform == "reddit":
+                produced = await reddit_full(session, value, stream, limiter)
+            elif platform == "steam":
+                produced = await steam_full(session, value, stream, limiter)
+            elif platform == "roblox":
+                produced = await roblox_any(session, value, stream, limiter)
+            elif platform == "soundcloud":
+                produced = await soundcloud_full(session, value, stream,
+                                                 limiter)
+            elif platform == "snapchat":
+                produced = await snapchat_full(session, value, stream, limiter)
+            elif platform == "threads":
+                produced = await threads_full(session, value, stream, limiter)
+            elif platform == "kick":
+                produced = await kick_profile(session, value, stream, limiter)
+            elif platform == "bluesky" and "." not in value:
+                produced = await bluesky(session, value, stream, limiter)
+        except Exception as exc:
+            debug_log(f"hub social {platform}", exc)
+            produced = []
+        produced = [item for item in produced if isinstance(item, Hit)]
+        parent_extra = parent.extra if isinstance(parent.extra, dict) else {}
+        trusted = (parent.scope in ("target", "linked")
+                   and parent.confidence >= 85
+                   and not parent_extra.get("weak_link")
+                   and not parent_extra.get("weak_chain"))
+        scope = "linked" if trusted else "handle"
+        label = (f"{parent.via} → {platform} link" if parent.via
+                 else f"{platform} link on {parent.source}")
+        if produced:
+            for item in produced:
+                if not item.via:
+                    item.via = label
+                if item.scope != "target":
+                    item.scope = scope
+                if not trusted:
+                    item.extra = dict(item.extra or {})
+                    item.extra["weak_link"] = True
+                out.append(item)
+            continue
+        link_hit = Hit("hub-link", "social", f"{platform}: {value}",
+                       detail=f"linked from {parent.source}",
+                       url=url, confidence=85 if trusted else 70,
+                       extra={"type": platform, "name": value,
+                              "links": [url],
+                              "usernames": ([value] if USERNAME_RE.fullmatch(
+                                  value) else []),
+                              "weak_link": not trusted},
+                       via=label, scope=scope)
+        if platform == "discord" and SNOWFLAKE_RE.fullmatch(value):
+            link_hit.extra["discord_id"] = value
+        await stream.emit(link_hit)
+        out.append(link_hit)
+    return out
 
 
 async def follow_bio_links(session, hits, stream, limiter=None,
@@ -11376,10 +11710,16 @@ async def follow_bio_links(session, hits, stream, limiter=None,
             # A weak parent or a weak link page can only produce a handle
             # lead; it must not be promoted to a stronger linked tier.
             weak_child = (link_weak.get(key, False)
-                          or getattr(hit, "confidence", 0) < 85)
+                          or (getattr(hit, "confidence", 0) < 85
+                              and not (hit.extra or {}).get("weak_link")))
             if weak_child:
                 if getattr(hit, "scope", "") != "target":
                     hit.scope = "handle"
+            elif (hit.extra or {}).get("weak_link"):
+                if target_type == "username":
+                    hit.scope = "handle"
+                elif getattr(hit, "scope", "") != "target":
+                    hit.scope = "linked"
             elif not hit.scope:
                 hit.scope = ("handle" if target_type == "username"
                              else "linked")
@@ -13404,6 +13744,194 @@ def _identity_chain(case: Case, hit: Hit) -> str:
     return f"{via} → {hit.source}" if via else hit.source
 
 
+CANDIDATE_KINDS = ("enriched", "identity", "social")
+
+
+def _candidate_profile_hits(case: Case) -> List[Hit]:
+    """Same-handle profile hits that are only leads, never proof."""
+    out: List[Hit] = []
+    seen = set()
+    for hit in case.hits:
+        if not isinstance(hit, Hit):
+            continue
+        if _identity_hit_scope(case, hit) != "handle":
+            continue
+        if hit.source in IDENTITY_TECH_SOURCES \
+                or hit.source in IDENTITY_RELATED_SOURCES:
+            continue
+        kind = str(hit.kind or "")
+        if not (kind.startswith("profile") or kind in CANDIDATE_KINDS):
+            continue
+        if hit.source.endswith(("-alias", "-proof", "-comment", "-group",
+                                "-friend", "-friend-contact", "-risk",
+                                "-audit", "-link")):
+            continue
+        key = (hit.source, str(hit.title or "").casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(hit)
+        if len(out) >= 8:
+            break
+    return out
+
+
+def _identity_certain_facts(case: Case) -> dict:
+    """Facts that the target or a verified link already proved."""
+    facts = {"names": set(), "handles": set(), "bios": set(),
+             "locations": set(), "emails": set(), "links": set(),
+             "avatars": set(), "steam": set(), "roblox": set(),
+             "discord": set()}
+    for hit in case.hits:
+        if not isinstance(hit, Hit):
+            continue
+        if _identity_hit_scope(case, hit) not in ("target", "linked"):
+            continue
+        if _hit_is_lead(hit) or hit.source in IDENTITY_RELATED_SOURCES:
+            continue
+        extra = hit.extra if isinstance(hit.extra, dict) else {}
+        for key in ("global_name", "display_name", "full_name", "realname",
+                    "real_name", "name"):
+            value = _identity_name(extra.get(key), case.target)
+            if value:
+                facts["names"].add(value.casefold())
+        for key in ("username", "login"):
+            value = _clean_handle(extra.get(key))
+            if value:
+                facts["handles"].add(value.casefold())
+        bio = _identity_bio(hit)
+        if bio:
+            facts["bios"].add(bio)
+        location = _identity_location(extra.get("location"), case.target)
+        if location:
+            facts["locations"].add(location.casefold())
+        for email in _identity_emails(hit):
+            facts["emails"].add(email.casefold())
+        for link in _identity_links(hit):
+            facts["links"].add(_pivot_seen_key("url", link))
+            steam = _steam_from_url(link)
+            if steam:
+                facts["steam"].add(steam.lower())
+            roblox = _roblox_from_url(link)
+            if roblox:
+                facts["roblox"].add(roblox.lower())
+            discord = _discord_from_url(link)
+            if discord:
+                facts["discord"].add(discord.lower())
+        avatar = str(extra.get("avatar_hash") or "")
+        if avatar:
+            facts["avatars"].add(avatar)
+        for key in ("steam_id", "steamid"):
+            value = str(extra.get(key) or "").strip().lower()
+            if value:
+                facts["steam"].add(value)
+        for key in ("roblox_id", "roblox_user_id"):
+            value = str(extra.get(key) or "").strip().lower()
+            if value:
+                facts["roblox"].add(value)
+        for key in ("discord_id", "discord_user_id"):
+            value = str(extra.get(key) or "").strip().lower()
+            if value:
+                facts["discord"].add(value)
+        ctype = str(extra.get("type") or "").lower()
+        if ctype in ("steam", "roblox"):
+            value = str(extra.get("id") or "").strip().lower()
+            if value:
+                facts[ctype].add(value)
+        if hit.source in ("discord-profile", "discord-lookup"):
+            did = str(extra.get("id") or case.target or "").strip().lower()
+            if SNOWFLAKE_RE.fullmatch(did):
+                facts["discord"].add(did)
+    return facts
+
+
+def _candidate_compare(case: Case, hit: Hit, facts: dict) -> dict:
+    """Compare a lead profile with the target's confirmed facts."""
+    extra = hit.extra if isinstance(hit.extra, dict) else {}
+    signals: List[str] = []
+    conflicts: List[str] = []
+    avatar = str(extra.get("avatar_hash") or "")
+    if avatar and avatar in facts["avatars"]:
+        signals.append("same avatar")
+    for email in _identity_emails(hit):
+        if email.casefold() in facts["emails"]:
+            signals.append("same email")
+            break
+    for link in _identity_links(hit):
+        if _pivot_seen_key("url", link) in facts["links"]:
+            signals.append("same linked profile")
+            break
+    for key in ("display_name", "name", "full_name", "realname",
+                "real_name"):
+        value = _identity_name(extra.get(key), case.target)
+        if value and value.casefold() in facts["names"]:
+            signals.append("same display name")
+            break
+    location = _identity_location(extra.get("location"), case.target)
+    if location and location.casefold() in facts["locations"]:
+        signals.append("same location")
+    bio = _identity_bio(hit)
+    if bio and facts["bios"] and len(_cluster_tokens(bio)) >= 4:
+        tokens = _cluster_tokens(bio)
+        for other in facts["bios"]:
+            other_tokens = _cluster_tokens(other)
+            if len(other_tokens) >= 4 and _jaccard(tokens, other_tokens) >= 0.6:
+                signals.append("similar bio")
+                break
+    links = _identity_links(hit)
+    candidate_steam = set()
+    for key in ("steam_id", "steamid"):
+        value = str(extra.get(key) or "").strip().lower()
+        if value:
+            candidate_steam.add(value)
+    for link in links:
+        value = _steam_from_url(link)
+        if value:
+            candidate_steam.add(value.lower())
+    if candidate_steam:
+        if facts["steam"] & candidate_steam:
+            signals.append("same Steam account")
+        elif facts["steam"]:
+            conflicts.append("different Steam account than the connection")
+    candidate_roblox = set()
+    for key in ("roblox_id", "roblox_user_id"):
+        value = str(extra.get(key) or "").strip().lower()
+        if value:
+            candidate_roblox.add(value)
+    for link in links:
+        value = _roblox_from_url(link)
+        if value:
+            candidate_roblox.add(value.lower())
+    if candidate_roblox:
+        if facts["roblox"] & candidate_roblox:
+            signals.append("same Roblox account")
+        elif facts["roblox"]:
+            conflicts.append("different Roblox account than the connection")
+    if conflicts:
+        verdict = "different account"
+    elif signals:
+        verdict = "possible match"
+    else:
+        verdict = "same handle only"
+    return {"source": hit.source, "title": str(hit.title or ""),
+            "url": str(hit.url or ""),
+            "confidence": int(hit.confidence or 0),
+            "verdict": verdict, "signals": signals,
+            "conflicts": conflicts}
+
+
+def _identity_candidates(case: Case) -> List[dict]:
+    """Lead profiles, each compared with what is already confirmed."""
+    facts = _identity_certain_facts(case)
+    rows = [_candidate_compare(case, hit, facts)
+            for hit in _candidate_profile_hits(case)]
+    order = {"different account": 0, "possible match": 1,
+             "same handle only": 2}
+    rows.sort(key=lambda row: (order.get(row["verdict"], 3),
+                               row["source"], row["title"].lower()))
+    return rows
+
+
 def build_identity(case: Case) -> dict:
     """Merge every hit into one identity card with a source path per value."""
     handle = (case.target or "").strip()
@@ -13558,9 +14086,15 @@ def build_identity(case: Case) -> dict:
                                 -row["confidence"], row["value"].lower()))
 
     def strong(row: dict) -> bool:
-        return (bool(row.get("own"))
-                or row.get("tier") in ("target", "linked")
-                or row.get("confidence", 0) >= 70)
+        if row.get("own") or row.get("tier") in ("target", "linked"):
+            return True
+        if row.get("similar_handle"):
+            return True
+        # A same-handle profile on another site is never proof, even when
+        # its fields score high. Only a username target treats its grid
+        # matches as the primary leads.
+        return (case.target_type == "username"
+                and row.get("confidence", 0) >= 70)
 
     score = 0
     for rows, points in ((names, 40), (locations, 15), (emails, 25),
@@ -13570,7 +14104,7 @@ def build_identity(case: Case) -> dict:
     if names and names[0]["sources"] and len(names[0]["sources"]) > 1:
         score = min(97, score + 5)
     strong_names = [row["value"] for row in names
-                    if row["priority"] >= 3]
+                    if row["priority"] >= 3 and strong(row)]
     distinct_names = {value.lower() for value in strong_names}
     conflicts: List[str] = []
     if len(distinct_names) >= 2:
@@ -13659,6 +14193,7 @@ def build_identity(case: Case) -> dict:
         "sources": sorted({source for rows in (names, bios, locations,
                                                emails, phones, links)
                             for row in rows for source in row["sources"]}),
+        "candidates": _identity_candidates(case),
     }
 
 
@@ -13737,8 +14272,9 @@ def _identity_tier_label(tier: str, own: bool = False,
 
 def _identity_row_is_lead(case: Case, row: dict) -> bool:
     return (row.get("tier") == "handle" and not row.get("own")
-            and row.get("confidence", 0) < 70
-            and case.target_type == "username")
+            and not row.get("similar_handle")
+            and (row.get("confidence", 0) < 70
+                 or case.target_type != "username"))
 
 
 def render_dossier(case: Case) -> None:
@@ -13779,6 +14315,16 @@ def render_dossier(case: Case) -> None:
                 if url.startswith("http"):
                     line += "  " + c("34", _clip(url, 64))
                 print(line)
+    for cand in (dossier.get("candidates") or [])[:6]:
+        verdict = str(cand.get("verdict") or "same handle only")
+        tone = {"possible match": "32", "different account": "31"}.get(
+            verdict, "33")
+        why = ("; ".join(cand.get("signals") or cand.get("conflicts") or [])
+               or "only the same handle")
+        print(f"    {c('90', 'candidate')} "
+              f"{_clip(str(cand.get('source') or '?'), 16)}  "
+              f"{c('1', _clip(str(cand.get('title') or ''), 30))}  "
+              f"{c(tone, '[' + verdict + ']')}  {c('90', _clip(why, 60))}")
     if dossier.get("summary"):
         print(f"    {c('90', 'summary')}   {_clip(str(dossier['summary']), 110)}")
     if dossier.get("verdict"):
@@ -15051,6 +15597,13 @@ def export_markdown(case: Case, stream: Optional[Stream] = None,
             lines.append(f"- summary: {dossier['summary']}")
         if dossier.get("verdict"):
             lines.append(f"- verdict: {dossier['verdict']}")
+        for cand in (dossier.get("candidates") or [])[:8]:
+            why = ("; ".join(cand.get("signals") or cand.get("conflicts") or [])
+                   or "only the same handle")
+            lines.append(
+                f"- candidate: `{_md_cell(cand.get('source'))}` — "
+                f"{_md_cell(cand.get('title'))}: {_md_cell(cand.get('verdict'))}"
+                f" ({_md_cell(why)})")
         lines.append("")
     exposure = case.exposure or exposure_summary(case)
     if exposure.get("found"):
@@ -15251,10 +15804,17 @@ def export_html(case: Case, stream: Optional[Stream] = None,
             f"<p class=meta>{label}: {esc(str(identity[key]))}</p>"
             for label, key in (("summary", "summary"), ("verdict", "verdict"))
             if identity.get(key))
+        cand_html = "".join(
+            f"<p class=meta>candidate {esc(str(cand.get('source', '')))} — "
+            f"{esc(str(cand.get('title', '')))}: "
+            f"{esc(str(cand.get('verdict', '')))} ("
+            f"{esc('; '.join(cand.get('signals') or cand.get('conflicts') or []) or 'only the same handle')}"
+            " )</p>"
+            for cand in (identity.get("candidates") or [])[:6])
         identity_html = (
             f"<h2>Identity <small>{identity.get('confidence', 0)}% · "
             f"{len(identity.get('sources') or [])} sources</small></h2>"
-            f"{summary_html}"
+            f"{summary_html}{cand_html}"
             "<p class=meta>tier: target = the target's own record, "
             "linked = reached by a real identifier, "
             "same handle = not proof</p>"
