@@ -10476,6 +10476,95 @@ def _country_display(rows: List[dict], key: str) -> str:
     return key.title()
 
 
+CLOUDFLARE_RANGES = (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22",
+    "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+    "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22",
+    "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32",
+    "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29",
+    "2c0f:f248::/32",
+)
+_EDGE_RANGES: List[Tuple[str, Tuple[Any, ...]]] = [
+    ("Cloudflare", tuple(ipaddress.ip_network(cidr)
+                         for cidr in CLOUDFLARE_RANGES)),
+]
+_EDGE_NETWORKS = (
+    ("Cloudflare", ("cloudflare",), {"13335"}),
+    ("Akamai", ("akamai",), {"20940", "16625"}),
+    ("Fastly", ("fastly",), {"54113"}),
+    ("Amazon CloudFront", ("cloudfront",), set()),
+    ("Imperva", ("imperva", "incapsula"), set()),
+    ("Sucuri", ("sucuri",), set()),
+    ("DDoS-Guard", ("ddos-guard", "ddos guard"), set()),
+    ("Qrator", ("qrator",), set()),
+    ("Bunny CDN", ("bunnycdn", "bunny.net"), set()),
+    ("KeyCDN", ("keycdn",), set()),
+    ("StackPath", ("stackpath",), set()),
+    ("Vercel", ("vercel",), set()),
+    ("Netlify", ("netlify",), set()),
+)
+
+
+def _edge_network_name(ip: Any = "", rows: Iterable[dict] = ()) -> str:
+    """Name the CDN when an address is shared edge infrastructure."""
+    try:
+        address = ipaddress.ip_address(str(ip or "").strip())
+    except ValueError:
+        address = None
+    if address is not None:
+        for name, networks in _EDGE_RANGES:
+            if any(address in network for network in networks):
+                return name
+    pieces: List[str] = []
+    asns: set = set()
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        for key in ("org", "isp", "asn", "hostname", "company",
+                    "network"):
+            value = row.get(key)
+            if value:
+                pieces.append(str(value))
+        found = re.search(r"\d{2,7}", str(row.get("asn") or ""))
+        if found:
+            asns.add(found.group(0))
+    text = " ".join(pieces).lower()
+    for name, needles, asn_values in _EDGE_NETWORKS:
+        if any(needle in text for needle in needles) \
+                or (asn_values and asns & set(asn_values)):
+            return name
+    return ""
+
+
+def _is_edge_ip(ip: Any) -> bool:
+    return bool(_edge_network_name(str(ip or "")))
+
+
+def _cdn_ips_from_hits(hits: Iterable[Hit]) -> set:
+    """Addresses that a hit already marked as CDN edge infrastructure."""
+    out = set()
+    for hit in hits:
+        if not isinstance(hit, Hit):
+            continue
+        extra = hit.extra if isinstance(hit.extra, dict) else {}
+        if not (extra.get("cdn") or extra.get("edge_network")
+                or extra.get("origin_hidden")):
+            continue
+        values: List[Any] = [hit.title, extra.get("ip")]
+        values.extend(extract_ips(hit.detail or ""))
+        if isinstance(extra.get("A"), list):
+            values.extend(extra["A"])
+        for value in values:
+            try:
+                address = ipaddress.ip_address(str(value or "").strip())
+            except ValueError:
+                continue
+            out.add(str(address))
+    return out
+
+
 def geo_consensus(rows: Iterable[dict]) -> Optional[dict]:
     """Vote across geo providers. A city is a lead, not a street address."""
     clean: List[dict] = []
@@ -10802,6 +10891,23 @@ async def _geo_provider(session, ip, source, url, parser, limiter=None,
 
 async def ip_full(session, ip, stream, limiter=None):
     hits = []
+    # Cloudflare publishes its ranges. A quick static check avoids asking
+    # geo providers for a datacenter city that would look like a user's place.
+    static_cdn = _edge_network_name(ip)
+    if static_cdn:
+        hit = Hit(
+            "cdn", "ip", ip,
+            detail=(f"{static_cdn} CDN edge — shared proxy address, "
+                    "not the user's IP; DNS does not reveal the origin"),
+            url=("https://www.cloudflare.com/ips/"
+                 if static_cdn == "Cloudflare" else ""),
+            confidence=95,
+            extra={"cdn": static_cdn, "edge": True, "network": static_cdn,
+                   "asn": "13335" if static_cdn == "Cloudflare" else "",
+                   "origin_hidden": True,
+                   "location_is_datacenter": True})
+        await stream.emit(hit)
+        return [hit]
     # Every geo provider below uses HTTPS. No lookup IP travels in cleartext.
     safe_ip = quote(ip, safe='')
     geo_jobs = [
@@ -10832,6 +10938,7 @@ async def ip_full(session, ip, stream, limiter=None):
                       emit=False),
     ]
     geo_rows: List[dict] = []
+    geo_hits: List[Hit] = []
     for result in await asyncio.gather(*geo_jobs, return_exceptions=True):
         if not isinstance(result, tuple):
             continue
@@ -10839,11 +10946,37 @@ async def ip_full(session, ip, stream, limiter=None):
         if row:
             geo_rows.append(row)
         if hit:
-            await stream.emit(hit)
-            hits.append(hit)
+            geo_hits.append(hit)
+    cdn = _edge_network_name(ip, geo_rows)
+    if cdn:
+        for hit in geo_hits:
+            hit.extra = {**(hit.extra or {}), "cdn": cdn, "edge": True,
+                         "location_is_datacenter": True}
+            hit.detail = _clip(f"{cdn} CDN edge · {hit.detail}", 200)
+            hit.confidence = min(int(hit.confidence or 0), 70)
+    for hit in geo_hits:
+        await stream.emit(hit)
+        hits.append(hit)
+    if cdn:
+        cdn_hit = Hit(
+            "cdn", "ip", ip,
+            detail=(f"{cdn} CDN edge — shared proxy address, not the "
+                    "user's IP; DNS does not reveal the origin"),
+            url=("https://www.cloudflare.com/ips/"
+                 if cdn == "Cloudflare" else ""),
+            confidence=95,
+            extra={"cdn": cdn, "edge": True, "network": cdn,
+                   "origin_hidden": True,
+                   "location_is_datacenter": True})
+        await stream.emit(cdn_hit)
+        hits.append(cdn_hit)
     consensus = geo_consensus(geo_rows)
     if consensus:
-        detail = consensus["location"]
+        if cdn:
+            detail = (f"{cdn} CDN edge — location is a datacenter, not a "
+                      f"user location · {consensus['location']}")
+        else:
+            detail = consensus["location"]
         if consensus["summary"]:
             detail += "  agree=" + consensus["summary"]
         if consensus["alternatives"]:
@@ -10853,69 +10986,83 @@ async def ip_full(session, ip, stream, limiter=None):
                 consensus["country_alternatives"][:2])
         if consensus["flags"]:
             detail += "  flags=" + ",".join(consensus["flags"])
+        extra = {**consensus, "ip_estimate": True}
+        confidence = consensus["confidence"]
+        if cdn:
+            extra.update({"cdn": cdn, "edge": True,
+                          "location_is_datacenter": True})
+            confidence = min(int(confidence or 0), 65)
         hit = Hit("geo-consensus", "ip", ip, detail=detail[:220],
                   url=f"https://ipwho.is/{ip}",
-                  confidence=consensus["confidence"],
-                  extra={**consensus, "ip_estimate": True})
+                  confidence=confidence, extra=extra)
         await stream.emit(hit)
         hits.append(hit)
 
-    page = await fetch_page(session, "GET",
-                            f"https://internetdb.shodan.io/{quote(ip, safe='')}",
-                            limiter=limiter, timeout=10)
-    if page.status == 200:
-        try:
-            data = json.loads(page.body)
-        except PARSE_ERRORS:
-            data = None
-        if isinstance(data, dict) and (data.get("ports") or data.get("vulns")
-                                       or data.get("hostnames")
-                                       or data.get("tags")):
-            hit = Hit("shodan", "ip", ip,
-                      detail=f"ports={data.get('ports', [])}  "
-                             f"hostnames={data.get('hostnames', [])[:3]}  "
-                             f"tags={data.get('tags', [])}  "
-                             f"vulns={data.get('vulns', [])}",
-                      confidence=85,
-                      extra={"ports": data.get("ports"),
-                             "vulns": data.get("vulns"),
-                             "hostnames": data.get("hostnames"),
-                             "tags": data.get("tags")})
-            await stream.emit(hit)
-            hits.append(hit)
+    if not cdn:
+        page = await fetch_page(session, "GET",
+                                f"https://internetdb.shodan.io/{quote(ip, safe='')}",
+                                limiter=limiter, timeout=10)
+        if page.status == 200:
+            try:
+                data = json.loads(page.body)
+            except PARSE_ERRORS:
+                data = None
+            if isinstance(data, dict) and (data.get("ports") or data.get("vulns")
+                                           or data.get("hostnames")
+                                           or data.get("tags")):
+                hit = Hit("shodan", "ip", ip,
+                          detail=f"ports={data.get('ports', [])}  "
+                                 f"hostnames={data.get('hostnames', [])[:3]}  "
+                                 f"tags={data.get('tags', [])}  "
+                                 f"vulns={data.get('vulns', [])}",
+                          confidence=85,
+                          extra={"ports": data.get("ports"),
+                                 "vulns": data.get("vulns"),
+                                 "hostnames": data.get("hostnames"),
+                                 "tags": data.get("tags")})
+                await stream.emit(hit)
+                hits.append(hit)
 
-    page = await fetch_page(
-        session, "GET",
-        f"https://api.greynoise.io/v3/community/{quote(ip, safe='')}",
-        limiter=limiter, timeout=10)
-    if page.status == 200:
-        try:
-            data = json.loads(page.body)
-        except PARSE_ERRORS:
-            data = None
-        # A 404 means GreyNoise never saw the host scan the internet.
-        if isinstance(data, dict) and data.get("ip"):
-            detail = (f"classification={data.get('classification') or 'unknown'}"
-                      f"  noise={data.get('noise')}  riot={data.get('riot')}")
-            if data.get("name"):
-                detail += f"  name={data['name']}"
-            hit = Hit("greynoise", "ip", ip, detail=detail, confidence=85,
-                      extra={"classification": data.get("classification"),
-                             "noise": data.get("noise"),
-                             "riot": data.get("riot"),
-                             "last_seen": data.get("last_seen")})
-            await stream.emit(hit)
-            hits.append(hit)
-    ptr_hits = await reverse_dns(session, ip, stream, limiter)
+        page = await fetch_page(
+            session, "GET",
+            f"https://api.greynoise.io/v3/community/{quote(ip, safe='')}",
+            limiter=limiter, timeout=10)
+        if page.status == 200:
+            try:
+                data = json.loads(page.body)
+            except PARSE_ERRORS:
+                data = None
+            # A 404 means GreyNoise never saw the host scan the internet.
+            if isinstance(data, dict) and data.get("ip"):
+                detail = (f"classification={data.get('classification') or 'unknown'}"
+                          f"  noise={data.get('noise')}  riot={data.get('riot')}")
+                if data.get("name"):
+                    detail += f"  name={data['name']}"
+                hit = Hit("greynoise", "ip", ip, detail=detail, confidence=85,
+                          extra={"classification": data.get("classification"),
+                                 "noise": data.get("noise"),
+                                 "riot": data.get("riot"),
+                                 "last_seen": data.get("last_seen")})
+                await stream.emit(hit)
+                hits.append(hit)
+    ptr_hits = [] if cdn else await reverse_dns(session, ip, stream, limiter)
     hits.extend(ptr_hits)
     hits.extend(await ip_rdap(session, ip, stream, limiter))
-    hits.extend(await ipapi_is(session, ip, stream, limiter))
-    hits.extend(await reverse_ip_hosts(session, ip, stream, limiter))
-    if ptr_hits:
+    for extra_hit in await ipapi_is(session, ip, stream, limiter):
+        if cdn and isinstance(extra_hit.extra, dict):
+            extra_hit.extra.update({"cdn": cdn, "edge": True,
+                                    "location_is_datacenter": True})
+            extra_hit.detail = _clip(f"{cdn} CDN edge · {extra_hit.detail}", 180)
+            extra_hit.confidence = min(int(extra_hit.confidence or 0), 70)
+        hits.append(extra_hit)
+    if not cdn:
+        hits.extend(await reverse_ip_hosts(session, ip, stream, limiter))
+    if ptr_hits and not cdn:
         host = str(((ptr_hits[0].extra or {}).get("ptr") or [""])[0])
         if host and DOMAIN_RE.fullmatch(host) and not host.endswith(".arpa"):
             hits.extend(await dns_full(session, host, stream, limiter))
-    hits.extend(await dnsbl_check(session, ip, stream, limiter))
+    if not cdn:
+        hits.extend(await dnsbl_check(session, ip, stream, limiter))
     return hits
 
 
@@ -10948,9 +11095,16 @@ async def ip_lookup(session, target, stream, limiter=None):
                 addresses.append(str(ip))
     hits: List[Hit] = []
     for ip in addresses[:2]:
-        resolve = Hit("resolve", "ip", ip, detail=f"{text} resolves here",
-                      confidence=90,
-                      extra={"A": addresses[:4], "domain": text})
+        edge = _edge_network_name(ip)
+        resolve_extra: Dict[str, Any] = {"A": addresses[:4], "domain": text}
+        if edge:
+            detail = f"{text} resolves to {edge} CDN edge (not origin IP)"
+            resolve_extra.update({"cdn": edge, "edge": True,
+                                  "location_is_datacenter": True})
+        else:
+            detail = f"{text} resolves here"
+        resolve = Hit("resolve", "ip", ip, detail=detail,
+                      confidence=90, extra=resolve_extra)
         await stream.emit(resolve)
         hits.append(resolve)
         hits.extend(await ip_full(session, ip, stream, limiter))
@@ -11020,7 +11174,9 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
                                      "domain": [], "steam": [], "roblox": [],
                                      "url": [], "phone": [], "wallet": [],
                                      "discord_id": []}
-    for hit in hits:
+    items = [hit for hit in hits if isinstance(hit, Hit)]
+    cdn_ips = _cdn_ips_from_hits(items)
+    for hit in items:
         # Commenters, friends and group members are other people.
         if hit.source in TRACE_RELATED_SOURCES:
             continue
@@ -11039,10 +11195,14 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
                     clean = _trace_email_valid(email, allow_role=role_allowed)
                     if clean and clean not in buckets["email"]:
                         buckets["email"].append(clean)
-        # Mail servers and public scan IPs are infrastructure, not the
-        # target's own hosts. Their IPs are not followed again.
-        if hit.source not in PIVOT_IP_SKIP:
+        # Mail servers, public scan IPs and CDN edge addresses are
+        # infrastructure, not the target's own hosts. Do not follow them.
+        is_cdn_hit = bool(extra.get("cdn") or extra.get("edge_network")
+                          or extra.get("origin_hidden"))
+        if hit.source not in PIVOT_IP_SKIP and not is_cdn_hit:
             for ip in extract_ips(text):
+                if ip in cdn_ips or _is_edge_ip(ip):
+                    continue
                 if ip not in buckets["ip"]:
                     buckets["ip"].append(ip)
         # A name that already went through the grid is not searched again.
@@ -11383,6 +11543,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             tag(batch, start, f"username {name}", "handle",
                 weak=is_weak("name", name))
         for ip in work.get("ip", []):
+            if _is_edge_ip(ip):
+                continue
             seen["ip"].add(_pivot_seen_key("ip", ip))
             counts["ip"] += 1
             stream.phase = "pivot:ip"
@@ -11805,7 +11967,9 @@ def trace_candidates(hits: Iterable[Hit], target: str = "",
             existing["lead"] = False
             existing["via"] = via
 
-    for hit in hits:
+    hit_items = [hit for hit in hits if isinstance(hit, Hit)]
+    cdn_ips = _cdn_ips_from_hits(hit_items)
+    for hit in hit_items:
         if hit.source in TRACE_RELATED_SOURCES or hit.source == "steam-alias":
             # A commenter, a group, a friend or an old alias is not a handle
             # for the target account. Following those scans a stranger.
@@ -11944,10 +12108,13 @@ def trace_candidates(hits: Iterable[Hit], target: str = "",
             put("domain", host, hit.source, weak)
             if url.startswith("http") and len(url) <= 200:
                 put("url", url, hit.source, weak)
-        if hit.source not in TRACE_IP_SKIP:
+        is_cdn_hit = bool(extra.get("cdn") or extra.get("edge_network")
+                          or extra.get("origin_hidden"))
+        if hit.source not in TRACE_IP_SKIP and not is_cdn_hit:
             for ip in extract_ips(text)[:3]:
                 try:
-                    if ipaddress.ip_address(ip).is_global:
+                    if (ipaddress.ip_address(ip).is_global
+                            and ip not in cdn_ips and not _is_edge_ip(ip)):
                         put("ip", ip, hit.source)
                 except ValueError:
                     continue
@@ -11955,7 +12122,9 @@ def trace_candidates(hits: Iterable[Hit], target: str = "",
             for ip in a_records if isinstance(a_records, list) else []:
                 if isinstance(ip, str):
                     try:
-                        if ipaddress.ip_address(ip).is_global:
+                        if (ipaddress.ip_address(ip).is_global
+                                and ip not in cdn_ips
+                                and not _is_edge_ip(ip)):
                             put("ip", ip, hit.source)
                     except ValueError:
                         continue
@@ -11963,7 +12132,9 @@ def trace_candidates(hits: Iterable[Hit], target: str = "",
             single_ip = extra.get("ip")
             if isinstance(single_ip, str):
                 try:
-                    if ipaddress.ip_address(single_ip).is_global:
+                    if (ipaddress.ip_address(single_ip).is_global
+                            and single_ip not in cdn_ips
+                            and not _is_edge_ip(single_ip)):
                         put("ip", single_ip, hit.source)
                 except ValueError:
                     pass
@@ -15601,6 +15772,12 @@ def build_identity(case: Case) -> dict:
 
     has_geo_consensus = any(hit.source == "geo-consensus"
                             for hit in case.hits)
+    cdn_names: List[str] = []
+    for hit in case.hits:
+        extra = hit.extra if isinstance(hit.extra, dict) else {}
+        cdn = str(extra.get("cdn") or extra.get("edge_network") or "").strip()
+        if cdn and cdn not in cdn_names:
+            cdn_names.append(cdn)
     for hit in case.hits:
         # A commenter, a friend, a group affiliate, a group or a server is
         # someone else or an organisation. Never put them on this card.
@@ -15635,11 +15812,14 @@ def build_identity(case: Case) -> dict:
             value = _identity_name(extra.get(key), handle)
             if value:
                 put("names", value)
-        location = _identity_location(extra.get("location"), handle)
-        if not location:
-            parts = [_identity_location(extra.get(key), handle)
-                     for key in ("city", "country")]
-            location = ", ".join(part for part in parts if part)
+        location = ""
+        if not (extra.get("cdn") or extra.get("edge_network")
+                or extra.get("location_is_datacenter")):
+            location = _identity_location(extra.get("location"), handle)
+            if not location:
+                parts = [_identity_location(extra.get(key), handle)
+                         for key in ("city", "country")]
+                location = ", ".join(part for part in parts if part)
         if location:
             put("locations", location)
         for email in _identity_emails(hit):
@@ -15799,20 +15979,40 @@ def build_identity(case: Case) -> dict:
     if not verified and tier_counts["handle"]:
         verdict += ("; similar handle, not proof" if similar_count
                     else "; same handle only, not proof")
+    cdn_note = ""
+    if cdn_names:
+        cdn_text = ", ".join(cdn_names)
+        cdn_note = (f"{cdn_text} CDN edge: shared proxy address, not the "
+                    "user's IP; DNS does not show the origin")
+        if summary:
+            summary += " · " + cdn_note
+        else:
+            summary = cdn_note
+        verdict += "; " + cdn_note
     geo_note = ""
     if case.target_type == "ip":
         geo_hit = next((hit for hit in case.hits
                         if hit.source == "geo-consensus"), None)
         if geo_hit:
-            geo_note = ("IP geolocation is a network estimate, not a "
-                        "street address")
-            if (geo_hit.extra or {}).get("city_uncertain"):
-                geo_note += " · providers disagree on the city"
-            if (geo_hit.extra or {}).get("exit_node"):
-                geo_note += " · proxy/VPN/hosting exit node"
-            verdict += "; " + geo_note
+            if (geo_hit.extra or {}).get("cdn"):
+                cdn = (geo_hit.extra or {}).get("cdn")
+                geo_note = (f"{cdn} CDN edge: datacenter location only, "
+                            "not the user's IP or home")
+            else:
+                geo_note = ("IP geolocation is a network estimate, not a "
+                            "street address")
+                if (geo_hit.extra or {}).get("city_uncertain"):
+                    geo_note += " · providers disagree on the city"
+                if (geo_hit.extra or {}).get("exit_node"):
+                    geo_note += " · proxy/VPN/hosting exit node"
+                verdict += "; " + geo_note
+        elif cdn_names:
+            geo_note = (f"{', '.join(cdn_names)} CDN edge: shared proxy "
+                        "address, not the user's IP; no user location is "
+                        "claimed")
     return {
-        "found": bool(names or bios or emails or locations or phones or links),
+        "found": bool(names or bios or emails or locations or phones or links
+                      or cdn_names),
         "target": {"type": case.target_type, "value": case.target},
         "names": names, "bios": bios, "locations": locations,
         "emails": emails, "phones": phones, "links": links,
@@ -16074,7 +16274,8 @@ def export_hits_csv(case: Case) -> None:
         export_csv(case.hits, Path(CFG.csv_out), case.target)
 
 
-def trace_command(target: str, target_type: str, depth: int = 2) -> int:
+def trace_command(target: str, target_type: str, depth: int = 2,
+                  conn=None) -> int:
     """Run the chain and render every hop with its origin."""
     if target_type not in TRACE_NODE_KINDS:
         sys.stderr.write("  trace takes: " + ", ".join(TRACE_NODE_KINDS) + "\n")
@@ -16083,8 +16284,9 @@ def trace_command(target: str, target_type: str, depth: int = 2) -> int:
         sys.stderr.write("  --trace needs network access; drop --offline\n")
         return 2
 
+    stream = Stream()
+
     async def probe():
-        stream = Stream()
         limiter = HostLimiter(CFG.per_host, CFG.rate)
         connector = aiohttp.TCPConnector(
             limit=max(16, CFG.concurrency * 2), ttl_dns_cache=300)
@@ -16110,8 +16312,11 @@ def trace_command(target: str, target_type: str, depth: int = 2) -> int:
                 created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     case.hits = sort_hits(dedupe_hits(h for h in hits if isinstance(h, Hit)))
     case.trace = steps
+    build_graph(case)
     case.dossier = build_identity(case)
     case.exposure = exposure_summary(case)
+    if conn is not None:
+        persist_case(conn, case, stream)
     stdio = any(value == "-" for value in
                 (CFG.json_out, CFG.csv_out, CFG.html_out, CFG.md_out))
     if not CFG.quiet and not stdio:
@@ -16227,6 +16432,12 @@ TOOLKIT: Dict[str, dict] = {
                    "func": lambda s, t, st, l: soundcloud_full(s, t, st, l)},
     "snapchat": {"kinds": ("username",), "help": "public display name",
                  "func": lambda s, t, st, l: snapchat_full(s, t, st, l)},
+    "facebook": {"kinds": ("username",),
+                 "help": "public page: name, followers, intro, links",
+                 "func": lambda s, t, st, l: facebook_lookup(s, t, st, l)},
+    "instagram": {"kinds": ("username",),
+                  "help": "public profile: name, bio, followers, links",
+                  "func": lambda s, t, st, l: instagram_lookup(s, t, st, l)},
     "openpgp": {"kinds": ("email",),
                 "help": "verified email in a published PGP key",
                 "func": lambda s, t, st, l: openpgp_check(s, t, st, l)},
@@ -17884,7 +18095,8 @@ def _case_actions(conn, case: Case, pin: bool = True) -> None:
     while True:
         print()
         print("  v) view  r) report  e) export"
-              + ("  p) pin" if pin else "") + "  b) back")
+              + ("  p) pin" if pin else "")
+              + "  t) trace  b) back")
         action = (_ask("  action › ") or "b").lower()
         if action in ("b", "q", ""):
             return
@@ -17895,6 +18107,12 @@ def _case_actions(conn, case: Case, pin: bool = True) -> None:
             _pause()
         elif action == "e":
             _export_menu(conn, case)
+        elif action == "t":
+            code = trace_command(case.target, case.target_type,
+                                 CFG.depth, conn=conn)
+            if code not in (0, 3):
+                print(f"  trace stopped (exit {code})")
+            _pause()
         elif action == "p" and pin:
             value = _ask("  hit index › ")
             try:
@@ -17904,6 +18122,78 @@ def _case_actions(conn, case: Case, pin: bool = True) -> None:
             except (TypeError, ValueError):
                 print("  bad index")
 
+
+def _menu_social_handle(platform: str, value: str) -> str:
+    raw = str(value or "").strip()
+    if platform == "facebook":
+        return facebook_username(raw)
+    if platform == "instagram":
+        return instagram_username(raw)
+    if platform == "snapchat":
+        low = raw.lower()
+        if "snapchat.com" in low:
+            return _snapchat_handle_from_url(raw)
+        handle = raw.strip().strip("/").lstrip("@")
+        if handle.lower() in ("add", "spotlight", "discover", "stories"):
+            return ""
+        return handle if SNAPCHAT_HANDLE_RE.fullmatch(handle) else ""
+    return ""
+
+
+def _direct_social(conn, platform: str) -> None:
+    platform = str(platform or "").strip().lower()
+    if platform not in ("facebook", "instagram", "snapchat"):
+        return
+    _screen(f"{platform} · direct lookup")
+    print("  public profile only · enter b to go back")
+    raw = _ask(f"  {platform} handle or profile URL › ")
+    if raw is None or raw.strip().lower() in ("", "b", "back", "q"):
+        return
+    handle = _menu_social_handle(platform, raw)
+    if not handle:
+        print(f"\n  error: invalid {platform} handle or profile URL")
+        _pause()
+        return
+    print(f"\n  target   {handle}")
+    print(f"  source   {platform} direct\n")
+
+    async def probe():
+        stream = Stream()
+        limiter = HostLimiter(CFG.per_host, CFG.rate)
+        timeout = aiohttp.ClientTimeout(total=max(30.0, CFG.timeout * 3))
+        async with aiohttp.ClientSession(
+                headers=HEADERS, timeout=timeout) as session:
+            if platform == "facebook":
+                hits = await facebook_lookup(session, handle, stream, limiter)
+            elif platform == "instagram":
+                hits = await instagram_lookup(session, handle, stream, limiter)
+            else:
+                hits = await snapchat_full(session, handle, stream, limiter)
+        return hits, stream
+
+    try:
+        hits, stream = asyncio.run(probe())
+    except KeyboardInterrupt:
+        return
+    except Exception as exc:
+        print(f"\n  error: {exc}")
+        _pause()
+        return
+    case = Case(case_id=secrets.token_hex(5), target=handle,
+                target_type="username",
+                created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    case.hits = sort_hits(dedupe_hits(
+        hit for hit in hits if isinstance(hit, Hit)))
+    build_graph(case)
+    case.dossier = build_identity(case)
+    case.exposure = exposure_summary(case)
+    persist_case(conn, case, stream)
+    render_board(case)
+    if not case.hits:
+        print("  no public profile found for this handle "
+              "(missing, private or blocked)")
+    _pause()
+    _case_actions(conn, case)
 
 def _new_investigation(conn) -> None:
     _screen("new investigation")
@@ -18320,8 +18610,10 @@ def _help_screen() -> None:
     print("    tdox alice --loose (skip catch-all probes)")
     print("\n  Menu keys")
     print("    1 scan · 2 batch · 3 monitor · 4 cases · 5 search")
+    print("    f facebook · i instagram · s snapchat (direct lookups)")
     print("    6 site health · 7 registry · 8 canary audit")
     print("    9 settings · t toolbox · h help · a about")
+    print("    every case has t) trace for the full chain")
     print("\n  Exit codes")
     print("    0 ok · 1 runtime · 2 usage · 3 hit · 4 change · 130 interrupt")
     print("\n  Verification")
@@ -18379,11 +18671,15 @@ def menu(conn) -> None:
             print("  1  new investigation        4  open case")
             print("  2  batch from file          5  search cases")
             print("  3  monitor a target")
-            print("  REGISTRY                   SYSTEM")
-            print("  6  site health              9  settings")
-            print("  7  browse registry          t  toolbox")
-            print("  8  canary audit             d  discord token")
-            print("                              h  help · a  about · q quit")
+            print("  DIRECT                     REGISTRY")
+            print("  f  facebook                 6  site health")
+            print("  i  instagram                7  browse registry")
+            print("  s  snapchat                 8  canary audit")
+            print("                             SYSTEM")
+            print("                             9  settings")
+            print("                             t  toolbox")
+            print("                             d  discord token")
+            print("                             h  help · a  about · q quit")
             choice = _ask("\n  select › ")
             if choice is None or choice.lower() in ("q", "quit", "0", "exit"):
                 return
@@ -18407,6 +18703,12 @@ def menu(conn) -> None:
                 _site_audit()
             elif choice in ("9", "settings"):
                 _settings()
+            elif choice in ("f", "facebook", "fb"):
+                _direct_social(conn, "facebook")
+            elif choice in ("i", "instagram", "ig", "insta"):
+                _direct_social(conn, "instagram")
+            elif choice in ("s", "snapchat", "snap"):
+                _direct_social(conn, "snapchat")
             elif choice in ("d", "discord", "token"):
                 _token_screen()
             elif choice in ("t", "tool", "tools", "toolbox"):

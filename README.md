@@ -16,7 +16,8 @@ next: username -> Telegram -> email -> mail domain -> IP.
 
 - 144 bundled sites, fast first run.
 - 5,253 unique sites with `--full` (4,965 without WhatsMyName).
-- 65 single-run modules with `--tool`.
+- 67 single-run modules with `--tool` (including `facebook`, `instagram`
+  and `snapchat`).
 - 10 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
@@ -191,10 +192,20 @@ python3 Tdox.py --list-tools
 | steam | 17-digit id64 or vanity | profile, real name, old names, groups, commenters, friends and public emails |
 | roblox | user id or username | profile, display name, bio, account age |
 | phone | `+14155550100` | validity, country, carrier, line type, timezones, LeakCheck records |
-| ip | `8.8.8.8` | geo consensus (5 providers), ISP, ASN, proxy flags, ports, vulns, PTR plus the PTR domain DNS, Spamhaus and SpamCop |
+| ip | `8.8.8.8` | geo consensus (5 providers), ISP, ASN, proxy flags, ports, vulns, PTR plus the PTR domain DNS, Spamhaus and SpamCop; CDN edge addresses are labelled `cdn` and never shown as a user location |
 | domain | `example.com` | DNS, RDAP, certificates, security.txt, urlscan, first archive snapshot |
 | wallet | BTC or ETH address | balance, transaction count, contracts, ENS, counterpart addresses |
 | url | `https://...` | title, metadata, contacts, robots and sitemap |
+
+CDN and Cloudflare addresses: Cloudflare publishes its address ranges.
+When an IP is in those ranges, or its geo/ASN data names a CDN edge
+(Cloudflare, Akamai, Fastly, CloudFront, Imperva, Sucuri, DDoS-Guard,
+Qrator, Bunny CDN, KeyCDN, StackPath, Vercel or Netlify), the result is
+marked `cdn`. It says plainly that the address is shared proxy
+infrastructure, not the user's IP. It does not claim a datacenter city as
+the user's location, skips Shodan, reverse-IP co-hosts and blocklists, and
+is not followed by pivots or trace. A domain behind Cloudflare therefore
+reports the CDN edge instead of a wrong city on the other side of the world.
 
 Phone parsing is offline. With `phonenumbers` installed you get carrier,
 line type and timezone. Without it you still get the E.164 form, a validity
@@ -348,8 +359,11 @@ Modules: `identity`, `email`, `domain`, `leaks`, `hibp`, `github`,
 `ip`, `dnsbl`, `ptr`, `phone`, `wallet`, `url`, `spotify`, `tiktok`,
 `dmarc`, `trace`, `headers`, `securitytxt`, `urlscan`, `mentions`, `kick`,
 `minecraft`, `devto`, `codeforces`, `leetcode`, `huggingface`, `crates`,
-`twitch`, `duolingo`, `threads`, `soundcloud`, `snapchat`, `openpgp`.
-The menu has the same list under `t`.
+`twitch`, `duolingo`, `threads`, `soundcloud`, `snapchat`, `facebook`,
+`instagram`, `openpgp`.
+The menu has the same list under `t`. Direct menu keys are `f` Facebook,
+`i` Instagram and `s` Snapchat; each takes a handle or profile URL and
+saves the result as a case.
 
 ## Trace: one clue into the next
 
@@ -369,6 +383,11 @@ python3 Tdox.py alice --trace              # depth 2
 python3 Tdox.py alice --trace --deep       # depth 3, more sources
 python3 Tdox.py me@example.com --trace     # email -> mail domain -> IP
 ```
+
+Every saved case has `t) trace` in its actions in the menu, including the
+cases made by the Facebook, Instagram and Snapchat direct lookups. The
+trace is saved as a new case. `--trace` works on every target type listed
+below.
 
 The node types are username, email, domain, IP, phone, URL, wallet,
 Discord id, Steam and Roblox. A Discord connection to Steam is followed at
@@ -877,8 +896,10 @@ the terminal report.
   their own `known` usernames. `fail` means the canary was clearly absent;
   `unknown` means a block or a changed layout. It is a reliability check for
   the registry, not for your target.
-- **Better menu.** Dashboard, scan wizard, case search, export menu, registry
-  browser, settings, help and the audit screen. No stack trace on a bad key.
+- **Better menu.** Dashboard, scan wizard, direct Facebook/Instagram/
+  Snapchat lookups (`f`/`i`/`s`), case search, export menu, trace from
+  every case (`t`), registry browser, settings, help and the audit screen.
+  No stack trace on a bad key.
 - **Better HTML.** Summary cards, confidence bars, cluster blocks, evidence
   lines and a method note. Still one self-contained file.
 
@@ -1064,7 +1085,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1066 tests cover source paths, tiers, similar-handle scoring, stricter
+1080 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1110,3 +1131,7 @@ default-on every-start auto-updater with its settings toggle, YouTube
 renamed-channel handle verification, the 32 MB maigret registry with
 stale-cache fallback, Snapchat TrueScrape/Jina fallbacks, visible-only
 bot-wall markers, WhatsMyName-first ordering, and the 44.0 version bump.
+v73 covers Cloudflare/CDN edge IP detection, geo/ASN CDN labels, keeping
+datacenter cities off the identity card, skipping CDN IPs in pivots and
+trace, direct Facebook/Instagram/Snapchat menu keys and URL parsing, and
+the trace action on every case type.
