@@ -169,18 +169,198 @@ class InstagramTests(SocialTestBase):
                 [])
         lookup.assert_not_awaited()
 
-    async def test_lookup_empty_when_api_and_page_fail(self):
+    def test_parse_true_and_scrapier_profile_and_canonical_check(self):
+        ts_payload = {"success": True, "data": {
+            "platform": "instagram", "id": "123", "handle": "alice_ig",
+            "displayName": "Alice Smith",
+            "bio": "hello mail hello@studio.fi",
+            "avatarUrl": "https://img.test/a.jpg",
+            "url": "https://www.instagram.com/alice_ig/",
+            "verified": True, "isPrivate": False,
+            "followerCount": 42, "followingCount": 7, "postCount": 3,
+            "category": "Artist",
+            "externalLinks": ["https://alice.fi",
+                              "https://instagram.com/alice_ig"],
+        }}
+        info = Tdox.parse_instagram_truescrape(ts_payload, "alice_ig")
+        self.assertEqual(info["username"], "alice_ig")
+        self.assertEqual(info["name"], "Alice Smith")
+        self.assertEqual(info["bio"], "hello mail hello@studio.fi")
+        self.assertEqual(info["followers"], "42")
+        self.assertEqual(info["following"], "7")
+        self.assertEqual(info["posts"], "3")
+        self.assertTrue(info["verified"])
+        self.assertEqual(info["links"], ["https://alice.fi"])
+        self.assertEqual(info["emails"], ["hello@studio.fi"])
+        self.assertEqual(info["avatar"], "https://img.test/a.jpg")
+        self.assertEqual(info["id"], "123")
+        self.assertEqual(info["category"], "Artist")
+        self.assertEqual(Tdox.parse_instagram_truescrape(ts_payload, "bob"), {})
+        self.assertEqual(Tdox.parse_instagram_truescrape(
+            {"success": False}), {})
+        self.assertEqual(Tdox.parse_instagram_truescrape(
+            {"success": True, "data": {"platform": "tiktok",
+                                       "handle": "alice_ig"}}), {})
+        self.assertEqual(Tdox.parse_instagram_truescrape(None), {})
+
+        payload = {"ok": True, "data": {
+            "username": "alice_ig", "fullName": "Alice Smith",
+            "biography": "hello mail hello@studio.fi",
+            "externalUrls": [
+                {"url": "https://alice.fi", "title": "Site"},
+                {"lynx_url": "https://l.instagram.com/?u=https%3A%2F%2F"
+                             "github.com%2Falice&e=abc"},
+                {"url": "https://instagram.com/alice_ig"},
+            ],
+            "followersCount": 42, "followsCount": 7, "postsCount": 3,
+            "verified": True, "private": False,
+            "businessCategoryName": "Artist",
+            "profilePicUrl": "https://img.test/a.jpg", "id": "123",
+        }}
+        info = Tdox.parse_instagram_scrapier(payload, "alice_ig")
+        self.assertEqual(info["username"], "alice_ig")
+        self.assertEqual(info["name"], "Alice Smith")
+        self.assertEqual(info["bio"], "hello mail hello@studio.fi")
+        self.assertEqual(info["followers"], "42")
+        self.assertEqual(info["following"], "7")
+        self.assertEqual(info["posts"], "3")
+        self.assertTrue(info["verified"])
+        self.assertEqual(info["links"],
+                         ["https://alice.fi", "https://github.com/alice"])
+        self.assertEqual(info["emails"], ["hello@studio.fi"])
+        self.assertEqual(info["avatar"], "https://img.test/a.jpg")
+        self.assertEqual(info["id"], "123")
+        self.assertEqual(info["category"], "Artist")
+        self.assertEqual(Tdox.parse_instagram_scrapier(payload, "bob"), {})
+        self.assertEqual(Tdox.parse_instagram_scrapier({"ok": False}), {})
+        self.assertEqual(Tdox.parse_instagram_scrapier(None), {})
+
+    async def test_lookup_truescrape_fallback_when_direct_routes_fail(self):
+        async def none(*args, **kwargs):
+            return None
+
+        page = Tdox.Page(200, "<title>Log in • Instagram</title>",
+                         "https://www.instagram.com/accounts/login/",
+                         "text/html")
+        payload = {"success": True, "data": {
+            "platform": "instagram", "handle": "alice_ig",
+            "displayName": "Alice Smith",
+            "bio": "bio hello@studio.fi",
+            "avatarUrl": "https://img.test/a.jpg",
+            "url": "https://www.instagram.com/alice_ig/",
+            "verified": True, "followerCount": 42,
+            "followingCount": 7, "postCount": 3,
+            "externalLinks": ["https://alice.fi"], "id": "123"}}
+        calls = []
+
+        async def fake_post(session, url, body, **kwargs):
+            calls.append((url, body, kwargs))
+            return payload
+
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "_json_page", new=none), \
+                mock.patch.object(Tdox, "fetch_page",
+                                  new=mock.AsyncMock(return_value=page)), \
+                mock.patch.object(Tdox, "_post_json", new=fake_post):
+            hits = await Tdox.instagram_lookup(None, "alice_ig", stream)
+        self.assertEqual(len(calls), 1)
+        url, body, kwargs = calls[0]
+        self.assertEqual(url, Tdox.TRUESCRAPE_TOOL_URL)
+        self.assertEqual(body, {
+            "tool": "instagram-profile-viewer",
+            "endpoint": "instagram.profile",
+            "params": {"handle": "alice_ig"}})
+        self.assertIn("truescrape.com/tools/instagram-profile-viewer",
+                      kwargs["headers"]["Referer"])
+        self.assertEqual(len(hits), 1)
+        hit = hits[0]
+        self.assertEqual(hit.source, "instagram")
+        self.assertEqual(hit.title, "Alice Smith")
+        self.assertEqual(hit.url, "https://www.instagram.com/alice_ig/")
+        self.assertEqual(hit.confidence, 84)
+        self.assertEqual(hit.extra["resolver"], "truescrape")
+        self.assertEqual(hit.extra["followers"], "42")
+        self.assertEqual(hit.extra["posts"], "3")
+        self.assertEqual(hit.extra["links"], ["https://alice.fi"])
+        self.assertEqual(hit.extra["emails"], ["hello@studio.fi"])
+        self.assertEqual(stream.hits, [hit])
+
+    async def test_lookup_scrapier_secondary_fallback(self):
+        async def none(*args, **kwargs):
+            return None
+
+        page = Tdox.Page(200, "<title>Log in • Instagram</title>",
+                         "https://www.instagram.com/accounts/login/",
+                         "text/html")
+        payload = {"ok": True, "data": {
+            "username": "alice_ig", "fullName": "Alice Smith",
+            "biography": "bio", "externalUrls": [{"url": "https://alice.fi"}],
+            "followersCount": 42, "followsCount": 7, "postsCount": 3,
+            "profilePicUrl": "https://img.test/a.jpg", "id": "123"}}
+        calls = []
+
+        async def fake_post(session, url, body, **kwargs):
+            calls.append((url, body))
+            if url == Tdox.TRUESCRAPE_TOOL_URL:
+                return {"success": False, "status": 429}
+            return payload
+
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "_json_page", new=none), \
+                mock.patch.object(Tdox, "fetch_page",
+                                  new=mock.AsyncMock(return_value=page)), \
+                mock.patch.object(Tdox, "_post_json", new=fake_post):
+            hits = await Tdox.instagram_lookup(None, "alice_ig", stream)
+        self.assertEqual([url for url, _ in calls],
+                         [Tdox.TRUESCRAPE_TOOL_URL,
+                          Tdox.SCRAPIER_IG_TOOL_URL])
+        self.assertEqual(calls[1][1], {"handle": "alice_ig"})
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].confidence, 84)
+        self.assertEqual(hits[0].extra["resolver"], "scrapier")
+        self.assertEqual(stream.hits, hits)
+
+    async def test_lookup_rejects_fallback_wrong_account(self):
         async def none(*args, **kwargs):
             return None
 
         page = Tdox.Page(200, "<title>Log in • Instagram</title>",
                          "https://www.instagram.com/alice_ig/", "text/html")
+        wrong = {"ok": True, "data": {"username": "bob", "fullName": "Bob",
+                                         "followersCount": 9}}
+        calls = []
+
+        async def fake_post(session, url, *args, **kwargs):
+            calls.append(url)
+            return wrong
+
+        stream = FakeStream()
         with mock.patch.object(Tdox, "_json_page", new=none), \
                 mock.patch.object(Tdox, "fetch_page",
-                                  new=mock.AsyncMock(return_value=page)):
+                                  new=mock.AsyncMock(return_value=page)), \
+                mock.patch.object(Tdox, "_post_json", new=fake_post):
+            self.assertEqual(
+                await Tdox.instagram_lookup(None, "alice_ig", stream), [])
+        self.assertEqual(calls,
+                         [Tdox.TRUESCRAPE_TOOL_URL,
+                          Tdox.SCRAPIER_IG_TOOL_URL])
+        self.assertEqual(stream.hits, [])
+
+    async def test_lookup_empty_when_api_page_and_fallbacks_fail(self):
+        async def none(*args, **kwargs):
+            return None
+
+        page = Tdox.Page(200, "<title>Log in • Instagram</title>",
+                         "https://www.instagram.com/alice_ig/", "text/html")
+        fallback = mock.AsyncMock(return_value=None)
+        with mock.patch.object(Tdox, "_json_page", new=none), \
+                mock.patch.object(Tdox, "fetch_page",
+                                  new=mock.AsyncMock(return_value=page)), \
+                mock.patch.object(Tdox, "_post_json", new=fallback):
             self.assertEqual(
                 await Tdox.instagram_lookup(None, "alice_ig", FakeStream()),
                 [])
+        self.assertEqual(fallback.await_count, 2)
 
 
 class TwitterTests(SocialTestBase):
@@ -306,6 +486,10 @@ class FacebookTests(SocialTestBase):
             Tdox.facebook_username(
                 "https://www.facebook.com/people/Alice-Smith/100001234567890/"),
             "100001234567890")
+        self.assertEqual(Tdox.facebook_username("nasa"), "nasa")
+        self.assertEqual(
+            Tdox.facebook_username("https://www.facebook.com/nike"),
+            "nike")
         for bad in ("", "https://facebook.com/groups/test", "abc",
                     "https://facebook.com/login", "bad name",
                     "https://facebook.com/profile.php", None):
@@ -406,6 +590,189 @@ class FacebookTests(SocialTestBase):
                 await Tdox.facebook_lookup(None, "bad name", FakeStream()),
                 [])
         lookup.assert_not_awaited()
+
+    def test_parse_true_and_scrapier_page_and_canonical_check(self):
+        ts_payload = {"success": True, "data": {
+            "platform": "facebook", "id": "100044561550831",
+            "handle": "alice.smith", "displayName": "Alice Smith",
+            "bio": "Bio text write alice@studio.fi",
+            "category": "Artist", "location": "Helsinki",
+            "verified": True, "avatarUrl": "https://img.test/fb.jpg",
+            "url": "https://www.facebook.com/alice.smith",
+            "externalLinks": ["https://alice.fi", "https://studio.fi"],
+            "followerCount": 1234, "followingCount": 5,
+        }}
+        info = Tdox.parse_facebook_truescrape(ts_payload, "alice.smith")
+        self.assertEqual(info["username"], "alice.smith")
+        self.assertEqual(info["name"], "Alice Smith")
+        self.assertEqual(info["bio"], "Bio text write alice@studio.fi")
+        self.assertEqual(info["location"], "Helsinki")
+        self.assertEqual(info["followers"], "1234")
+        self.assertEqual(info["links"],
+                         ["https://alice.fi", "https://studio.fi"])
+        self.assertEqual(info["emails"], ["alice@studio.fi"])
+        self.assertEqual(info["avatar"], "https://img.test/fb.jpg")
+        self.assertEqual(info["id"], "100044561550831")
+        self.assertEqual(info["category"], "Artist")
+        self.assertEqual(
+            Tdox.parse_facebook_truescrape(ts_payload, "100044561550831")
+            ["id"], "100044561550831")
+        self.assertEqual(Tdox.parse_facebook_truescrape(ts_payload, "bob"), {})
+        self.assertEqual(Tdox.parse_facebook_truescrape(
+            {"success": False}), {})
+        self.assertEqual(Tdox.parse_facebook_truescrape(
+            {"success": True, "data": {"platform": "instagram",
+                                       "handle": "alice.smith"}}), {})
+        short = {"success": True, "data": {
+            "platform": "facebook", "handle": "nasa", "displayName": "NASA",
+            "id": "100044561550831",
+            "url": "https://www.facebook.com/nasa", "followerCount": 10}}
+        self.assertEqual(
+            Tdox.parse_facebook_truescrape(short, "nasa")["username"],
+            "nasa")
+        generic = {"success": True, "data": {
+            "platform": "facebook", "handle": "alice.smith",
+            "displayName": "Alice Smith",
+            "bio": "Alice Smith is on Facebook. Join Facebook to connect "
+                   "with Alice Smith.",
+            "id": "100044561550831",
+            "url": "https://www.facebook.com/alice.smith",
+            "followerCount": 5}}
+        self.assertEqual(
+            Tdox.parse_facebook_truescrape(generic, "alice.smith")["bio"],
+            "")
+
+        payload = {"ok": True, "data": {"page": {
+            "id": "100044561550831", "name": "Alice Smith",
+            "username": "alice.smith",
+            "url": "https://www.facebook.com/alice.smith/",
+            "avatar": "https://img.test/fb.jpg",
+            "category": "Artist",
+            "intro": "Bio text write alice@studio.fi",
+            "followers": 1234, "following": 5,
+            "website": "alice.fi",
+            "websites": ["https://alice.fi", "https://studio.fi"],
+            "email": "hello@studio.fi", "address": "Helsinki",
+        }}}
+        info = Tdox.parse_facebook_scrapier(payload, "alice.smith")
+        self.assertEqual(info["username"], "alice.smith")
+        self.assertEqual(info["name"], "Alice Smith")
+        self.assertEqual(info["bio"], "Bio text write alice@studio.fi")
+        self.assertEqual(info["location"], "Helsinki")
+        self.assertEqual(info["followers"], "1234")
+        self.assertEqual(info["links"],
+                         ["https://alice.fi", "https://studio.fi"])
+        self.assertEqual(info["emails"],
+                         ["alice@studio.fi", "hello@studio.fi"])
+        self.assertEqual(info["avatar"], "https://img.test/fb.jpg")
+        self.assertEqual(info["id"], "100044561550831")
+        self.assertEqual(info["category"], "Artist")
+        self.assertEqual(
+            Tdox.parse_facebook_scrapier(payload, "100044561550831")["id"],
+            "100044561550831")
+        self.assertEqual(Tdox.parse_facebook_scrapier(payload, "bob"), {})
+        self.assertEqual(Tdox.parse_facebook_scrapier({"ok": False}), {})
+        self.assertEqual(Tdox.parse_facebook_scrapier(None), {})
+
+    async def test_lookup_truescrape_fallback_when_direct_pages_fail(self):
+        login = Tdox.Page(200, "<title>Log in</title>",
+                          "https://www.facebook.com/login/", "text/html")
+        payload = {"success": True, "data": {
+            "platform": "facebook", "id": "100044561550831",
+            "handle": "alice.smith", "displayName": "Alice Smith",
+            "bio": "Bio text write alice@studio.fi",
+            "location": "Helsinki",
+            "avatarUrl": "https://img.test/fb.jpg",
+            "url": "https://www.facebook.com/alice.smith",
+            "externalLinks": ["https://alice.fi"],
+            "followerCount": 1234}}
+        fetch = mock.AsyncMock(return_value=login)
+        calls = []
+
+        async def fake_post(session, url, body, **kwargs):
+            calls.append((url, body, kwargs))
+            return payload
+
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "fetch_page", new=fetch), \
+                mock.patch.object(Tdox, "_post_json", new=fake_post):
+            hits = await Tdox.facebook_lookup(None, "alice.smith", stream)
+        self.assertEqual(fetch.await_count, 2)
+        self.assertEqual(len(calls), 1)
+        url, body, kwargs = calls[0]
+        self.assertEqual(url, Tdox.TRUESCRAPE_TOOL_URL)
+        self.assertEqual(body, {
+            "tool": "facebook-profile-viewer",
+            "endpoint": "facebook.profile",
+            "params": {"url": "https://www.facebook.com/alice.smith"}})
+        self.assertIn("truescrape.com/tools/facebook-profile-viewer",
+                      kwargs["headers"]["Referer"])
+        self.assertEqual(len(hits), 1)
+        hit = hits[0]
+        self.assertEqual(hit.source, "facebook")
+        self.assertEqual(hit.kind, "profile:social")
+        self.assertEqual(hit.title, "Alice Smith")
+        self.assertEqual(hit.url, "https://www.facebook.com/alice.smith")
+        self.assertEqual(hit.confidence, 84)
+        self.assertEqual(hit.extra["resolver"], "truescrape")
+        self.assertEqual(hit.extra["followers"], "1234")
+        self.assertEqual(hit.extra["bio"], "Bio text write alice@studio.fi")
+        self.assertEqual(hit.extra["emails"], ["alice@studio.fi"])
+        self.assertEqual(stream.hits, [hit])
+
+    async def test_lookup_scrapier_secondary_fallback(self):
+        login = Tdox.Page(200, "<title>Log in</title>",
+                          "https://www.facebook.com/login/", "text/html")
+        payload = {"ok": True, "data": {"page": {
+            "id": "100044561550831", "name": "Alice Smith",
+            "username": "alice.smith",
+            "url": "https://www.facebook.com/alice.smith/",
+            "intro": "Bio text", "followers": 1234,
+            "websites": ["https://alice.fi"],
+            "email": "hello@studio.fi",
+            "avatar": "https://img.test/fb.jpg"}}}
+        calls = []
+
+        async def fake_post(session, url, body, **kwargs):
+            calls.append((url, body))
+            if url == Tdox.TRUESCRAPE_TOOL_URL:
+                return {"success": False, "status": 429}
+            return payload
+
+        fetch = mock.AsyncMock(return_value=login)
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "fetch_page", new=fetch), \
+                mock.patch.object(Tdox, "_post_json", new=fake_post):
+            hits = await Tdox.facebook_lookup(None, "alice.smith", stream)
+        self.assertEqual(fetch.await_count, 2)
+        self.assertEqual([url for url, _ in calls],
+                         [Tdox.TRUESCRAPE_TOOL_URL,
+                          Tdox.SCRAPIER_FB_TOOL_URL])
+        self.assertEqual(calls[1][1],
+                         {"page": "https://www.facebook.com/alice.smith"})
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].confidence, 82)
+        self.assertEqual(hits[0].extra["resolver"], "scrapier")
+        self.assertEqual(hits[0].extra["followers"], "1234")
+        self.assertEqual(stream.hits, hits)
+
+    async def test_lookup_rejects_fallback_wrong_page(self):
+        login = Tdox.Page(200, "<title>Log in</title>",
+                          "https://www.facebook.com/login/", "text/html")
+        wrong = {"ok": True, "data": {"page": {
+            "id": "999", "name": "Bob", "username": "bob",
+            "url": "https://www.facebook.com/bob/"}}}
+
+        async def fake_post(*args, **kwargs):
+            return wrong
+
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "fetch_page",
+                               new=mock.AsyncMock(return_value=login)), \
+                mock.patch.object(Tdox, "_post_json", new=fake_post):
+            self.assertEqual(
+                await Tdox.facebook_lookup(None, "alice.smith", stream), [])
+        self.assertEqual(stream.hits, [])
 
 
 class DiscordLookupTests(SocialTestBase):

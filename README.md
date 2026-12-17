@@ -721,23 +721,31 @@ The card reads these fields from the sources that publish them:
   collected and re-checked.
 - **Bio hubs**: guns.lol, Linktree, Beacons, solo.to, AllMyLinks, bio.link,
   Carrd and about.me pages linked from a bio or a Discord domain connection
-  are read for display name, bio, place, emails and social handles. Links
-  on the hub (Instagram, Telegram, TikTok, Twitch, YouTube, GitHub, Steam,
-  Discord, Facebook, Bluesky and others) are checked with their own
-  modules. A bare `guns.lol/name` in a bio is followed too.
+  are read for display name, bio, place, emails and social handles. A
+  guns.lol profile with a Cloudflare Turnstile widget is still read when
+  its profile config is present. Links on the hub (Instagram, Telegram,
+  TikTok, Twitch, YouTube, GitHub, Steam, Discord, Facebook, Bluesky and
+  others) are checked with their own modules. A bare `guns.lol/name` in a
+  bio is followed too.
 - **Instagram, X, Facebook, Discord and Spotify profiles.** Instagram
   reads the public web-profile JSON endpoint with a page-meta fallback
   (name, bio, links, public email, followers, posts and avatar). X reads
   FxTwitter JSON and falls back to the page meta (name, bio, location,
   counts, links, join date). Facebook reads public page meta from the
   site or the mobile mirror and rejects login/checkpoint pages and a
-  canonical URL that belongs to another account. Discord reads the public
-  profile and its public connections, or the token profile when a token
-  is saved. Spotify uses the existing anonymous web-player token. All
-  five run on bio hub links and Discord connections; Instagram, X and
-  Facebook also run in the identity pass. A login wall, private field or
-  missing page gives no hit, never a guess. Results from an untrusted hub
-  stay `handle` leads under the Discord trust rules.
+  canonical URL that belongs to another account; legacy 4-character Page
+  names such as `nasa` are accepted. When the direct Instagram or Facebook
+  routes return nothing (login wall, 429 or 400), a no-key public free-tool
+  fallback tries TrueScrape's `/api/tools/run` first and Scrapier's public
+  tool route second. The returned handle or page id must match the request,
+  and a fallback hit carries `resolver` (`truescrape` or `scrapier`) in its
+  extra data. Discord reads the public profile and its public connections,
+  or the token profile when a token is saved. Spotify uses the existing
+  anonymous web-player token. All five run on bio hub links and Discord
+  connections; Instagram, X and Facebook also run in the identity pass. A
+  login wall, private field or missing page gives no hit, never a guess.
+  Results from an untrusted hub stay `handle` leads under the Discord trust
+  rules.
 - **IP consensus**: five geo providers vote on city and country. A city
   needs two matching providers; a split vote keeps the country and lists
   the cities. The card shows the vote, the other places and proxy/hosting
@@ -1032,7 +1040,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1038 tests cover source paths, tiers, similar-handle scoring, stricter
+1046 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1071,5 +1079,6 @@ and avatar correlation. v71 covers hub social-link aliases and lookups,
 Discord profile/connection scope tags, weak-lead pivot blocking, weak
 chain labels and the candidate comparison verdicts in the dossier,
 Markdown and HTML exports. v72 covers the Instagram, X, Facebook,
-Discord and Spotify lookups, their parsers, hub-link routing, Discord
-connection routing, trust scoping and the 44.0 version bump.
+Discord and Spotify lookups, their parsers, direct routes, TrueScrape and
+Scrapier public fallbacks, hub-link routing, Discord connection routing,
+trust scoping and the 44.0 version bump.

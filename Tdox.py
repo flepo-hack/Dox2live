@@ -5385,7 +5385,7 @@ async def spotify_lookup(session, userid, stream):
 
 INSTAGRAM_HANDLE_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
 TWITTER_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
-FACEBOOK_HANDLE_RE = re.compile(r"^[A-Za-z0-9.]{5,60}$")
+FACEBOOK_HANDLE_RE = re.compile(r"^[A-Za-z0-9.]{4,60}$")
 INSTAGRAM_RESERVED = {
     "about", "accounts", "activity", "api", "blog", "business", "challenge",
     "creators", "developer", "developers", "direct", "download", "emails",
@@ -5417,6 +5417,19 @@ INSTAGRAM_HEADERS = dict(HEADERS, **{
 FACEBOOK_HEADERS = dict(HEADERS, **{
     "Accept-Language": "en-US,en;q=0.9",
     "Referer": "https://www.facebook.com/",
+})
+SCRAPIER_IG_TOOL_URL = "https://scrapier.io/api/tools/instagram-profile/"
+SCRAPIER_FB_TOOL_URL = "https://scrapier.io/api/tools/facebook-page/"
+SCRAPIER_HEADERS = dict(HEADERS, **{
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "Origin": "https://scrapier.io",
+})
+TRUESCRAPE_TOOL_URL = "https://truescrape.com/api/tools/run"
+TRUESCRAPE_HEADERS = dict(HEADERS, **{
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "Origin": "https://truescrape.com",
 })
 
 
@@ -5678,6 +5691,135 @@ def parse_instagram_page(body: str, username: str = "") -> dict:
     }
 
 
+def _truescrape_social_payload(data: Any, platform: str) -> dict:
+    """The profile object inside a TrueScrape free-tool response."""
+    if not isinstance(data, dict) or data.get("success") is False:
+        return {}
+    payload = data.get("data")
+    if not isinstance(payload, dict):
+        return {}
+    got = str(payload.get("platform") or "").strip().lower()
+    if got and got != platform:
+        return {}
+    return payload
+
+
+def parse_instagram_truescrape(data: Any, username: str = "") -> dict:
+    """TrueScrape free-tool JSON for a public Instagram profile."""
+    payload = _truescrape_social_payload(data, "instagram")
+    if not payload:
+        return {}
+    handle = str(payload.get("handle") or payload.get("username")
+                   or "").strip().lstrip("@")
+    if not handle or not INSTAGRAM_HANDLE_RE.fullmatch(handle):
+        return {}
+    wanted = str(username or "").strip().lstrip("@")
+    if wanted and handle.lower() != wanted.lower():
+        return {}
+    full_name = str(payload.get("displayName") or payload.get("fullName")
+                    or payload.get("full_name") or "").strip()
+    bio = str(payload.get("bio") or payload.get("biography") or "").strip()
+    raw_links = payload.get("externalLinks")
+    if not isinstance(raw_links, list):
+        raw_links = payload.get("externalUrls") or []
+    links = _social_links(raw_links, skip_hosts=("instagram.com",
+                                                 "instagr.am", "facebook.com"))
+    emails = _social_emails(bio, payload.get("email"),
+                            payload.get("publicEmail"),
+                            payload.get("businessEmail"))
+    followers = _social_count(payload.get("followerCount")
+                              if payload.get("followerCount") is not None
+                              else payload.get("followersCount"))
+    following = _social_count(payload.get("followingCount")
+                              if payload.get("followingCount") is not None
+                              else payload.get("followsCount"))
+    posts = _social_count(payload.get("postCount")
+                          if payload.get("postCount") is not None
+                          else payload.get("postsCount"))
+    avatar = str(payload.get("avatarUrl")
+                 or payload.get("profilePicUrl") or "")
+    return {
+        "username": handle,
+        "name": full_name or handle,
+        "full_name": full_name,
+        "bio": bio[:300],
+        "links": links[:6],
+        "emails": emails,
+        "followers": followers,
+        "following": following,
+        "posts": posts,
+        "verified": bool(payload.get("verified")
+                         or payload.get("is_verified")),
+        "private": bool(payload.get("isPrivate")
+                        or payload.get("is_private")),
+        "category": str(payload.get("category")
+                        or payload.get("businessCategoryName") or ""),
+        "avatar": avatar,
+        "id": str(payload.get("id") or ""),
+    }
+
+
+def parse_instagram_scrapier(data: Any, username: str = "") -> dict:
+    """Public Scrapier tool JSON for an Instagram profile."""
+    if not isinstance(data, dict) or data.get("ok") is False:
+        return {}
+    payload = data.get("data")
+    if isinstance(payload, dict) and isinstance(payload.get("profile"), dict):
+        payload = payload["profile"]
+    if not isinstance(payload, dict):
+        return {}
+    handle = str(payload.get("username") or "").strip().lstrip("@")
+    if not handle or not INSTAGRAM_HANDLE_RE.fullmatch(handle):
+        return {}
+    wanted = str(username or "").strip().lstrip("@")
+    if wanted and handle.lower() != wanted.lower():
+        return {}
+    full_name = str(payload.get("fullName")
+                    or payload.get("full_name") or "").strip()
+    bio = str(payload.get("biography") or payload.get("bio") or "").strip()
+    raw_links: List[Any] = []
+    for key in ("externalUrls", "bioLinks", "bio_links"):
+        value = payload.get(key)
+        if isinstance(value, list):
+            raw_links.extend(value)
+        elif isinstance(value, (str, dict)):
+            raw_links.append(value)
+    links = _social_links(raw_links, skip_hosts=("instagram.com",
+                                                 "instagr.am", "facebook.com"))
+    emails = _social_emails(bio, payload.get("businessEmail"),
+                            payload.get("publicEmail"), payload.get("email"))
+    followers = _social_count(payload.get("followersCount")
+                              if payload.get("followersCount") is not None
+                              else payload.get("follower_count"))
+    following = _social_count(payload.get("followsCount")
+                              if payload.get("followsCount") is not None
+                              else payload.get("following_count"))
+    posts = _social_count(payload.get("postsCount")
+                          if payload.get("postsCount") is not None
+                          else payload.get("media_count"))
+    avatar = str(payload.get("profilePicUrl")
+                 or payload.get("profile_pic_url") or "")
+    return {
+        "username": handle,
+        "name": full_name or handle,
+        "full_name": full_name,
+        "bio": bio[:300],
+        "links": links[:6],
+        "emails": emails,
+        "followers": followers,
+        "following": following,
+        "posts": posts,
+        "verified": bool(payload.get("verified")
+                         or payload.get("is_verified")),
+        "private": bool(payload.get("private")
+                        or payload.get("is_private")),
+        "category": str(payload.get("businessCategoryName")
+                        or payload.get("category") or ""),
+        "avatar": avatar,
+        "id": str(payload.get("id") or ""),
+    }
+
+
 async def instagram_lookup(session, username, stream, limiter=None):
     """Read a public Instagram profile from the web profile API or page."""
     handle = instagram_username(username)
@@ -5690,6 +5832,7 @@ async def instagram_lookup(session, username, stream, limiter=None):
         limiter=limiter, timeout=15)
     info = parse_instagram_user(data, handle)
     confidence = 90 if info else 0
+    used_fallback = ""
     if not info:
         page = await fetch_page(
             session, "GET",
@@ -5700,6 +5843,32 @@ async def instagram_lookup(session, username, stream, limiter=None):
             info = parse_instagram_page(page.body or "", handle)
             if info:
                 confidence = 86
+    if not info:
+        fallbacks = (
+            ("truescrape", TRUESCRAPE_TOOL_URL, TRUESCRAPE_HEADERS,
+             "https://truescrape.com/tools/instagram-profile-viewer",
+             {"tool": "instagram-profile-viewer",
+              "endpoint": "instagram.profile",
+              "params": {"handle": handle}},
+             parse_instagram_truescrape, 84),
+            ("scrapier", SCRAPIER_IG_TOOL_URL, SCRAPIER_HEADERS,
+             "https://scrapier.io/tools/instagram-profile-viewer",
+             {"handle": handle}, parse_instagram_scrapier, 84),
+        )
+        for resolver, url, base_headers, referer, body, parser, score in (
+                fallbacks):
+            try:
+                payload = await _post_json(
+                    session, url, body,
+                    headers=dict(base_headers, Referer=referer),
+                    limiter=limiter, timeout=20)
+                info = parser(payload, handle)
+                if info:
+                    confidence = score
+                    used_fallback = resolver
+                    break
+            except Exception as exc:
+                debug_log(f"instagram {resolver} fallback", exc)
     if not info:
         return []
     uname = info["username"]
@@ -5739,6 +5908,8 @@ async def instagram_lookup(session, username, stream, limiter=None):
         "platform": "instagram",
         "profile_url": url,
     }
+    if used_fallback:
+        extra["resolver"] = used_fallback
     hit = Hit("instagram", "profile:social", info.get("name") or uname,
               detail="  ".join(parts) or "instagram profile", url=url,
               confidence=confidence, extra=extra)
@@ -6090,6 +6261,155 @@ def _facebook_profile_url(handle: str) -> str:
     return f"https://www.facebook.com/{quote(str(handle), safe='')}"
 
 
+def _facebook_canonical_matches(wanted: str, uname: str, pid: str,
+                                canonical: str) -> bool:
+    """True when a fallback page belongs to the requested handle or id."""
+    if not wanted:
+        return True
+    want = wanted.lower()
+    if uname and uname.lower() == want:
+        return True
+    if pid and pid == wanted:
+        return True
+    if canonical:
+        parsed = urlparse(canonical if "://" in canonical
+                          else "https://" + canonical)
+        host = _platform_base_host(parsed.hostname or "")
+        if host == "facebook.com":
+            parts = [part for part in parsed.path.split("/") if part]
+            first = parts[0] if parts else ""
+            if first.lower() == "profile.php":
+                found = re.search(r"(?:^|&)id=(\d{5,})", parsed.query)
+                if found and found.group(1) == wanted:
+                    return True
+            elif first.lower() == "people" and len(parts) >= 3 \
+                    and parts[2] == wanted:
+                return True
+            elif first and first.lower() == want:
+                return True
+    return False
+
+
+def parse_facebook_truescrape(data: Any, username: str = "") -> dict:
+    """TrueScrape free-tool JSON for a public Facebook Page or profile."""
+    page = _truescrape_social_payload(data, "facebook")
+    if not page:
+        return {}
+    wanted = str(username or "").strip().lstrip("@")
+    uname = str(page.get("handle") or page.get("username")
+                or "").strip().lstrip("@")
+    pid = str(page.get("id") or "").strip()
+    canonical = str(page.get("url") or "").strip()
+    if not _facebook_canonical_matches(wanted, uname, pid, canonical):
+        return {}
+    name = str(page.get("displayName") or page.get("name") or "").strip()
+    low_name = name.lower()
+    if not name or low_name in ("facebook", "log in", "login", "sign up") \
+            or "log in" in low_name:
+        return {}
+    bio = str(page.get("bio") or page.get("intro")
+              or page.get("description") or "").strip()[:300]
+    low_bio = bio.lower()
+    if any(bit in low_bio for bit in (
+            "join facebook", "log in", "log into", "sign up",
+            "see posts, photos and more", "create an account",
+            "facebook helps you", "connect with")):
+        bio = ""
+    raw_links = page.get("externalLinks")
+    raw_links = list(raw_links) if isinstance(raw_links, list) else []
+    websites = page.get("websites")
+    if isinstance(websites, list):
+        raw_links.extend(websites)
+    elif isinstance(websites, str):
+        raw_links.append(websites)
+    site = str(page.get("website") or "").strip()
+    if site:
+        raw_links.append(site if "://" in site else "https://" + site)
+    links = _social_links(raw_links, skip_hosts=("facebook.com", "fb.com",
+                                                "fbcdn.net", "facebook.net"))
+    emails = _social_emails(bio, page.get("email"))
+    followers = _social_count(page.get("followerCount")
+                              if page.get("followerCount") is not None
+                              else page.get("followers"))
+    handle = uname or (wanted if wanted and not wanted.isdigit() else "") or pid
+    if not handle or not FACEBOOK_HANDLE_RE.fullmatch(handle):
+        return {}
+    return {
+        "username": handle,
+        "name": name,
+        "bio": bio,
+        "location": str(page.get("location") or page.get("address")
+                        or "").strip()[:80],
+        "followers": followers,
+        "links": links[:6],
+        "emails": emails,
+        "avatar": str(page.get("avatarUrl") or page.get("avatar") or ""),
+        "id": pid,
+        "category": str(page.get("category") or ""),
+    }
+
+
+def parse_facebook_scrapier(data: Any, username: str = "") -> dict:
+    """Public Scrapier page-viewer JSON for a Facebook Page or profile."""
+    if not isinstance(data, dict) or data.get("ok") is False:
+        return {}
+    payload = data.get("data")
+    if isinstance(payload, dict) and isinstance(payload.get("page"), dict):
+        page = payload["page"]
+    elif isinstance(payload, dict):
+        page = payload
+    elif isinstance(data.get("page"), dict):
+        page = data["page"]
+    else:
+        return {}
+    if not isinstance(page, dict):
+        return {}
+    wanted = str(username or "").strip().lstrip("@")
+    uname = str(page.get("username") or "").strip().lstrip("@")
+    pid = str(page.get("id") or "").strip()
+    canonical = str(page.get("url") or "").strip()
+    if not _facebook_canonical_matches(wanted, uname, pid, canonical):
+        return {}
+    name = str(page.get("name") or "").strip()
+    low_name = name.lower()
+    if not name or low_name in ("facebook", "log in", "login", "sign up") \
+            or "log in" in low_name:
+        return {}
+    bio = str(page.get("intro") or page.get("description") or "").strip()[:300]
+    raw_links: List[Any] = []
+    websites = page.get("websites")
+    if isinstance(websites, list):
+        raw_links.extend(websites)
+    elif isinstance(websites, str):
+        raw_links.append(websites)
+    site = str(page.get("website") or "").strip()
+    if site:
+        raw_links.append(site if "://" in site else "https://" + site)
+    links = _social_links(raw_links, skip_hosts=("facebook.com", "fb.com",
+                                                "fbcdn.net", "facebook.net"))
+    emails = _social_emails(bio, page.get("email"))
+    followers = _social_count(page.get("followers")
+                              if page.get("followers") is not None
+                              else page.get("followers_count"))
+    handle = uname or (wanted if wanted and not wanted.isdigit() else "") or pid
+    if not handle or not FACEBOOK_HANDLE_RE.fullmatch(handle):
+        return {}
+    return {
+        "username": handle,
+        "name": name,
+        "bio": bio,
+        "location": str(page.get("address") or page.get("location")
+                        or "").strip()[:80],
+        "followers": followers,
+        "links": links[:6],
+        "emails": emails,
+        "avatar": str(page.get("avatar") or page.get("profile_picture_url")
+                      or ""),
+        "id": pid,
+        "category": str(page.get("category") or ""),
+    }
+
+
 async def facebook_lookup(session, username, stream, limiter=None):
     """Read a public Facebook page from the site or the mobile mirror."""
     handle = facebook_username(username)
@@ -6103,6 +6423,7 @@ async def facebook_lookup(session, username, stream, limiter=None):
     ]
     info: dict = {}
     confidence = 0
+    used_fallback = ""
     for index, url in enumerate(urls):
         page = await fetch_page(session, "GET", url, headers=FACEBOOK_HEADERS,
                                 limiter=limiter, timeout=15)
@@ -6121,6 +6442,33 @@ async def facebook_lookup(session, username, stream, limiter=None):
         if info:
             confidence = 88 if index == 0 else 84
             break
+    if not info:
+        page_url = _facebook_profile_url(handle)
+        fallbacks = (
+            ("truescrape", TRUESCRAPE_TOOL_URL, TRUESCRAPE_HEADERS,
+             "https://truescrape.com/tools/facebook-profile-viewer",
+             {"tool": "facebook-profile-viewer",
+              "endpoint": "facebook.profile",
+              "params": {"url": page_url}},
+             parse_facebook_truescrape, 84),
+            ("scrapier", SCRAPIER_FB_TOOL_URL, SCRAPIER_HEADERS,
+             "https://scrapier.io/tools/facebook-profile-viewer",
+             {"page": page_url}, parse_facebook_scrapier, 82),
+        )
+        for resolver, url, base_headers, referer, body, parser, score in (
+                fallbacks):
+            try:
+                payload = await _post_json(
+                    session, url, body,
+                    headers=dict(base_headers, Referer=referer),
+                    limiter=limiter, timeout=20)
+                info = parser(payload, handle)
+                if info:
+                    confidence = score
+                    used_fallback = resolver
+                    break
+            except Exception as exc:
+                debug_log(f"facebook {resolver} fallback", exc)
     if not info:
         return []
     uname = info.get("username") or handle
@@ -6151,6 +6499,8 @@ async def facebook_lookup(session, username, stream, limiter=None):
         "platform": "facebook",
         "profile_url": url,
     }
+    if used_fallback:
+        extra["resolver"] = used_fallback
     hit = Hit("facebook", "profile:social", info.get("name") or uname,
               detail="  ".join(parts) or "facebook profile", url=url,
               confidence=confidence, extra=extra)
@@ -12309,8 +12659,6 @@ async def bio_link_lookup(session, url, stream, limiter=None):
     if page.error or not 200 <= page.status < 400:
         return []
     body = page.body or ""
-    if bot_wall(body, getattr(page, "content_type", "")):
-        return []
     final = page.final_url or url
     platform = _host_of(final) or host
     parsed = _empty_profile(platform)
@@ -12320,6 +12668,12 @@ async def bio_link_lookup(session, url, stream, limiter=None):
         parsed = parse_linktree(body)
     elif host == "beacons.ai" or platform == "beacons.ai":
         parsed = parse_beacons(body)
+    # guns.lol embeds a Cloudflare Turnstile widget on real profiles; a
+    # parsed profile config proves the page is not a challenge wall.
+    if bot_wall(body, getattr(page, "content_type", "")) \
+            and not ((host == "guns.lol" or platform == "guns.lol")
+                     and parsed.get("_has_config")):
+        return []
     if host == "guns.lol" and not parsed.get("_has_config"):
         return []
     generic = parse_generic_profile(body, final,
