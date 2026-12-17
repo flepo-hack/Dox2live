@@ -647,7 +647,9 @@ class SiteReliabilityTests(unittest.IsolatedAsyncioTestCase):
         single = Tdox.geo_consensus([
             {"city": "Helsinki", "country": "Finland",
              "country_code": "FI"}])
-        self.assertEqual(single["city"], "Helsinki")
+        self.assertEqual(single["city"], "")
+        self.assertTrue(single["city_unconfirmed"])
+        self.assertEqual(single["location"], "Finland")
         self.assertEqual(single["confidence"], 60)
         tie = Tdox.geo_consensus([
             {"country": "United States", "country_code": "US"},

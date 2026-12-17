@@ -9279,9 +9279,11 @@ async def email_policy(session, domain, stream, limiter=None):
     hits = [hit]
     for ip in spf_ips[:3]:
         ip_hit = Hit("spf-ip", "ip", ip,
-                     detail=f"authorized sender IP in {domain} SPF",
+                     detail=(f"authorized email sender IP in {domain} SPF "
+                             "(mail infrastructure, not site IP)"),
                      confidence=85,
-                     extra={"A": [ip], "ip": ip, "domain": domain})
+                     extra={"A": [ip], "ip": ip, "domain": domain,
+                            "infra": True, "not_site_ip": True})
         await stream.emit(ip_hit)
         hits.append(ip_hit)
     return hits
@@ -10156,19 +10158,38 @@ async def urlscan_domain(session, domain, stream, limiter=None):
     parsed = parse_urlscan(data, domain)
     if not parsed["scans"]:
         return []
+    cdn = _edge_network_name(
+        "", [{"org": " ".join(parsed["asns"])},
+              {"hostname": " ".join(parsed["servers"])}])
+    if not cdn:
+        cdn = next((_edge_network_name(ip) for ip in parsed["ips"]
+                    if _edge_network_name(ip)), "")
     parts = [f"scans={parsed['scans']}"]
     if parsed["servers"]:
         parts.append("server=" + ",".join(parsed["servers"][:2]))
     if parsed["asns"]:
         parts.append("asn=" + parsed["asns"][0][:30])
+    if cdn:
+        parts.append("cdn=" + cdn)
+    clean_ips = [ip for ip in parsed["ips"] if not _edge_network_name(ip)]
+    extra = {"scans": parsed["scans"],
+             "A": clean_ips if cdn else parsed["ips"],
+             "servers": parsed["servers"], "asns": parsed["asns"],
+             "scanned_urls": parsed["urls"]}
+    if cdn:
+        extra.update({"cdn": cdn, "edge": True, "origin_hidden": True,
+                      "location_is_datacenter": True})
     hit = Hit("urlscan", "scan", domain, detail="  ".join(parts),
               url=f"https://urlscan.io/domain/{domain}", confidence=80,
-              extra={"scans": parsed["scans"], "A": parsed["ips"],
-                     "servers": parsed["servers"], "asns": parsed["asns"],
-                     "scanned_urls": parsed["urls"]})
+              extra=extra)
     await stream.emit(hit)
     hits = [hit]
     for ip in parsed["ips"][:4]:
+        edge = _edge_network_name(ip)
+        if cdn or edge:
+            # Shared edge addresses are not the site's own IP. Never emit
+            # them as individual page-IP hits.
+            continue
         ip_hit = Hit("urlscan-ip", "ip", ip,
                      detail=f"page IP in {parsed['scans']} public scan(s)",
                      confidence=75, extra={"A": [ip], "domain": domain})
@@ -10376,10 +10397,12 @@ async def domain_full(session, domain, stream, limiter=None):
     for result in results:
         if isinstance(result, list):
             hits.extend(result)
-    # The A records are real addresses. Enrich the first two, so a domain
-    # scan also shows the network and the open ports behind it.
+    # Only real DNS A records are the site's addresses. SPF sender IPs,
+    # mailbox hosts and scan IPs are other infrastructure.
     addresses: List[str] = []
     for hit in hits:
+        if hit.source != "dns" or hit.kind != "domain":
+            continue
         for value in (hit.extra or {}).get("A") or []:
             try:
                 address = str(ipaddress.ip_address(str(value)))
@@ -10387,8 +10410,7 @@ async def domain_full(session, domain, stream, limiter=None):
                 continue
             if address not in addresses:
                 addresses.append(address)
-    for address in addresses[:2]:
-        hits.extend(await ip_full(session, address, stream, limiter))
+    crt_names: List[str] = []
     page = await fetch_page(
         session, "GET",
         f"https://crt.sh/?q=%25.{quote(domain, safe='')}&output=json",
@@ -10408,10 +10430,19 @@ async def domain_full(session, domain, stream, limiter=None):
                     if not name or name in seen or "*" in name:
                         continue
                     seen.add(name)
+                    crt_names.append(name)
                     hit = Hit("crt.sh", "cert", name, url=f"https://{name}",
                               confidence=80)
                     await stream.emit(hit)
                     hits.append(hit)
+    for address in addresses[:2]:
+        hits.extend(await ip_full(session, address, stream, limiter))
+    root_cdn = next(
+        (str((hit.extra or {}).get("cdn")) for hit in hits
+         if hit.source == "cdn" and (hit.extra or {}).get("cdn")), "")
+    if root_cdn:
+        hits.extend(await _discover_direct_hosts(
+            session, domain, stream, limiter, crt_names, root_cdn))
     return hits
 
 
@@ -10491,20 +10522,69 @@ _EDGE_RANGES: List[Tuple[str, Tuple[Any, ...]]] = [
                          for cidr in CLOUDFLARE_RANGES)),
 ]
 _EDGE_NETWORKS = (
-    ("Cloudflare", ("cloudflare",), {"13335"}),
-    ("Akamai", ("akamai",), {"20940", "16625"}),
-    ("Fastly", ("fastly",), {"54113"}),
-    ("Amazon CloudFront", ("cloudfront",), set()),
+    ("Cloudflare", ("cloudflare", "cloudflareinc"), {"13335"}),
+    ("Akamai", ("akamai", "akamaiedge", "edgekey", "edgesuite",
+                "akamai.net", "akamaitechnologies"),
+     {"20940", "16625", "16702"}),
+    ("Fastly", ("fastly", "fastlylb"), {"54113"}),
+    ("Amazon CloudFront", ("cloudfront", "amazon-cf"), set()),
+    ("AWS Global Accelerator", ("awsglobalaccelerator",
+                                "globalaccelerator"), set()),
+    ("Azure Front Door", ("azurefd", "frontdoor"), set()),
+    ("Google Cloud CDN", ("google cloud cdn", "googlecdn"), set()),
     ("Imperva", ("imperva", "incapsula"), set()),
     ("Sucuri", ("sucuri",), set()),
     ("DDoS-Guard", ("ddos-guard", "ddos guard"), set()),
     ("Qrator", ("qrator",), set()),
-    ("Bunny CDN", ("bunnycdn", "bunny.net"), set()),
+    ("Bunny CDN", ("bunnycdn", "bunny.net", "b-cdn.net"), set()),
     ("KeyCDN", ("keycdn",), set()),
     ("StackPath", ("stackpath",), set()),
+    ("CDN77", ("cdn77",), set()),
+    ("Gcore CDN", ("gcore", "gcdn.co"), set()),
     ("Vercel", ("vercel",), set()),
     ("Netlify", ("netlify",), set()),
 )
+
+_HOSTING_NETWORKS = (
+    ("Amazon AWS", ("amazon", "aws", "amazon technologies"), set()),
+    ("Google Cloud", ("google",), set()),
+    ("Microsoft Azure", ("microsoft", "azure"), set()),
+    ("Cloudflare", ("cloudflare",), {"13335"}),
+    ("Akamai", ("akamai",), {"20940", "16625", "16702"}),
+    ("Fastly", ("fastly",), {"54113"}),
+    ("DigitalOcean", ("digitalocean", "digital ocean"), {"14061"}),
+    ("Hetzner", ("hetzner",), {"24940"}),
+    ("OVH", ("ovh",), {"16276"}),
+    ("Linode", ("linode",), {"63949"}),
+    ("Vultr", ("vultr", "constant company"), set()),
+    ("Oracle Cloud", ("oracle",), set()),
+    ("Contabo", ("contabo",), set()),
+    ("Leaseweb", ("leaseweb",), set()),
+    ("WorldStream", ("worldstream",), set()),
+    ("Scaleway", ("scaleway", "online sas"), set()),
+    ("UpCloud", ("upcloud",), set()),
+    ("M247", ("m247",), set()),
+    ("Alibaba Cloud", ("alibaba", "aliyun"), set()),
+    ("Tencent Cloud", ("tencent",), set()),
+    ("Huawei Cloud", ("huawei cloud",), set()),
+)
+
+
+def _rows_network_text(rows: Iterable[dict]) -> Tuple[str, set]:
+    pieces: List[str] = []
+    asns: set = set()
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        for key in ("org", "isp", "asn", "hostname", "company",
+                    "network", "ptr", "server", "asnname"):
+            value = row.get(key)
+            if value:
+                pieces.append(str(value))
+        found = re.search(r"\d{2,7}", str(row.get("asn") or ""))
+        if found:
+            asns.add(found.group(0))
+    return " ".join(pieces).lower(), asns
 
 
 def _edge_network_name(ip: Any = "", rows: Iterable[dict] = ()) -> str:
@@ -10517,21 +10597,18 @@ def _edge_network_name(ip: Any = "", rows: Iterable[dict] = ()) -> str:
         for name, networks in _EDGE_RANGES:
             if any(address in network for network in networks):
                 return name
-    pieces: List[str] = []
-    asns: set = set()
-    for row in rows or ():
-        if not isinstance(row, dict):
-            continue
-        for key in ("org", "isp", "asn", "hostname", "company",
-                    "network"):
-            value = row.get(key)
-            if value:
-                pieces.append(str(value))
-        found = re.search(r"\d{2,7}", str(row.get("asn") or ""))
-        if found:
-            asns.add(found.group(0))
-    text = " ".join(pieces).lower()
+    text, asns = _rows_network_text(rows)
     for name, needles, asn_values in _EDGE_NETWORKS:
+        if any(needle in text for needle in needles) \
+                or (asn_values and asns & set(asn_values)):
+            return name
+    return ""
+
+
+def _hosting_network_name(rows: Iterable[dict]) -> str:
+    """Name a cloud or hosting provider. A server city is not a home."""
+    text, asns = _rows_network_text(rows)
+    for name, needles, asn_values in _HOSTING_NETWORKS:
         if any(needle in text for needle in needles) \
                 or (asn_values and asns & set(asn_values)):
             return name
@@ -10562,6 +10639,239 @@ def _cdn_ips_from_hits(hits: Iterable[Hit]) -> set:
             except ValueError:
                 continue
             out.add(str(address))
+    return out
+
+
+def parse_hostsearch(text: str) -> List[dict]:
+    """Rows from hackertarget hostsearch: subdomain,public IP."""
+    out: List[dict] = []
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line or "," not in line:
+            continue
+        host, _, value = line.partition(",")
+        host = host.strip().lower().rstrip(".")
+        value = value.strip()
+        if not DOMAIN_RE.fullmatch(host):
+            continue
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            continue
+        if not address.is_global:
+            continue
+        out.append({"host": host, "ip": str(address)})
+    return out
+
+
+def _direct_page_title(page: Optional[Page]) -> str:
+    if page is None or page.error:
+        return ""
+    signals = parse_signals(page.body or "")
+    title = signals.title or signals.meta.get("og:title", "")
+    return _clean_text(title)[:120]
+
+
+def _titles_match(first: str, second: str) -> bool:
+    left, right = _norm_place(first), _norm_place(second)
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    if min(len(left), len(right)) >= 8 and (left in right or right in left):
+        return True
+    left_words = set(left.split())
+    right_words = set(right.split())
+    if len(left_words) >= 2 and len(right_words) >= 2:
+        overlap = len(left_words & right_words)
+        return overlap / max(len(left_words), len(right_words)) >= 0.8
+    return False
+
+
+def parse_rapiddns_subdomains(text: str, domain: str) -> List[str]:
+    """Subdomain names from a RapidDNS subdomain table."""
+    wanted = str(domain or "").strip().lower().strip(".")
+    out: List[str] = []
+    for host in parse_rapiddns(text):
+        if host != wanted and host.endswith("." + wanted) \
+                and host not in out:
+            out.append(host)
+    return out
+
+
+async def _discover_direct_hosts(session, domain: str, stream,
+                                 limiter=None, crt_names: Optional[list] = None,
+                                 cdn_name: str = "CDN") -> List[Hit]:
+    """Find public non-CDN subdomain hosts behind a CDN. No guessing."""
+    domain = str(domain or "").strip().lower().strip(".")
+    if not DOMAIN_RE.fullmatch(domain):
+        return []
+    candidates: List[dict] = []
+    seen_hosts = set()
+    seen_ips = set()
+
+    def add(host: str, ip: str, source: str) -> None:
+        host = str(host or "").strip().lower().rstrip(".")
+        if not host or host == domain or not host.endswith("." + domain):
+            return
+        if host in seen_hosts or len(candidates) >= 8:
+            return
+        try:
+            address = str(ipaddress.ip_address(str(ip or "").strip()))
+        except ValueError:
+            return
+        if not ipaddress.ip_address(address).is_global \
+                or address in seen_ips or _is_edge_ip(address):
+            return
+        seen_hosts.add(host)
+        seen_ips.add(address)
+        candidates.append({"host": host, "ip": address,
+                           "source": source})
+
+    page = await fetch_page(
+        session, "GET", "https://api.hackertarget.com/hostsearch/",
+        params={"q": domain}, limiter=limiter, timeout=20)
+    if page.status == 200 and not page.error \
+            and "error" not in (page.body or "").lower()[:80]:
+        for row in parse_hostsearch(page.body):
+            add(row["host"], row["ip"], "hostsearch")
+
+    names: List[Tuple[str, str]] = []
+    for name in crt_names or []:
+        name = str(name or "").strip().lower().rstrip(".")
+        if name and name != domain and name.endswith("." + domain) \
+                and name not in seen_hosts \
+                and all(name != item[0] for item in names):
+            names.append((name, "crt.sh"))
+    if not candidates:
+        page = await fetch_page(
+            session, "GET",
+            f"https://rapiddns.io/subdomain/{quote(domain, safe='')}?full=1",
+            limiter=limiter, timeout=20)
+        if page.status == 200 and not page.error:
+            for host in parse_rapiddns_subdomains(page.body, domain):
+                if host not in seen_hosts \
+                        and all(host != item[0] for item in names):
+                    names.append((host, "rapiddns"))
+
+    if names:
+        picks = names[:12]
+        results = await asyncio.gather(
+            *(doh_query(session, host, "A", limiter)
+              for host, _source in picks), return_exceptions=True)
+        for (host, source), values in zip(picks, results):
+            if not isinstance(values, list):
+                continue
+            for value in values[:2]:
+                add(host, value, f"{source} DNS")
+
+    if candidates:
+        ptr_results = await asyncio.gather(
+            *(_ptr_query_names(session, row["ip"], limiter)
+              for row in candidates), return_exceptions=True)
+        direct: List[dict] = []
+        for row, values in zip(candidates, ptr_results):
+            ptr_names = values if isinstance(values, list) else []
+            if _edge_network_name(
+                    row["ip"], [{"hostname": name} for name in ptr_names]):
+                continue
+            direct.append(row)
+        candidates = direct[:4]
+
+    if not candidates:
+        note = Hit(
+            "origin-check", "domain", domain,
+            detail=(f"{cdn_name} hides the origin; no public non-CDN "
+                    "subdomain host found"),
+            confidence=55,
+            extra={"domain": domain, "origin_hidden": True,
+                   "cdn": cdn_name, "direct_hosts": [],
+                   "location_is_datacenter": True})
+        await stream.emit(note)
+        return [note]
+
+    jobs = [fetch_page(session, "GET", f"https://{domain}/",
+                       limiter=limiter, timeout=12, max_bytes=200000)]
+    for row in candidates:
+        jobs.append(fetch_page(session, "GET", f"https://{row['host']}/",
+                               limiter=limiter, timeout=10,
+                               max_bytes=200000))
+    pages = await asyncio.gather(*jobs, return_exceptions=True)
+    target_page = pages[0] if isinstance(pages[0], Page) else None
+    target_title = _direct_page_title(target_page) if target_page else ""
+    target_ok = bool(target_title) and not (
+        target_page and bot_wall(target_page.body or ""))
+
+    hits: List[Hit] = []
+    same_page: List[dict] = []
+    for index, row in enumerate(candidates):
+        host, ip = row["host"], row["ip"]
+        page = pages[index + 1] if index + 1 < len(pages) else None
+        if isinstance(page, Page) and (page.error or not page.status):
+            page = await fetch_page(
+                session, "GET", f"http://{host}/", limiter=limiter,
+                timeout=8, max_bytes=200000)
+        title = _direct_page_title(page) if isinstance(page, Page) else ""
+        same = None
+        third_party = None
+        if target_ok and title:
+            same = _titles_match(target_title, title)
+            third_party = not same
+        if same is True:
+            detail = (f"direct host for {host} — same page title as "
+                      f"{domain} (likely site host, not proof of origin)")
+            confidence = 82
+        elif same is False:
+            detail = (f"direct host for {host} — different page "
+                      f"({title[:50]}), third-party, not site origin")
+            confidence = 68
+        else:
+            detail = (f"direct host for {host} — published DNS address "
+                      "(not confirmed origin)")
+            confidence = 70
+        hit = Hit(
+            "direct-host", "ip", ip, detail=detail[:200],
+            url=f"https://{host}/", confidence=confidence,
+            extra={"domain": domain, "host": host, "A": [ip], "ip": ip,
+                   "direct_host": True, "same_page": same,
+                   "third_party": third_party,
+                   "not_origin_proof": True})
+        await stream.emit(hit)
+        hits.append(hit)
+        if same is True:
+            same_page.append(row)
+
+    note = Hit(
+        "origin-check", "domain", domain,
+        detail=(f"{cdn_name} hides the origin; checked {len(candidates)} "
+                f"non-CDN subdomain host(s), {len(same_page)} same-page"),
+        confidence=60,
+        extra={"domain": domain, "origin_hidden": True, "cdn": cdn_name,
+               "direct_hosts": [row["host"] for row in candidates],
+               "same_page_hosts": [row["host"] for row in same_page],
+               "location_is_datacenter": True})
+    await stream.emit(note)
+    hits.append(note)
+
+    for row in same_page[:1]:
+        hits.extend(await ip_full(session, row["ip"], stream, limiter))
+    return hits
+
+
+def _reverse_pointer(ip: Any) -> str:
+    try:
+        return ipaddress.ip_address(str(ip or "").strip()).reverse_pointer
+    except ValueError:
+        return ".".join(reversed(str(ip or "").split("."))) + ".in-addr.arpa"
+
+
+async def _ptr_query_names(session, ip: Any, limiter=None) -> List[str]:
+    values = await doh_query(session, _reverse_pointer(ip), "PTR", limiter)
+    out: List[str] = []
+    for value in values if isinstance(values, list) else []:
+        name = str(value or "").strip().rstrip(".")
+        if name and name not in out:
+            out.append(name)
     return out
 
 
@@ -10622,10 +10932,12 @@ def geo_consensus(rows: Iterable[dict]) -> Optional[dict]:
                                                     value))[0]
     city_total = len(city_rows)
     city_agree = len(city_votes.get(city_key, [])) if city_key else 0
-    # One provider is a lead. Two providers that name different cities are
-    # not enough to put a city on the card; keep the country instead.
-    show_city = bool(city) and (city_agree >= 2 or len(clean) == 1)
-    city_uncertain = bool(city_total >= 2 and city_agree < 2)
+    # One provider is a lead, not proof. A city goes on the card only
+    # when at least two providers name it and they form a majority.
+    show_city = (bool(city) and city_agree >= 2 and city_total >= 2
+                 and city_agree / city_total >= 0.5)
+    city_uncertain = bool(city_total >= 2 and not show_city)
+    city_unconfirmed = bool(city_key and not show_city)
     if not show_city:
         city = ""
     region = ""
@@ -10643,11 +10955,10 @@ def geo_consensus(rows: Iterable[dict]) -> Optional[dict]:
         confidence += 10
     if country_total >= 2 and country_agree / country_total >= 0.6:
         confidence += 4
-    if city_agree >= 2:
+    if show_city:
         confidence += 8
-    if city_agree >= 2 and city_total >= 2 \
-            and city_agree / city_total >= 0.5:
-        confidence += 4
+        if city_agree / max(1, city_total) >= 0.5:
+            confidence += 4
     if city_total and city_agree < city_total:
         confidence -= 6
     if country_total and country_agree < country_total:
@@ -10684,6 +10995,7 @@ def geo_consensus(rows: Iterable[dict]) -> Optional[dict]:
             "summary": summary, "alternatives": alternatives,
             "country_alternatives": country_alternatives,
             "city_uncertain": city_uncertain,
+            "city_unconfirmed": city_unconfirmed,
             "country_uncertain": country_uncertain,
             "providers": [{"source": row.get("source", ""),
                            "city": row["city"],
@@ -10898,7 +11210,7 @@ async def ip_full(session, ip, stream, limiter=None):
         hit = Hit(
             "cdn", "ip", ip,
             detail=(f"{static_cdn} CDN edge — shared proxy address, "
-                    "not the user's IP; DNS does not reveal the origin"),
+                    "not the user's IP; origin not public; no location claimed"),
             url=("https://www.cloudflare.com/ips/"
                  if static_cdn == "Cloudflare" else ""),
             confidence=95,
@@ -10937,9 +11249,14 @@ async def ip_full(session, ip, stream, limiter=None):
                       parse_iplocation_geo, limiter, params={"ip": ip},
                       emit=False),
     ]
+    geo_result, ptr_result = await asyncio.gather(
+        asyncio.gather(*geo_jobs, return_exceptions=True),
+        _ptr_query_names(session, ip, limiter), return_exceptions=True)
+    geo_results = geo_result if isinstance(geo_result, list) else []
+    ptr_names = ptr_result if isinstance(ptr_result, list) else []
     geo_rows: List[dict] = []
     geo_hits: List[Hit] = []
-    for result in await asyncio.gather(*geo_jobs, return_exceptions=True):
+    for result in geo_results:
         if not isinstance(result, tuple):
             continue
         row, hit = result
@@ -10947,51 +11264,87 @@ async def ip_full(session, ip, stream, limiter=None):
             geo_rows.append(row)
         if hit:
             geo_hits.append(hit)
-    cdn = _edge_network_name(ip, geo_rows)
+    detect_rows = list(geo_rows) + [{"hostname": name} for name in ptr_names]
+    cdn = _edge_network_name(ip, detect_rows)
+    hosting = "" if cdn else _hosting_network_name(detect_rows)
     if cdn:
         for hit in geo_hits:
-            hit.extra = {**(hit.extra or {}), "cdn": cdn, "edge": True,
-                         "location_is_datacenter": True}
-            hit.detail = _clip(f"{cdn} CDN edge · {hit.detail}", 200)
-            hit.confidence = min(int(hit.confidence or 0), 70)
+            extra = {key: value for key, value in (hit.extra or {}).items()
+                     if key not in ("city", "region", "country",
+                                    "country_code", "loc", "location")}
+            extra.update({"cdn": cdn, "edge": True,
+                          "location_is_datacenter": True,
+                          "location_hidden": True})
+            hit.extra = extra
+            bits = []
+            if extra.get("isp"):
+                bits.append("isp=" + str(extra["isp"]))
+            if extra.get("org"):
+                bits.append("org=" + str(extra["org"]))
+            if extra.get("asn"):
+                bits.append("asn=" + str(extra["asn"]))
+            if extra.get("flags"):
+                bits.append("flags=" + ",".join(str(flag)
+                                                 for flag in extra["flags"]))
+            detail = f"{cdn} CDN edge — shared proxy; no user location"
+            if bits:
+                detail += "  " + "  ".join(bits)
+            hit.detail = _clip(detail, 200)
+            hit.confidence = min(int(hit.confidence or 0), 65)
+    elif hosting:
+        for hit in geo_hits:
+            hit.extra = {**(hit.extra or {}), "hosting_network": hosting}
+            hit.detail = _clip(
+                f"hosting/datacenter ({hosting}) · {hit.detail}", 200)
+            hit.confidence = min(int(hit.confidence or 0), 80)
     for hit in geo_hits:
         await stream.emit(hit)
         hits.append(hit)
     if cdn:
+        cdn_extra = {"cdn": cdn, "edge": True, "network": cdn,
+                     "origin_hidden": True,
+                     "location_is_datacenter": True}
+        if ptr_names:
+            cdn_extra["ptr"] = ptr_names[:3]
         cdn_hit = Hit(
             "cdn", "ip", ip,
             detail=(f"{cdn} CDN edge — shared proxy address, not the "
-                    "user's IP; DNS does not reveal the origin"),
+                    "user's IP; origin not public; no location claimed"),
             url=("https://www.cloudflare.com/ips/"
                  if cdn == "Cloudflare" else ""),
-            confidence=95,
-            extra={"cdn": cdn, "edge": True, "network": cdn,
-                   "origin_hidden": True,
-                   "location_is_datacenter": True})
+            confidence=95, extra=cdn_extra)
         await stream.emit(cdn_hit)
         hits.append(cdn_hit)
     consensus = geo_consensus(geo_rows)
     if consensus:
         if cdn:
-            detail = (f"{cdn} CDN edge — location is a datacenter, not a "
-                      f"user location · {consensus['location']}")
+            detail = (f"{cdn} CDN edge — shared proxy; datacenter "
+                      "geolocation hidden (not a user location)")
+            extra = {**consensus, "ip_estimate": True, "cdn": cdn,
+                     "edge": True, "location_is_datacenter": True,
+                     "location_hidden": True, "city": "", "region": "",
+                     "country": "", "country_code": "", "location": "",
+                     "summary": "location hidden (CDN edge)",
+                     "alternatives": [], "country_alternatives": [],
+                     "providers": []}
+            confidence = min(int(consensus["confidence"] or 0), 60)
         else:
             detail = consensus["location"]
-        if consensus["summary"]:
-            detail += "  agree=" + consensus["summary"]
-        if consensus["alternatives"]:
-            detail += "  other=" + ", ".join(consensus["alternatives"][:3])
-        if consensus.get("country_alternatives"):
-            detail += "  other_country=" + ", ".join(
-                consensus["country_alternatives"][:2])
-        if consensus["flags"]:
-            detail += "  flags=" + ",".join(consensus["flags"])
-        extra = {**consensus, "ip_estimate": True}
-        confidence = consensus["confidence"]
-        if cdn:
-            extra.update({"cdn": cdn, "edge": True,
-                          "location_is_datacenter": True})
-            confidence = min(int(confidence or 0), 65)
+            if consensus["summary"]:
+                detail += "  agree=" + consensus["summary"]
+            if consensus["alternatives"]:
+                detail += "  other=" + ", ".join(
+                    consensus["alternatives"][:3])
+            if consensus.get("country_alternatives"):
+                detail += "  other_country=" + ", ".join(
+                    consensus["country_alternatives"][:2])
+            if consensus["flags"]:
+                detail += "  flags=" + ",".join(consensus["flags"])
+            extra = {**consensus, "ip_estimate": True}
+            if hosting:
+                extra["hosting_network"] = hosting
+                detail += "  hosting=" + hosting
+            confidence = consensus["confidence"]
         hit = Hit("geo-consensus", "ip", ip, detail=detail[:220],
                   url=f"https://ipwho.is/{ip}",
                   confidence=confidence, extra=extra)
@@ -11045,15 +11398,54 @@ async def ip_full(session, ip, stream, limiter=None):
                                  "last_seen": data.get("last_seen")})
                 await stream.emit(hit)
                 hits.append(hit)
-    ptr_hits = [] if cdn else await reverse_dns(session, ip, stream, limiter)
-    hits.extend(ptr_hits)
-    hits.extend(await ip_rdap(session, ip, stream, limiter))
+    ptr_hits: List[Hit] = []
+    if ptr_names and not cdn:
+        links = [f"https://{name}" for name in ptr_names[:3]
+                 if DOMAIN_RE.fullmatch(name)]
+        ptr_hit = Hit("dns", "ptr", ip,
+                      detail=f"ptr={', '.join(ptr_names[:3])}",
+                      confidence=80,
+                      extra={"ptr": ptr_names[:3], "links": links})
+        await stream.emit(ptr_hit)
+        hits.append(ptr_hit)
+        ptr_hits.append(ptr_hit)
+    for rdap_hit in await ip_rdap(session, ip, stream, limiter):
+        if cdn and isinstance(rdap_hit.extra, dict):
+            rdap_hit.extra.update({"cdn": cdn, "edge": True,
+                                   "location_is_datacenter": True})
+        hits.append(rdap_hit)
     for extra_hit in await ipapi_is(session, ip, stream, limiter):
-        if cdn and isinstance(extra_hit.extra, dict):
-            extra_hit.extra.update({"cdn": cdn, "edge": True,
-                                    "location_is_datacenter": True})
-            extra_hit.detail = _clip(f"{cdn} CDN edge · {extra_hit.detail}", 180)
-            extra_hit.confidence = min(int(extra_hit.confidence or 0), 70)
+        if isinstance(extra_hit.extra, dict):
+            info = extra_hit.extra
+            if cdn:
+                bits = []
+                if info.get("company"):
+                    bits.append(f"company={info['company']}")
+                if info.get("asn"):
+                    bits.append(f"asn={info['asn']}")
+                if info.get("hostname"):
+                    bits.append(f"host={info['hostname']}")
+                if info.get("flags"):
+                    bits.append("flags=" + ",".join(
+                        str(flag) for flag in info["flags"]))
+                extra_hit.detail = _clip(
+                    f"{cdn} CDN edge — shared proxy; no user location"
+                    + ("  " + "  ".join(bits) if bits else ""), 200)
+                for key in ("city", "region", "country", "country_code",
+                            "location"):
+                    info.pop(key, None)
+                info.update({"cdn": cdn, "edge": True,
+                             "location_is_datacenter": True,
+                             "location_hidden": True})
+                extra_hit.confidence = min(
+                    int(extra_hit.confidence or 0), 65)
+            elif hosting:
+                info["hosting_network"] = hosting
+                extra_hit.detail = _clip(
+                    f"hosting/datacenter ({hosting}) · {extra_hit.detail}",
+                    200)
+                extra_hit.confidence = min(
+                    int(extra_hit.confidence or 0), 80)
         hits.append(extra_hit)
     if not cdn:
         hits.extend(await reverse_ip_hosts(session, ip, stream, limiter))
@@ -11114,8 +11506,8 @@ async def ip_lookup(session, target, stream, limiter=None):
 PIVOT_CAPS = {"email": 4, "name": 2, "ip": 4, "domain": 4,
               "steam": 2, "roblox": 2, "url": 2, "phone": 1,
               "wallet": 1, "discord_id": 2}
-PIVOT_IP_SKIP = {"mail-ip", "urlscan-ip", "dnsbl", "ptr",
-                 "rdap", "rdap-ip"}
+PIVOT_IP_SKIP = {"mail-ip", "urlscan-ip", "spf-ip", "dnsbl", "ptr",
+                 "rdap", "rdap-ip", "origin-check"}
 # Abuse and policy mailboxes are infrastructure, not the target's mailbox.
 PIVOT_EMAIL_SKIP = {"rdap-ip", "rdap", "email-policy", "mail-ip", "dns"}
 PIVOT_CAPS_DEEP = {"email": 10, "name": 4, "ip": 10, "domain": 8,
@@ -11181,6 +11573,8 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
         if hit.source in TRACE_RELATED_SOURCES:
             continue
         extra = hit.extra or {}
+        if extra.get("third_party") or extra.get("infra"):
+            continue
         text = " ".join((hit.detail or "", hit.title or "",
                          str(extra.get("bio") or "")))
         if hit.source not in PIVOT_EMAIL_SKIP:
@@ -11656,7 +12050,8 @@ TRACE_TECH_SOURCES = {"dns", "ptr", "dnsbl", "ipwhois", "ip-api",
                       "security-txt", "urlscan", "urlscan-ip",
                       "telegram-site", "telegram-contact", "rdap-ip",
                       "ipapi.is", "rapiddns", "hackertarget", "resolve",
-                      "freeipapi", "iplocation", "ip.guide"}
+                      "freeipapi", "iplocation", "ip.guide",
+                      "direct-host", "origin-check", "spf-ip"}
 TRACE_LIMITS = {"email": (6, 12), "username": (3, 6),
                 "domain": (4, 8), "ip": (4, 8), "url": (3, 6),
                 "steam": (3, 6), "roblox": (2, 4), "discord_id": (2, 4),
@@ -11910,8 +12305,8 @@ def _discord_from_url(url: str) -> str:
 TRACE_RELATED_SOURCES = {"steam-comment", "steam-group", "steam-friend",
                          "steam-friend-contact", "roblox-group"}
 TRACE_EMAIL_SKIP = {"rdap-ip", "rdap", "dns", "email-policy", "mail-ip"}
-TRACE_IP_SKIP = {"rdap-ip", "rdap", "mail-ip", "urlscan-ip", "dnsbl",
-                 "ptr"}
+TRACE_IP_SKIP = {"rdap-ip", "rdap", "mail-ip", "urlscan-ip", "spf-ip",
+                 "dnsbl", "ptr", "origin-check"}
 
 
 def trace_candidates(hits: Iterable[Hit], target: str = "",
@@ -11975,6 +12370,8 @@ def trace_candidates(hits: Iterable[Hit], target: str = "",
             # for the target account. Following those scans a stranger.
             continue
         extra = hit.extra or {}
+        if extra.get("third_party") or extra.get("infra"):
+            continue
         weak = (hit.source not in TRACE_TECH_SOURCES
                 and (IDENTITY_WEIGHTS.get(hit.source, 1) < 3
                      or hit.confidence < 85))
@@ -12660,7 +13057,8 @@ async def url_full(session, url, stream, limiter=None):
                       extra={"email": email})
         await stream.emit(contact)
         hits.append(contact)
-    for ip in extract_ips(page_text)[:3]:
+    for ip in [value for value in extract_ips(page_text)
+               if not _is_edge_ip(value)][:3]:
         ip_hit = Hit("page-ip", "ip", ip,
                      detail="IP literal found in page text",
                      url=url, confidence=55)
@@ -14484,10 +14882,7 @@ async def minecraft_profile(session, username, stream, limiter=None):
 
 
 async def reverse_dns(session, ip, stream, limiter=None):
-    reverse = ".".join(reversed(ip.split("."))) + ".in-addr.arpa"
-    names = [str(name).strip().rstrip(".")
-             for name in await doh_query(session, reverse, "PTR", limiter)
-             if str(name).strip()]
+    names = await _ptr_query_names(session, ip, limiter)
     if not names:
         return []
     links = [f"https://{name}" for name in names[:3]
@@ -15996,15 +16391,22 @@ def build_identity(case: Case) -> dict:
         if geo_hit:
             if (geo_hit.extra or {}).get("cdn"):
                 cdn = (geo_hit.extra or {}).get("cdn")
-                geo_note = (f"{cdn} CDN edge: datacenter location only, "
-                            "not the user's IP or home")
+                geo_note = (f"{cdn} CDN edge: shared proxy address; "
+                            "no user location claimed")
             else:
                 geo_note = ("IP geolocation is a network estimate, not a "
                             "street address")
                 if (geo_hit.extra or {}).get("city_uncertain"):
                     geo_note += " · providers disagree on the city"
+                elif (geo_hit.extra or {}).get("city_unconfirmed"):
+                    geo_note += (" · only one provider named a city, "
+                                 "so the city is hidden")
                 if (geo_hit.extra or {}).get("exit_node"):
                     geo_note += " · proxy/VPN/hosting exit node"
+                elif (geo_hit.extra or {}).get("hosting_network"):
+                    geo_note += (" · hosting/datacenter network ("
+                                 f"{geo_hit.extra['hosting_network']}), "
+                                 "not a home address")
                 verdict += "; " + geo_note
         elif cdn_names:
             geo_note = (f"{', '.join(cdn_names)} CDN edge: shared proxy "
@@ -16035,7 +16437,7 @@ IDENTITY_TECH_SOURCES = {"dns", "mx", "ptr", "dnsbl", "ipwhois",
                          "urlscan", "urlscan-ip", "crt.sh", "mail-ip",
                          "headers", "wayback", "email-policy", "rapiddns",
                          "ipapi.is", "ipapi", "freeipapi", "iplocation",
-                         "ip.guide"}
+                         "ip.guide", "direct-host", "origin-check", "spf-ip"}
 IDENTITY_GEO_SOURCES = {"ipwhois", "ip-api", "ipinfo", "ipapi.co",
                         "geojs", "ipapi.is", "freeipapi", "iplocation",
                         "ip.guide", "geo-consensus", "rdap-ip"}

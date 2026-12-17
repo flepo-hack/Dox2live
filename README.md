@@ -193,19 +193,37 @@ python3 Tdox.py --list-tools
 | roblox | user id or username | profile, display name, bio, account age |
 | phone | `+14155550100` | validity, country, carrier, line type, timezones, LeakCheck records |
 | ip | `8.8.8.8` | geo consensus (5 providers), ISP, ASN, proxy flags, ports, vulns, PTR plus the PTR domain DNS, Spamhaus and SpamCop; CDN edge addresses are labelled `cdn` and never shown as a user location |
-| domain | `example.com` | DNS, RDAP, certificates, security.txt, urlscan, first archive snapshot |
+| domain | `example.com` | DNS, RDAP, certificates, security.txt, urlscan, first archive snapshot; when the site is behind a CDN, public non-CDN subdomain hosts are checked and labelled as direct hosts or third-party services, never guessed as the origin |
 | wallet | BTC or ETH address | balance, transaction count, contracts, ENS, counterpart addresses |
 | url | `https://...` | title, metadata, contacts, robots and sitemap |
 
 CDN and Cloudflare addresses: Cloudflare publishes its address ranges.
-When an IP is in those ranges, or its geo/ASN data names a CDN edge
-(Cloudflare, Akamai, Fastly, CloudFront, Imperva, Sucuri, DDoS-Guard,
-Qrator, Bunny CDN, KeyCDN, StackPath, Vercel or Netlify), the result is
+When an IP is in those ranges, or its geo/ASN/PTR data names a CDN edge
+(Cloudflare, Akamai, Fastly, CloudFront, AWS Global Accelerator, Azure
+Front Door, Google Cloud CDN, Imperva, Sucuri, DDoS-Guard, Qrator, Bunny
+CDN, KeyCDN, StackPath, CDN77, Gcore, Vercel or Netlify), the result is
 marked `cdn`. It says plainly that the address is shared proxy
 infrastructure, not the user's IP. It does not claim a datacenter city as
-the user's location, skips Shodan, reverse-IP co-hosts and blocklists, and
-is not followed by pivots or trace. A domain behind Cloudflare therefore
-reports the CDN edge instead of a wrong city on the other side of the world.
+the user's location, skips Shodan, reverse-IP co-hosts, blocklists and
+URLSCAN page-IP hits, and is not followed by pivots or trace. A domain
+behind Cloudflare therefore reports the CDN edge and an `origin-check`
+instead of a wrong city on the other side of the world.
+
+Public origin check: for a CDN-fronted domain, TDOX reads public DNS
+subdomain data (hackertarget hostsearch, RapidDNS fallback, crt.sh names
+resolved with DoH) and removes CDN and AWS Global Accelerator edges by
+their PTR names. Each remaining direct subdomain host is fetched and
+compared with the domain page. A matching page title is labelled as a
+likely direct site host (not proof of origin); a different page is labelled
+as a third-party service and is not geolocated or followed. If no public
+non-CDN host is found, TDOX says the origin is hidden. SPF sender IPs are
+labelled mail infrastructure and are never followed as site IPs.
+
+Geolocation is stricter: a city is shown only when at least two independent
+providers name it and it is a majority (50%+). A single-provider city is
+hidden and reported as unconfirmed. Server networks are marked as hosting
+or datacenter (not a home address), and a Cloudflare or other CDN edge IP
+never gets a location on the identity card.
 
 Phone parsing is offline. With `phonenumbers` installed you get carrier,
 line type and timezone. Without it you still get the E.164 form, a validity
@@ -1085,7 +1103,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1080 tests cover source paths, tiers, similar-handle scoring, stricter
+1094 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1134,4 +1152,8 @@ bot-wall markers, WhatsMyName-first ordering, and the 44.0 version bump.
 v73 covers Cloudflare/CDN edge IP detection, geo/ASN CDN labels, keeping
 datacenter cities off the identity card, skipping CDN IPs in pivots and
 trace, direct Facebook/Instagram/Snapchat menu keys and URL parsing, and
-the trace action on every case type.
+the trace action on every case type. v74 covers stricter multi-provider
+city consensus, AWS Global Accelerator and CloudFront detection via PTR,
+CDN city hiding, hosting/datacenter location notes, public direct-host
+and origin-check discovery with third-party and same-page labels, SPF and
+URLSCAN CDN IP skipping, and IPv6 PTR lookup.
