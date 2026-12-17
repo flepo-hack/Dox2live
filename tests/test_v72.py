@@ -1,0 +1,740 @@
+"""Checks for v72: Instagram, X, Facebook, Discord and Spotify lookups."""
+
+import inspect
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import Tdox  # noqa: E402
+
+UID = "123456789012345678"
+
+
+class FakeStream:
+    def __init__(self):
+        self.hits = []
+
+    async def emit(self, hit):
+        self.hits.append(hit)
+
+
+class SocialTestBase(unittest.IsolatedAsyncioTestCase):
+
+    def setUp(self):
+        self.old_cfg = Tdox.CFG
+        Tdox.CFG = Tdox.Config(quiet=True, cache_ttl=0, retries=0)
+
+    def tearDown(self):
+        Tdox.CFG = self.old_cfg
+
+
+class InstagramTests(SocialTestBase):
+
+    def test_username_forms_and_reserved_paths(self):
+        self.assertEqual(Tdox.instagram_username("alice_ig"), "alice_ig")
+        self.assertEqual(Tdox.instagram_username("@alice.ig"), "alice.ig")
+        self.assertEqual(
+            Tdox.instagram_username("https://www.instagram.com/Alice_ig/?hl=en"),
+            "Alice_ig")
+        self.assertEqual(
+            Tdox.instagram_username("instagram.com/alice_ig/"), "alice_ig")
+        for bad in ("", "https://instagram.com/p/abc", "instagram.com/explore/",
+                    "bad handle", "this_name_is_far_too_long_for_instagram",
+                    "alice.", "a..b", None):
+            self.assertEqual(Tdox.instagram_username(bad), "", bad)
+
+    def test_parse_user_fields_links_and_emails(self):
+        payload = {"data": {"user": {
+            "username": "alice_ig", "full_name": "Alice Smith",
+            "biography": "hello mail hello@studio.fi",
+            "external_url": "https://alice.fi",
+            "bio_links": [
+                {"url": "https://l.instagram.com/?u=https%3A%2F%2Fgithub.com"
+                        "%2Falice&e=abc"},
+                {"url": "https://instagram.com/alice_ig"},
+            ],
+            "business_email": "business@studio.fi",
+            "public_email": "noreply@studio.fi",
+            "edge_followed_by": {"count": 42},
+            "edge_follow": {"count": 7},
+            "edge_owner_to_timeline_media": {"count": 3},
+            "is_verified": True, "is_private": False,
+            "category_name": "Artist",
+            "profile_pic_url_hd": "https://img.test/a.jpg",
+            "id": "123",
+        }}}
+        info = Tdox.parse_instagram_user(payload, "alice_ig")
+        self.assertEqual(info["name"], "Alice Smith")
+        self.assertEqual(info["bio"], "hello mail hello@studio.fi")
+        self.assertEqual(info["followers"], "42")
+        self.assertEqual(info["following"], "7")
+        self.assertEqual(info["posts"], "3")
+        self.assertTrue(info["verified"])
+        self.assertEqual(info["links"],
+                         ["https://alice.fi", "https://github.com/alice"])
+        self.assertEqual(info["emails"],
+                         ["hello@studio.fi", "business@studio.fi"])
+        self.assertEqual(info["avatar"], "https://img.test/a.jpg")
+        self.assertEqual(info["id"], "123")
+        self.assertEqual(info["category"], "Artist")
+        self.assertEqual(Tdox.parse_instagram_user(payload, "bob"), {})
+        self.assertEqual(Tdox.parse_instagram_user(None), {})
+        self.assertEqual(Tdox.parse_instagram_user({"data": {"user": {}}}), {})
+
+    def test_parse_page_meta_and_embedded_json(self):
+        body = (
+            '<html><head>'
+            '<meta property="og:title" content="Alice Smith (@alice_ig) '
+            '• Instagram photos and videos">'
+            '<meta property="og:description" content="1,234 Followers, '
+            '56 Following, 78 Posts - See Instagram photos and videos from '
+            'Alice (@alice_ig)">'
+            '<meta property="og:image" content="https://img.test/a.jpg">'
+            '</head><body><script>{"full_name":"Alice Smith","biography":'
+            '"bio here","external_url":"https://alice.fi"}</script>'
+            '</body></html>')
+        info = Tdox.parse_instagram_page(body, "alice_ig")
+        self.assertEqual(info["username"], "alice_ig")
+        self.assertEqual(info["name"], "Alice Smith")
+        self.assertEqual(info["bio"], "bio here")
+        self.assertEqual(info["links"], ["https://alice.fi"])
+        self.assertEqual(info["followers"], "1,234")
+        self.assertEqual(info["following"], "56")
+        self.assertEqual(info["posts"], "78")
+        self.assertEqual(info["avatar"], "https://img.test/a.jpg")
+        self.assertEqual(Tdox.parse_instagram_page(body, "bob"), {})
+        self.assertEqual(
+            Tdox.parse_instagram_page("<title>Log in • Instagram</title>",
+                                      "alice_ig"), {})
+
+    async def test_lookup_api_primary_and_page_fallback(self):
+        payload = {"data": {"user": {
+            "username": "alice_ig", "full_name": "Alice",
+            "biography": "bio", "edge_followed_by": {"count": 4}}}}
+        calls = []
+
+        async def fake_json(session, url, **kwargs):
+            calls.append(url)
+            self.assertEqual(kwargs["params"], {"username": "alice_ig"})
+            self.assertEqual(kwargs["headers"]["x-ig-app-id"],
+                             "936619743392459")
+            return payload
+
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "_json_page", new=fake_json):
+            hits = await Tdox.instagram_lookup(None, "alice_ig", stream)
+        self.assertEqual(calls, [
+            "https://www.instagram.com/api/v1/users/web_profile_info/"])
+        self.assertEqual(len(hits), 1)
+        hit = hits[0]
+        self.assertEqual(hit.source, "instagram")
+        self.assertEqual(hit.kind, "profile:social")
+        self.assertEqual(hit.title, "Alice")
+        self.assertEqual(hit.url, "https://www.instagram.com/alice_ig/")
+        self.assertEqual(hit.confidence, 90)
+        self.assertEqual(hit.extra["followers"], "4")
+        self.assertEqual(hit.extra["username"], "alice_ig")
+        self.assertEqual(hit.extra["profile_url"], hit.url)
+        self.assertEqual(stream.hits, [hit])
+
+        async def no_json(*args, **kwargs):
+            return None
+
+        page = Tdox.Page(
+            200,
+            '<meta property="og:title" content="Alice (@alice_ig) '
+            '• Instagram photos and videos">'
+            '<meta property="og:description" content="10 Followers, '
+            '2 Following, 1 Posts - See Instagram photos and videos from '
+            'Alice (@alice_ig)">',
+            "https://www.instagram.com/alice_ig/", "text/html")
+        fetch = mock.AsyncMock(return_value=page)
+        with mock.patch.object(Tdox, "_json_page", new=no_json), \
+                mock.patch.object(Tdox, "fetch_page", new=fetch):
+            hits = await Tdox.instagram_lookup(None, "alice_ig", FakeStream())
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].confidence, 86)
+        self.assertEqual(hits[0].extra["followers"], "10")
+
+    async def test_lookup_invalid_does_not_hit_the_network(self):
+        lookup = mock.AsyncMock(side_effect=AssertionError("network"))
+        with mock.patch.object(Tdox, "_json_page", new=lookup):
+            self.assertEqual(
+                await Tdox.instagram_lookup(None, "bad handle", FakeStream()),
+                [])
+        lookup.assert_not_awaited()
+
+    async def test_lookup_empty_when_api_and_page_fail(self):
+        async def none(*args, **kwargs):
+            return None
+
+        page = Tdox.Page(200, "<title>Log in • Instagram</title>",
+                         "https://www.instagram.com/alice_ig/", "text/html")
+        with mock.patch.object(Tdox, "_json_page", new=none), \
+                mock.patch.object(Tdox, "fetch_page",
+                                  new=mock.AsyncMock(return_value=page)):
+            self.assertEqual(
+                await Tdox.instagram_lookup(None, "alice_ig", FakeStream()),
+                [])
+
+
+class TwitterTests(SocialTestBase):
+
+    def test_username_forms_and_reserved_paths(self):
+        self.assertEqual(Tdox.twitter_username("alice_x"), "alice_x")
+        self.assertEqual(Tdox.twitter_username("@alice_x"), "alice_x")
+        self.assertEqual(
+            Tdox.twitter_username("https://x.com/alice_x?s=20"), "alice_x")
+        self.assertEqual(
+            Tdox.twitter_username("https://mobile.twitter.com/alice_x"),
+            "alice_x")
+        for bad in ("", "a/b", "@bad name", "sixteen_char_xxx",
+                    "https://x.com/intent/follow?u=1",
+                    "https://x.com/i/status/1", None):
+            self.assertEqual(Tdox.twitter_username(bad), "", bad)
+
+    def test_parse_fxtwitter_fields(self):
+        data = {"code": 200, "user": {
+            "id": "11", "screen_name": "alice_x", "name": "Alice",
+            "description": "bio mail hi@studio.fi https://alice.fi",
+            "location": "Helsinki", "followers": 10, "following": 3,
+            "joined": "Mon Jun 01 12:00:00 +0000 2020",
+            "verified": True, "protected": False,
+            "avatar_url": "https://img.test/x.jpg",
+            "website": "https://alice.fi",
+        }}
+        info = Tdox.parse_fxtwitter(data, "alice_x")
+        self.assertEqual(info["username"], "alice_x")
+        self.assertEqual(info["name"], "Alice")
+        self.assertEqual(info["followers"], "10")
+        self.assertEqual(info["following"], "3")
+        self.assertEqual(info["joined"], "2020-06-01")
+        self.assertEqual(info["location"], "Helsinki")
+        self.assertTrue(info["verified"])
+        self.assertEqual(info["emails"], ["hi@studio.fi"])
+        self.assertEqual(info["links"], ["https://alice.fi"])
+        self.assertEqual(info["avatar"], "https://img.test/x.jpg")
+        self.assertEqual(Tdox.parse_fxtwitter(data, "bob"), {})
+        self.assertEqual(Tdox.parse_fxtwitter([], ""), {})
+
+    def test_parse_twitter_page_meta(self):
+        body = (
+            '<html><head>'
+            '<meta property="og:title" content="Alice (@alice_x) / X">'
+            '<meta property="og:description" content="My bio 10 Followers '
+            '3 Following">'
+            '<meta property="og:image" content="https://img.test/x.jpg">'
+            '</head></html>')
+        info = Tdox.parse_twitter_page(body, "alice_x")
+        self.assertEqual(info["name"], "Alice")
+        self.assertEqual(info["bio"], "My bio 10 Followers 3 Following")
+        self.assertEqual(info["followers"], "10")
+        self.assertEqual(info["following"], "3")
+        self.assertEqual(info["avatar"], "https://img.test/x.jpg")
+        self.assertEqual(Tdox.parse_twitter_page(body, "bob"), {})
+        login = ('<meta property="og:title" content="Log in to X">')
+        self.assertEqual(Tdox.parse_twitter_page(login, "alice_x"), {})
+
+    async def test_lookup_api_primary_and_page_fallback(self):
+        data = {"user": {"screen_name": "alice_x", "name": "Alice",
+                         "description": "bio"}}
+        json_calls = []
+
+        async def fake_json(session, url, **kwargs):
+            json_calls.append(url)
+            return data
+
+        fetch = mock.AsyncMock(side_effect=AssertionError("page fetched"))
+        with mock.patch.object(Tdox, "_json_page", new=fake_json), \
+                mock.patch.object(Tdox, "fetch_page", new=fetch):
+            hits = await Tdox.twitter_lookup(None, "alice_x", FakeStream())
+        self.assertEqual(json_calls, ["https://api.fxtwitter.com/alice_x"])
+        self.assertEqual(len(hits), 1)
+        hit = hits[0]
+        self.assertEqual(hit.source, "twitter")
+        self.assertEqual(hit.kind, "profile:social")
+        self.assertEqual(hit.title, "Alice")
+        self.assertEqual(hit.url, "https://x.com/alice_x")
+        self.assertEqual(hit.confidence, 90)
+        self.assertEqual(hit.extra["username"], "alice_x")
+        fetch.assert_not_awaited()
+
+        async def no_json(*args, **kwargs):
+            return None
+
+        page = Tdox.Page(
+            200,
+            '<meta property="og:title" content="Alice (@alice_x) / X">'
+            '<meta property="og:description" content="Bio text 5 Followers">',
+            "https://x.com/alice_x", "text/html")
+        with mock.patch.object(Tdox, "_json_page", new=no_json), \
+                mock.patch.object(Tdox, "fetch_page",
+                                  new=mock.AsyncMock(return_value=page)):
+            hits = await Tdox.twitter_lookup(None, "alice_x", FakeStream())
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].confidence, 84)
+        self.assertEqual(hits[0].extra["bio"], "Bio text 5 Followers")
+
+    async def test_lookup_invalid_does_not_hit_the_network(self):
+        lookup = mock.AsyncMock(side_effect=AssertionError("network"))
+        with mock.patch.object(Tdox, "_json_page", new=lookup):
+            self.assertEqual(
+                await Tdox.twitter_lookup(None, "bad name", FakeStream()), [])
+        lookup.assert_not_awaited()
+
+
+class FacebookTests(SocialTestBase):
+
+    def test_username_forms_and_reserved_paths(self):
+        self.assertEqual(Tdox.facebook_username("alice.smith"), "alice.smith")
+        self.assertEqual(
+            Tdox.facebook_username("https://www.facebook.com/alice.smith/"),
+            "alice.smith")
+        self.assertEqual(
+            Tdox.facebook_username("https://m.facebook.com/alice.smith"),
+            "alice.smith")
+        self.assertEqual(
+            Tdox.facebook_username(
+                "https://www.facebook.com/profile.php?id=100001234567890"),
+            "100001234567890")
+        self.assertEqual(
+            Tdox.facebook_username(
+                "https://www.facebook.com/people/Alice-Smith/100001234567890/"),
+            "100001234567890")
+        for bad in ("", "https://facebook.com/groups/test", "abc",
+                    "https://facebook.com/login", "bad name",
+                    "https://facebook.com/profile.php", None):
+            self.assertEqual(Tdox.facebook_username(bad), "", bad)
+
+    def test_parse_page_and_canonical_check(self):
+        body = (
+            '<html><head>'
+            '<meta property="og:title" content="Alice Smith | Facebook">'
+            '<meta property="og:description" content="Lives in Helsinki. '
+            'Coffee and code. Write to alice@studio.fi 1,234 followers">'
+            '<meta property="og:url" content="https://www.facebook.com/'
+            'alice.smith">'
+            '<meta property="og:image" content="https://img.test/fb.jpg">'
+            '<meta property="al:android:url" '
+            'content="fb://profile/100001234567890">'
+            '<script>{"website":"https://alice.fi"}</script>'
+            '</head></html>')
+        info = Tdox.parse_facebook_page(body, "alice.smith")
+        self.assertEqual(info["username"], "alice.smith")
+        self.assertEqual(info["name"], "Alice Smith")
+        self.assertEqual(info["location"], "Helsinki")
+        self.assertEqual(info["bio"], "Lives in Helsinki. Coffee and code. "
+                         "Write to alice@studio.fi 1,234 followers")
+        self.assertEqual(info["emails"], ["alice@studio.fi"])
+        self.assertEqual(info["followers"], "1,234")
+        self.assertEqual(info["links"], ["https://alice.fi"])
+        self.assertEqual(info["avatar"], "https://img.test/fb.jpg")
+        self.assertEqual(info["id"], "100001234567890")
+        self.assertEqual(Tdox.parse_facebook_page(body, "bob"), {})
+
+        generic = ('<meta property="og:title" content="Alice Smith | '
+                   'Facebook"><meta property="og:description" content="Alice '
+                   'Smith is on Facebook. Join Facebook to connect with Alice '
+                   'Smith."><meta property="og:url" content="https://www.'
+                   'facebook.com/alice.smith">')
+        info = Tdox.parse_facebook_page(generic, "alice.smith")
+        self.assertEqual(info["bio"], "")
+
+        login = ('<meta property="og:title" content="Log in or sign up to '
+                 'view"><meta property="og:url" content="https://www.'
+                 'facebook.com/login/">')
+        self.assertEqual(Tdox.parse_facebook_page(login, "alice.smith"), {})
+
+        numeric = (
+            '<meta property="og:title" content="Alice | Facebook">'
+            '<meta property="og:url" content="https://www.facebook.com/'
+            'profile.php?id=100001234567890">')
+        self.assertEqual(
+            Tdox.parse_facebook_page(numeric, "100001234567890")["id"],
+            "100001234567890")
+
+    async def test_lookup_primary_and_mobile_fallback(self):
+        body = (
+            '<meta property="og:title" content="Alice Smith | Facebook">'
+            '<meta property="og:description" content="Bio text">'
+            '<meta property="og:url" content="https://www.facebook.com/'
+            'alice.smith">')
+        page = Tdox.Page(200, body, "https://www.facebook.com/alice.smith",
+                         "text/html")
+        fetch = mock.AsyncMock(return_value=page)
+        with mock.patch.object(Tdox, "fetch_page", new=fetch):
+            hits = await Tdox.facebook_lookup(None, "alice.smith",
+                                               FakeStream())
+        self.assertEqual(len(hits), 1)
+        hit = hits[0]
+        self.assertEqual(hit.source, "facebook")
+        self.assertEqual(hit.kind, "profile:social")
+        self.assertEqual(hit.title, "Alice Smith")
+        self.assertEqual(hit.url, "https://www.facebook.com/alice.smith")
+        self.assertEqual(hit.confidence, 88)
+        self.assertEqual(hit.extra["bio"], "Bio text")
+        self.assertEqual(fetch.await_count, 1)
+
+        login = Tdox.Page(200, "<title>Log in</title>",
+                          "https://www.facebook.com/login/", "text/html")
+        mobile = Tdox.Page(200, body,
+                           "https://m.facebook.com/alice.smith", "text/html")
+        pages = [login, mobile]
+        calls = []
+
+        async def fake_fetch(session, method, url, **kwargs):
+            calls.append(url)
+            return pages.pop(0)
+
+        with mock.patch.object(Tdox, "fetch_page", new=fake_fetch):
+            hits = await Tdox.facebook_lookup(None, "alice.smith",
+                                               FakeStream())
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].confidence, 84)
+        self.assertEqual(calls, ["https://www.facebook.com/alice.smith",
+                                 "https://m.facebook.com/alice.smith"])
+
+    async def test_lookup_invalid_does_not_hit_the_network(self):
+        lookup = mock.AsyncMock(side_effect=AssertionError("network"))
+        with mock.patch.object(Tdox, "fetch_page", new=lookup):
+            self.assertEqual(
+                await Tdox.facebook_lookup(None, "bad name", FakeStream()),
+                [])
+        lookup.assert_not_awaited()
+
+
+class DiscordLookupTests(SocialTestBase):
+
+    async def test_lookup_rejects_non_discord_values(self):
+        token = mock.patch.object(Tdox, "discord_token", return_value=None)
+        public = mock.AsyncMock(side_effect=AssertionError("lookup"))
+        with token, mock.patch.object(Tdox, "discord_public_lookup",
+                                      new=public):
+            for value in ("alice", "", "https://discord.gg/abc",
+                          "https://discord.com/channels/1/2", None):
+                self.assertEqual(
+                    await Tdox.discord_lookup(None, value, FakeStream()), [])
+        public.assert_not_awaited()
+
+    async def test_public_lookup_and_connections_are_emitted(self):
+        profile = Tdox.Hit(
+            "discord-lookup", "discord", "alice", detail="public",
+            url=f"https://discord.com/users/{UID}", confidence=90, scope="",
+            extra={"id": UID, "username": "alice"})
+        link_hits = [
+            Tdox.Hit("discord-connection", "connection", "github: alice",
+                     confidence=95, scope="linked",
+                     extra={"type": "github", "name": "alice", "id": "42",
+                            "verified": True, "weak_link": False}),
+            Tdox.Hit("discord-connection", "connection", "twitter: bob",
+                     confidence=85, scope="handle",
+                     extra={"type": "twitter", "name": "bob", "id": "7",
+                            "verified": False, "weak_link": True}),
+        ]
+        connections = [
+            {"type": "github", "name": "alice", "id": "42",
+             "verified": True},
+            {"type": "twitter", "name": "bob", "id": "7",
+             "verified": False},
+        ]
+
+        async def fake_public(session, user_id, stream, scope="target"):
+            self.assertEqual(user_id, UID)
+            self.assertEqual(scope, "")
+            return {"id": UID, "username": "alice"}, [profile]
+
+        async def fake_connections(session, user_id, stream):
+            return connections, link_hits
+
+        seen_connections = []
+
+        async def fake_connection_lookup(session, ctype, name, cid, stream):
+            seen_connections.append((ctype, name, cid))
+            if ctype == "github":
+                return [Tdox.Hit("github", "enriched", name, confidence=95)]
+            return [Tdox.Hit("twitter", "profile:social", "Bob",
+                             confidence=90)]
+
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "discord_token", return_value=None), \
+                mock.patch.object(Tdox, "discord_public_lookup",
+                                  new=fake_public), \
+                mock.patch.object(Tdox, "discord_public_connections",
+                                  new=fake_connections), \
+                mock.patch.object(Tdox, "_lookup_connection",
+                                  new=fake_connection_lookup):
+            hits = await Tdox.discord_lookup(
+                None, f"https://discord.com/users/{UID}", stream)
+        self.assertEqual(seen_connections, [("github", "alice", "42"),
+                                            ("twitter", "bob", "7")])
+        self.assertEqual([hit.source for hit in hits],
+                         ["discord-lookup", "discord-connection",
+                          "discord-connection", "github", "twitter"])
+        self.assertEqual(hits[0].scope, "")
+        github = hits[3]
+        bob = hits[4]
+        self.assertEqual(github.scope, "linked")
+        self.assertEqual(bob.scope, "handle")
+        self.assertTrue(bob.extra["weak_link"])
+        self.assertIn("discord connection twitter: bob", bob.via)
+
+    async def test_token_path_filters_snowflake_and_skips_public_profile(self):
+        snow = Tdox.Hit("snowflake", "discord", "account created")
+        profile = Tdox.Hit("discord-profile", "discord", "alice",
+                           confidence=95, scope="",
+                           extra={"id": UID, "username": "alice"})
+        conn = Tdox.Hit(
+            "discord-connection", "connection", "github: alice",
+            confidence=95, scope="linked",
+            extra={"type": "github", "name": "alice", "id": "42",
+                   "verified": True, "weak_link": False})
+
+        async def fake_profile(session, user_id, stream, *args, **kwargs):
+            self.assertEqual(kwargs.get("scope"), "")
+            return [snow, profile, conn]
+
+        public = mock.AsyncMock(side_effect=AssertionError("public lookup"))
+        connections = mock.AsyncMock(
+            side_effect=AssertionError("public connections"))
+        with mock.patch.object(Tdox, "discord_token", return_value="tok"), \
+                mock.patch.object(Tdox, "discord_profile_full",
+                                  new=fake_profile), \
+                mock.patch.object(Tdox, "discord_public_lookup",
+                                  new=public), \
+                mock.patch.object(Tdox, "discord_public_connections",
+                                  new=connections):
+            hits = await Tdox.discord_lookup(None, UID, FakeStream())
+        self.assertEqual([hit.source for hit in hits],
+                         ["discord-profile", "discord-connection"])
+        self.assertEqual(hits[0].scope, "")
+        public.assert_not_awaited()
+        connections.assert_not_awaited()
+
+    async def test_public_connection_error_is_safe(self):
+        profile = Tdox.Hit("discord-lookup", "discord", "alice", scope="")
+
+        async def fake_public(session, user_id, stream, scope="target"):
+            return {"id": UID}, [profile]
+
+        async def boom(session, user_id, stream):
+            raise RuntimeError("connections down")
+
+        with mock.patch.object(Tdox, "discord_token", return_value=None), \
+                mock.patch.object(Tdox, "discord_public_lookup",
+                                  new=fake_public), \
+                mock.patch.object(Tdox, "discord_public_connections",
+                                  new=boom):
+            hits = await Tdox.discord_lookup(None, UID, FakeStream())
+        self.assertEqual(hits, [profile])
+
+
+class HubAndConnectionTests(SocialTestBase):
+
+    async def test_hub_targets_parse_new_platform_urls(self):
+        parent = Tdox.Hit("guns.lol", "profile:social", "Alice",
+                          extra={"links": [
+                              "https://www.instagram.com/alice_ig/",
+                              "https://mobile.twitter.com/alice_x",
+                              "https://m.facebook.com/alice.smith",
+                              "https://discordapp.com/users/" + UID,
+                              "https://open.spotify.com/user/alice_sp",
+                              "https://www.facebook.com/profile.php?id="
+                              "100001234567890",
+                          ]})
+        rows = Tdox.hub_social_targets([parent], limit=10)
+        self.assertEqual(
+            [(row["platform"], row["value"]) for row in rows],
+            [("instagram", "alice_ig"), ("twitter", "alice_x"),
+             ("facebook", "alice.smith"), ("discord", UID),
+             ("spotify", "alice_sp"),
+             ("facebook", "100001234567890")])
+
+    async def test_hub_social_lookup_calls_the_new_modules(self):
+        calls = []
+
+        def fake(source):
+            async def lookup(session, value, stream, *args, **kwargs):
+                calls.append((source, value))
+                return [Tdox.Hit(source, "profile:social",
+                                 "Alice " + source, confidence=90,
+                                 extra={"username": value})]
+            return lookup
+
+        parent = Tdox.Hit("guns.lol", "profile:social", "Alice",
+                          url="https://guns.lol/alice", confidence=86,
+                          extra={"links": [
+                              "https://instagram.com/alice_ig",
+                              "https://x.com/alice_x",
+                              "https://facebook.com/alice.smith",
+                              "https://discord.com/users/" + UID,
+                              "https://open.spotify.com/user/alice_sp",
+                              "https://open.spotify.com/artist/abc",
+                          ]})
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "instagram_lookup",
+                               new=fake("instagram")), \
+                mock.patch.object(Tdox, "twitter_lookup",
+                                  new=fake("twitter")), \
+                mock.patch.object(Tdox, "facebook_lookup",
+                                  new=fake("facebook")), \
+                mock.patch.object(Tdox, "discord_lookup",
+                                  new=fake("discord")), \
+                mock.patch.object(Tdox, "spotify_lookup",
+                                  new=fake("spotify-pivot")):
+            hits = await Tdox.hub_social_lookup(
+                None, [parent], stream, limit=8)
+        self.assertEqual(calls, [
+            ("instagram", "alice_ig"), ("twitter", "alice_x"),
+            ("facebook", "alice.smith"), ("discord", UID),
+            ("spotify-pivot", "alice_sp")])
+        self.assertEqual([hit.source for hit in hits],
+                         ["instagram", "twitter", "facebook", "discord",
+                          "spotify-pivot", "hub-link"])
+        for hit in hits[:-1]:
+            self.assertEqual(hit.scope, "handle")
+            self.assertTrue(hit.extra["weak_link"])
+            self.assertTrue(hit.via.endswith(" link on guns.lol"))
+
+    async def test_hub_trusted_parent_keeps_nested_weak_connection(self):
+        async def fake_discord(session, value, stream, limiter=None):
+            return [
+                Tdox.Hit("discord-profile", "discord", "alice",
+                         confidence=95, scope=""),
+                Tdox.Hit("discord-connection", "connection", "twitter: bob",
+                         confidence=85, scope="handle",
+                         extra={"type": "twitter", "name": "bob",
+                                "weak_link": True}),
+            ]
+
+        parent = Tdox.Hit("discord-connection", "connection", "github: alice",
+                          confidence=95, scope="linked",
+                          extra={"links": [
+                              "https://discord.com/users/" + UID]})
+        with mock.patch.object(Tdox, "discord_lookup", new=fake_discord):
+            hits = await Tdox.hub_social_lookup(None, [parent], FakeStream())
+        self.assertEqual([hit.source for hit in hits],
+                         ["discord-profile", "discord-connection"])
+        self.assertEqual(hits[0].scope, "linked")
+        self.assertNotIn("weak_link", hits[0].extra)
+        self.assertEqual(hits[1].scope, "handle")
+        self.assertTrue(hits[1].extra["weak_link"])
+
+    async def test_hub_falls_back_to_link_hits_for_new_platforms(self):
+        async def empty(*args, **kwargs):
+            return []
+
+        parent = Tdox.Hit("guns.lol", "profile:social", "Alice",
+                          confidence=86,
+                          extra={"links": [
+                              "https://instagram.com/alice_ig",
+                              "https://x.com/alice_x",
+                              "https://facebook.com/alice.smith",
+                              "https://discord.com/users/" + UID,
+                              "https://open.spotify.com/user/alice_sp",
+                          ]})
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "instagram_lookup", new=empty), \
+                mock.patch.object(Tdox, "twitter_lookup", new=empty), \
+                mock.patch.object(Tdox, "facebook_lookup", new=empty), \
+                mock.patch.object(Tdox, "discord_lookup", new=empty), \
+                mock.patch.object(Tdox, "spotify_lookup", new=empty):
+            hits = await Tdox.hub_social_lookup(None, [parent], stream,
+                                                limit=8)
+        self.assertEqual([hit.source for hit in hits], ["hub-link"] * 5)
+        self.assertEqual(hits[3].extra["discord_id"], UID)
+        self.assertEqual(stream.hits, hits)
+        self.assertTrue(all(hit.scope == "handle" for hit in hits))
+
+    async def test_lookup_connection_routes_new_platforms(self):
+        calls = []
+
+        def fake(source):
+            async def lookup(session, value, stream, limiter=None):
+                calls.append((source, value))
+                hit = Tdox.Hit(source, "profile:social", "Alice")
+                await stream.emit(hit)
+                return [hit]
+            return lookup
+
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "twitter_lookup",
+                               new=fake("twitter")), \
+                mock.patch.object(Tdox, "instagram_lookup",
+                                  new=fake("instagram")), \
+                mock.patch.object(Tdox, "facebook_lookup",
+                                  new=fake("facebook")):
+            for ctype, name in (("twitter", "alice_x"),
+                                ("x", "alice_x"),
+                                ("instagram", "alice_ig"),
+                                ("facebook", "alice.smith")):
+                hits = await Tdox._lookup_connection(
+                    None, ctype, name, "", stream)
+                self.assertEqual(hits[0].source,
+                                 "twitter" if ctype in ("twitter", "x")
+                                 else ctype)
+        self.assertEqual(calls, [("twitter", "alice_x"),
+                                 ("twitter", "alice_x"),
+                                 ("instagram", "alice_ig"),
+                                 ("facebook", "alice.smith")])
+        self.assertEqual(len(stream.hits), 4)
+
+    async def test_lookup_connection_falls_back_to_a_link_hit(self):
+        async def empty(*args, **kwargs):
+            return []
+
+        cases = [
+            ("twitter", "alice_x", "twitter: @alice_x",
+             "https://twitter.com/alice_x"),
+            ("instagram", "alice_ig", "instagram: alice_ig",
+             "https://instagram.com/alice_ig"),
+            ("facebook", "alice.smith", "facebook: alice.smith",
+             "https://facebook.com/alice.smith"),
+        ]
+        with mock.patch.object(Tdox, "twitter_lookup", new=empty), \
+                mock.patch.object(Tdox, "instagram_lookup", new=empty), \
+                mock.patch.object(Tdox, "facebook_lookup", new=empty):
+            for ctype, name, title, url in cases:
+                with self.subTest(ctype=ctype):
+                    stream = FakeStream()
+                    hits = await Tdox._lookup_connection(
+                        None, ctype, name, "", stream)
+                    self.assertEqual(len(hits), 1)
+                    hit = hits[0]
+                    self.assertEqual(hit.source, "discord-link")
+                    self.assertEqual(hit.title, title)
+                    self.assertEqual(hit.url, url)
+                    self.assertEqual(hit.confidence, 80
+                                     if ctype != "twitter" else 85)
+                    self.assertEqual(stream.hits, hits)
+
+    async def test_lookup_connection_invalid_handles_do_not_call_lookups(self):
+        lookup = mock.AsyncMock(side_effect=AssertionError("network"))
+        with mock.patch.object(Tdox, "twitter_lookup", new=lookup), \
+                mock.patch.object(Tdox, "instagram_lookup", new=lookup), \
+                mock.patch.object(Tdox, "facebook_lookup", new=lookup):
+            for ctype, name in (("twitter", "bad name"),
+                                ("instagram", "bad name"),
+                                ("facebook", "abc"),
+                                ("facebook", "bad name")):
+                self.assertEqual(
+                    await Tdox._lookup_connection(
+                        None, ctype, name, "", FakeStream()), [])
+        lookup.assert_not_awaited()
+
+    def test_identity_pass_asks_new_social_lookups(self):
+        source = inspect.getsource(Tdox.identity_pass)
+        for name in ("instagram_lookup(", "twitter_lookup(",
+                     "facebook_lookup("):
+            self.assertIn(name, source)
+
+    def test_version_is_bumped_to_44(self):
+        self.assertEqual(Tdox.VERSION, "44.0")
+
+
+if __name__ == "__main__":
+    unittest.main()

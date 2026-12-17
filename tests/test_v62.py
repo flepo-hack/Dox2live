@@ -281,7 +281,7 @@ class ReleaseMetadataTests(unittest.TestCase):
                          "releases/latest")
         headers = {k.lower(): v for k, v in captured[0].header_items()}
         self.assertEqual(headers["accept"], "application/vnd.github+json")
-        self.assertEqual(headers["user-agent"], "tdox/43.0")
+        self.assertEqual(headers["user-agent"], "tdox/44.0")
         captured.clear()
         with mock.patch.dict(os.environ, {}, clear=True), \
                 mock.patch.object(Tdox, "_update_open", side_effect=fake_open):
@@ -406,7 +406,7 @@ class DownloadValidationTests(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         self.assertEqual(captured[0].full_url, "https://cdn.test/Tdox.py")
         headers = {k.lower(): v for k, v in captured[0].header_items()}
-        self.assertEqual(headers["user-agent"], "tdox/43.0")
+        self.assertEqual(headers["user-agent"], "tdox/44.0")
         self.assertEqual(headers["cache-control"], "no-cache")
         self.assertNotIn("authorization", headers)
 
@@ -435,8 +435,8 @@ class DownloadValidationTests(unittest.TestCase):
                     self._download(body, source_url="https://cdn.test/Tdox.py")
                 self.assertIn(word, str(ctx.exception).lower())
         (source, version), captured = self._download(
-            update_source("43.0"), source_url="https://cdn.test/Tdox.py")
-        self.assertEqual(version, "43.0")
+            update_source("44.0"), source_url="https://cdn.test/Tdox.py")
+        self.assertEqual(version, "44.0")
         self.assertEqual(len(captured), 1)
 
     def test_download_uses_source_url_then_environment_fallbacks(self):
@@ -625,7 +625,7 @@ class KeylessEndToEndTests(unittest.TestCase):
             rc, out, err = self._run(server.base)
             requests = list(server.requests)
         self.assertEqual(rc, 0, err)
-        self.assertIn("updated tdox 43.0 → 44.0", out)
+        self.assertIn("updated tdox 44.0 → 44.0", out)
         self.assertIn("backup:", out)
         self.assertNotIn("sign", out.lower())
         self.assertNotIn("key", out.lower())
@@ -666,7 +666,7 @@ class KeylessEndToEndTests(unittest.TestCase):
             rc, out, err = self._run(server.base, env=env)
             requests = list(server.requests)
         self.assertEqual(rc, 0, err)
-        self.assertIn("updated tdox 43.0 → 44.0", out)
+        self.assertIn("updated tdox 44.0 → 44.0", out)
         self.assertIn("abcdef1", out)
         self.assertEqual(self.target.read_text(encoding="utf-8"), source)
         self.assertEqual(Tdox.read_updater_state()["last_sha"],
@@ -728,18 +728,18 @@ class KeylessEndToEndTests(unittest.TestCase):
             p for p in paths if p.endswith(".sig")])
 
     def test_equal_version_newer_published_date_installs(self):
-        source = update_source("43.0")
+        source = update_source("44.0")
         with UpdateServer() as server:
             server.routes.update(self._routes(server, source))
             server.routes["/releases/latest"] = (
                 200, "application/json",
                 release_payload(server.base + "/assets/Tdox.py",
-                                tag="v43.0",
+                                tag="v44.0",
                                 published="2099-01-01T00:00:00Z"))
             rc, out, err = self._run(server.base)
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.target.read_text(encoding="utf-8"), source)
-        self.assertEqual(Tdox.read_updater_state()["last_sha"], "v43.0")
+        self.assertEqual(Tdox.read_updater_state()["last_sha"], "v44.0")
 
     def test_identical_file_is_up_to_date_without_backup(self):
         source = update_source("44.0")
@@ -832,7 +832,7 @@ class KeylessEndToEndTests(unittest.TestCase):
             server.routes.update(self._routes(server, source))
             rc, out, err = self._run(server.base)
         self.assertEqual(rc, 0, err)
-        self.assertIn("updated tdox 43.0 → 44.0", out)
+        self.assertIn("updated tdox 44.0 → 44.0", out)
         self.assertEqual(self.target.read_text(encoding="utf-8"), source)
 
     def test_check_only_leaves_target_and_creates_no_backup(self):

@@ -1,4 +1,4 @@
-# Dox2live — TDOX 43.0
+# Dox2live — TDOX 44.0
 
 TDOX is a local, read-only OSINT tool for public data. It checks usernames
 across a bundled list, the maigret registry and the WhatsMyName registry. It
@@ -123,7 +123,7 @@ Run `python3 Tdox.py` with no target on a terminal. The console shows the
 registry, case count, recent cases and all actions.
 
 ```
-  TDOX 43.0 · console
+  TDOX 44.0 · console
   registry   bundle (144)
   cases      12 in 4 targets · 87 hits
   data       /home/you/.tdox
@@ -725,6 +725,19 @@ The card reads these fields from the sources that publish them:
   on the hub (Instagram, Telegram, TikTok, Twitch, YouTube, GitHub, Steam,
   Discord, Facebook, Bluesky and others) are checked with their own
   modules. A bare `guns.lol/name` in a bio is followed too.
+- **Instagram, X, Facebook, Discord and Spotify profiles.** Instagram
+  reads the public web-profile JSON endpoint with a page-meta fallback
+  (name, bio, links, public email, followers, posts and avatar). X reads
+  FxTwitter JSON and falls back to the page meta (name, bio, location,
+  counts, links, join date). Facebook reads public page meta from the
+  site or the mobile mirror and rejects login/checkpoint pages and a
+  canonical URL that belongs to another account. Discord reads the public
+  profile and its public connections, or the token profile when a token
+  is saved. Spotify uses the existing anonymous web-player token. All
+  five run on bio hub links and Discord connections; Instagram, X and
+  Facebook also run in the identity pass. A login wall, private field or
+  missing page gives no hit, never a guess. Results from an untrusted hub
+  stay `handle` leads under the Discord trust rules.
 - **IP consensus**: five geo providers vote on city and country. A city
   needs two matching providers; a split vote keeps the country and lists
   the cities. The card shows the vote, the other places and proxy/hosting
@@ -1019,7 +1032,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1010 tests cover source paths, tiers, similar-handle scoring, stricter
+1038 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1057,4 +1070,6 @@ headers, Hacker News mentions, Duolingo, Codewars, Hugging Face socials
 and avatar correlation. v71 covers hub social-link aliases and lookups,
 Discord profile/connection scope tags, weak-lead pivot blocking, weak
 chain labels and the candidate comparison verdicts in the dossier,
-Markdown and HTML exports.
+Markdown and HTML exports. v72 covers the Instagram, X, Facebook,
+Discord and Spotify lookups, their parsers, hub-link routing, Discord
+connection routing, trust scoping and the 44.0 version bump.

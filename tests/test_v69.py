@@ -1670,23 +1670,27 @@ class DiscordConnectionTests(BaseCase, unittest.IsolatedAsyncioTestCase):
             ("bluesky", "alice.bsky.social", "bluesky: alice.bsky.social",
              ["https://bsky.app/profile/alice.bsky.social"]),
         ]
-        for ctype, name, title, urls in cases:
-            with self.subTest(ctype=ctype):
-                stream = FakeStream()
-                hits = await Tdox._lookup_connection(
-                    None, ctype, name, "", stream)
-                self.assertEqual(len(hits), 1)
-                hit = hits[0]
-                self.assertEqual(hit.source, "discord-link")
-                self.assertEqual(hit.kind, "social")
-                self.assertEqual(hit.title, title)
-                self.assertIn(hit.url, urls)
-                self.assertEqual(hit.confidence, 85)
-                if ctype == "bluesky":
-                    self.assertEqual(hit.extra["type"], ctype)
-                    self.assertEqual(hit.extra["name"], name)
-                    self.assertEqual(hit.extra["links"], [hit.url])
-                self.assertEqual(stream.hits, hits)
+        async def no_twitter(*args, **kwargs):
+            return []
+
+        with mock.patch.object(Tdox, "twitter_lookup", new=no_twitter):
+            for ctype, name, title, urls in cases:
+                with self.subTest(ctype=ctype):
+                    stream = FakeStream()
+                    hits = await Tdox._lookup_connection(
+                        None, ctype, name, "", stream)
+                    self.assertEqual(len(hits), 1)
+                    hit = hits[0]
+                    self.assertEqual(hit.source, "discord-link")
+                    self.assertEqual(hit.kind, "social")
+                    self.assertEqual(hit.title, title)
+                    self.assertIn(hit.url, urls)
+                    self.assertEqual(hit.confidence, 85)
+                    if ctype == "bluesky":
+                        self.assertEqual(hit.extra["type"], ctype)
+                        self.assertEqual(hit.extra["name"], name)
+                        self.assertEqual(hit.extra["links"], [hit.url])
+                    self.assertEqual(stream.hits, hits)
 
     async def test_lookup_connection_rejects_invalid_handles(self):
         cases = [

@@ -188,7 +188,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
                 os.environ["HIBP_API_KEY"] = old
 
     def test_version(self):
-        self.assertEqual(Tdox.VERSION, "43.0")
+        self.assertEqual(Tdox.VERSION, "44.0")
 
 
 if __name__ == "__main__":

@@ -48,7 +48,7 @@ def beacons_body() -> str:
             + json.dumps(payload) + '</script>')
 
 
-def update_source(version: str = "43.0") -> str:
+def update_source(version: str = "44.0") -> str:
     return ('#!/usr/bin/env python3\n'
             f'VERSION = "{version}"\n'
             'def main(argv=None):\n'
@@ -516,7 +516,7 @@ class UpdaterTests(unittest.TestCase):
                 mock.patch.object(Tdox, "fetch_latest_commit",
                                   return_value=latest), \
                 mock.patch.object(Tdox, "download_update",
-                                  return_value=(update_source(), "43.0")), \
+                                  return_value=(update_source(), "44.0")), \
                 contextlib.redirect_stdout(out):
             code = Tdox.self_update_command(check_only=True)
         self.assertEqual(code, 0)
@@ -531,7 +531,7 @@ class UpdaterTests(unittest.TestCase):
                 mock.patch.object(Tdox, "fetch_latest_commit",
                                   return_value=latest), \
                 mock.patch.object(Tdox, "download_update",
-                                  return_value=(update_source(), "43.0")):
+                                  return_value=(update_source(), "44.0")):
             code = Tdox.self_update_command()
         self.assertEqual(code, 0)
         self.assertEqual(target.read_text(encoding="utf-8"),
@@ -552,7 +552,7 @@ class UpdaterTests(unittest.TestCase):
                 mock.patch.object(Tdox, "fetch_latest_commit",
                                   return_value=latest), \
                 mock.patch.object(Tdox, "download_update",
-                                  return_value=(update_source(), "43.0")):
+                                  return_value=(update_source(), "44.0")):
             Tdox.maybe_auto_update()
         self.assertEqual(target.read_text(encoding="utf-8"),
                          update_source())

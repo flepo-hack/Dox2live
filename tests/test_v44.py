@@ -270,7 +270,7 @@ class ToolkitTests(unittest.TestCase):
             Tdox._handle_from_url("https://github.com/topics/osint"), "")
 
     def test_version(self):
-        self.assertEqual(Tdox.VERSION, "43.0")
+        self.assertEqual(Tdox.VERSION, "44.0")
 
 
 if __name__ == "__main__":

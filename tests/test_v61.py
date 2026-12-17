@@ -22,7 +22,7 @@ if str(ROOT) not in sys.path:
 import Tdox  # noqa: E402
 
 
-def update_source(version="44.0"):
+def update_source(version="45.0"):
     filler = "# " + ("x" * 70) + "\n"
     return ((filler * 30)
             + f'VERSION = "{version}"\n'
@@ -90,7 +90,7 @@ class LocalReleaseServer:
         return False
 
 
-def release_json(base, tag="v44.0", published="2020-01-01T00:00:00Z",
+def release_json(base, tag="v45.0", published="2020-01-01T00:00:00Z",
                  draft=False, prerelease=False, assets=None):
     if assets is None:
         assets = [
@@ -143,12 +143,12 @@ class ReleaseUpdatePathTests(unittest.TestCase):
         }
 
     def test_release_check_then_install_end_to_end(self):
-        source = update_source("44.0")
+        source = update_source("45.0")
         with LocalReleaseServer({}) as server:
             server.routes.update(self._release_routes(server.base, source))
             rc, out, err = self._run(server.base, check_only=True)
             self.assertEqual(rc, 0, err)
-            self.assertIn("update available: 44.0", out)
+            self.assertIn("update available: 45.0", out)
             self.assertEqual(self.target.read_text(encoding="utf-8"),
                              "old code\n")
             state = Tdox.read_updater_state()
@@ -161,10 +161,10 @@ class ReleaseUpdatePathTests(unittest.TestCase):
 
             rc, out, err = self._run(server.base, check_only=False)
             self.assertEqual(rc, 0, err)
-            self.assertIn("updated tdox 43.0 → 44.0", out)
+            self.assertIn("updated tdox 44.0 → 45.0", out)
             self.assertEqual(self.target.read_text(encoding="utf-8"), source)
             state = Tdox.read_updater_state()
-            self.assertEqual(state["last_sha"], "v44.0")
+            self.assertEqual(state["last_sha"], "v45.0")
             self.assertEqual(state["last_error"], "")
             backup = Path(state["backup"])
             self.assertTrue(backup.exists())
@@ -181,7 +181,7 @@ class ReleaseUpdatePathTests(unittest.TestCase):
             self.assertEqual(len(backups), 1)
 
     def test_broken_release_source_is_rejected_and_target_unchanged(self):
-        broken = update_source("44.0") + "\ndef broken(:\n    pass\n"
+        broken = update_source("45.0") + "\ndef broken(:\n    pass\n"
         with LocalReleaseServer({}) as server:
             server.routes.update(self._release_routes(server.base, broken))
             rc, out, err = self._run(server.base, check_only=False)
@@ -221,19 +221,19 @@ class ReleaseUpdatePathTests(unittest.TestCase):
                          "old code\n")
 
     def test_same_version_with_older_date_is_not_installed(self):
-        source = update_source("43.0")
+        source = update_source("44.0")
         with LocalReleaseServer({}) as server:
             server.routes.update(self._release_routes(server.base, source))
             server.routes["/releases/latest"] = (
                 200, "application/json",
-                release_json(server.base, tag="v43.0",
+                release_json(server.base, tag="v44.0",
                              published="2020-01-01T00:00:00Z"))
             rc, out, err = self._run(server.base, check_only=False)
         self.assertEqual(rc, 0, err)
         self.assertIn("local build is newer", out)
         self.assertEqual(self.target.read_text(encoding="utf-8"),
                          "old code\n")
-        self.assertEqual(Tdox.read_updater_state()["last_sha"], "v43.0")
+        self.assertEqual(Tdox.read_updater_state()["last_sha"], "v44.0")
 
     def test_release_metadata_rejects_draft_prerelease_and_bad_assets(self):
         base = "https://api.test/releases/latest"
@@ -261,7 +261,7 @@ class ReleaseUpdatePathTests(unittest.TestCase):
                     return_value=FakeResponse(json.dumps(valid).encode())):
                 release = Tdox.fetch_latest_release()
         self.assertTrue(release["release"])
-        self.assertEqual(release["sha"], "v44.0")
+        self.assertEqual(release["sha"], "v45.0")
         self.assertEqual(release["source_url"],
                          "https://cdn.test/assets/Tdox.py")
         self.assertNotIn("signature_url", release)
@@ -309,10 +309,10 @@ class ReleaseUpdatePathTests(unittest.TestCase):
                 Tdox.download_update("abc1234")
 
     def test_update_is_newer_rules(self):
-        self.assertTrue(Tdox._update_is_newer("44.0", "2020-01-01T00:00:00Z"))
+        self.assertTrue(Tdox._update_is_newer("45.0", "2020-01-01T00:00:00Z"))
         self.assertFalse(Tdox._update_is_newer("42.0", "2099-01-01T00:00:00Z"))
-        self.assertFalse(Tdox._update_is_newer("43.0", "2020-01-01T00:00:00Z"))
-        self.assertTrue(Tdox._update_is_newer("43.0", "2099-01-01T00:00:00Z"))
+        self.assertFalse(Tdox._update_is_newer("44.0", "2020-01-01T00:00:00Z"))
+        self.assertTrue(Tdox._update_is_newer("44.0", "2099-01-01T00:00:00Z"))
 
     def test_update_open_honours_proxy(self):
         old_proxy = Tdox.CFG.proxy

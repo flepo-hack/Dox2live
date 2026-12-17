@@ -305,7 +305,7 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertIn("144 bundled sites", text)
         self.assertIn("bundle (144)", text)
         self.assertIn("| bundled | 144 |", text)
-        self.assertIn("TDOX 43.0 · console", text)
+        self.assertIn("TDOX 44.0 · console", text)
         self.assertNotIn("143 bundled", text)
         self.assertNotIn("TDOX 38.0 · console", text)
 

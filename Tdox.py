@@ -65,8 +65,8 @@ try:  # optional: offline phone parsing, carrier and timezone data
 except ImportError:  # pragma: no cover - optional dependency
     phonenumbers = None
 
-VERSION = "43.0"
-BUILD = "2026-12-15T17:20:00Z"
+VERSION = "44.0"
+BUILD = "2026-12-17T12:00:00Z"
 
 # --------------------------------------------------------------------------
 # configuration
@@ -5383,6 +5383,841 @@ async def spotify_lookup(session, userid, stream):
     return hits
 
 
+INSTAGRAM_HANDLE_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+TWITTER_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+FACEBOOK_HANDLE_RE = re.compile(r"^[A-Za-z0-9.]{5,60}$")
+INSTAGRAM_RESERVED = {
+    "about", "accounts", "activity", "api", "blog", "business", "challenge",
+    "creators", "developer", "developers", "direct", "download", "emails",
+    "explore", "graphql", "help", "igtv", "invites", "legal", "lite",
+    "login", "nametag", "p", "press", "privacy", "reel", "reels", "session",
+    "shop", "signup", "stories", "t", "tv", "web", "your_activity",
+}
+TWITTER_RESERVED = {
+    "explore", "home", "i", "intent", "login", "privacy", "search",
+    "settings", "share", "signup", "tos",
+}
+FACEBOOK_RESERVED = {
+    "about", "ads", "bookmarks", "business", "crisis", "developers",
+    "events", "feeds", "friends", "fundraisers", "games", "gaming",
+    "groups", "hashtag", "help", "home", "jobs", "latest", "legal",
+    "live", "live_videos", "login", "login.php", "marketplace", "memories",
+    "messages", "notes", "notifications", "offers", "onthisday", "pages",
+    "pay", "people", "photo", "photo.php", "photos", "places", "polls",
+    "posts", "privacy", "profile.php", "public", "questions",
+    "recommendations", "reel", "reels", "register", "reviews", "saved",
+    "search", "settings", "share", "sharer", "signup", "stories", "story",
+    "terms", "topics", "video", "videos", "watch", "weather",
+}
+INSTAGRAM_HEADERS = dict(HEADERS, **{
+    "x-ig-app-id": "936619743392459",
+    "Referer": "https://www.instagram.com/",
+    "Accept": "*/*",
+})
+FACEBOOK_HEADERS = dict(HEADERS, **{
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.facebook.com/",
+})
+
+
+def _social_count(value: Any) -> str:
+    """A follower or post count from a number or a nested dict."""
+    if isinstance(value, dict):
+        value = value.get("count")
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        return str(int(value)) if value >= 0 else ""
+    return str(value).strip()[:24]
+
+
+def _social_emails(*values: Any, limit: int = 4) -> List[str]:
+    """Public contact emails from bio or profile fields, filtered."""
+    out: List[str] = []
+    for value in values:
+        items = (list(value) if isinstance(value, (list, tuple, set))
+                 else [value])
+        for item in items:
+            text = str(item or "").strip()
+            if not text:
+                continue
+            candidates = list(extract_emails(text))
+            cleaned = text
+            if cleaned.lower().startswith("mailto:"):
+                cleaned = cleaned[7:]
+            cleaned = cleaned.strip(" <>\"',;")
+            if EMAIL_RE.fullmatch(cleaned):
+                low = cleaned.lower()
+                if low not in candidates:
+                    candidates.insert(0, low)
+            for email in candidates:
+                email = email.strip().lower()
+                if not EMAIL_RE.fullmatch(email) or email in out:
+                    continue
+                if any(skip in email for skip in IDENTITY_EMAIL_SKIP):
+                    continue
+                local = email.split("@", 1)[0]
+                if local.split("+", 1)[0] in IDENTITY_ROLE_EMAILS:
+                    continue
+                out.append(email)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+def _social_links(*values: Any, skip_hosts: Tuple[str, ...] = ()) -> List[str]:
+    """http(s) links from strings, lists or dict rows, deduplicated."""
+    out: List[str] = []
+    for value in values:
+        items = (value if isinstance(value, (list, tuple, set))
+                 else [value])
+        for item in items:
+            if isinstance(item, dict):
+                item = (item.get("url") or item.get("href")
+                        or item.get("lynx_url") or item.get("link") or "")
+            text = str(item or "").strip()
+            if not text:
+                continue
+            if text.startswith("//"):
+                text = "https:" + text
+            elif text.startswith("www."):
+                text = "https://" + text
+            if not _is_http_url(text):
+                continue
+            parsed = urlparse(text)
+            host = _host_key(parsed.netloc)
+            if host == "l.instagram.com":
+                match = re.search(r"(?:^|[?&])u=([^&]+)", parsed.query)
+                if match:
+                    target = unquote(match.group(1))
+                    if _is_http_url(target):
+                        text = target
+                        parsed = urlparse(text)
+                        host = _host_key(parsed.netloc)
+            if any(host == skip or host.endswith("." + skip)
+                   for skip in skip_hosts):
+                continue
+            if text not in out:
+                out.append(text)
+    return out
+
+
+def _json_string_field(body: str, key: str) -> str:
+    """First JSON string value for a key inside an HTML page."""
+    match = re.search(r'"' + re.escape(key)
+                      + r'"\s*:\s*("(?:\\.|[^"\\])*")', body or "")
+    if not match:
+        return ""
+    try:
+        value = json.loads(match.group(1))
+    except PARSE_ERRORS:
+        return ""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def instagram_username(value: Any) -> str:
+    """A handle from an Instagram URL, @handle or plain username."""
+    text = str(value or "").strip()
+    low = text.lower()
+    if "instagram.com" in low or "instagr.am" in low:
+        raw = text if "://" in text else "https://" + text
+        parsed = urlparse(raw)
+        host = _platform_base_host(parsed.hostname or "")
+        if host not in ("instagram.com", "instagr.am"):
+            return ""
+        parts = [part for part in parsed.path.split("/") if part]
+        if not parts:
+            return ""
+        text = parts[0]
+    text = text.strip().strip("/").lstrip("@")
+    if not INSTAGRAM_HANDLE_RE.fullmatch(text):
+        return ""
+    if text.lower() in INSTAGRAM_RESERVED or text.endswith(".") \
+            or ".." in text:
+        return ""
+    return text
+
+
+def parse_instagram_user(data: Any, username: str = "") -> dict:
+    """Instagram web_profile_info JSON: name, bio, links, counts."""
+    if not isinstance(data, dict):
+        return {}
+    payload = data.get("data")
+    user = payload.get("user") if isinstance(payload, dict) else None
+    if not isinstance(user, dict):
+        user = data.get("user") if isinstance(data.get("user"), dict) else data
+    if not isinstance(user, dict):
+        return {}
+    handle = str(user.get("username") or "").strip().lstrip("@")
+    if not handle or not INSTAGRAM_HANDLE_RE.fullmatch(handle):
+        return {}
+    wanted = str(username or "").strip().lstrip("@")
+    if wanted and handle.lower() != wanted.lower():
+        return {}
+    full_name = str(user.get("full_name") or "").strip()
+    bio = str(user.get("biography") or "").strip()
+    raw_links: List[Any] = []
+    if user.get("external_url"):
+        raw_links.append(user.get("external_url"))
+    bio_links = user.get("bio_links")
+    if isinstance(bio_links, list):
+        raw_links.extend(bio_links)
+    elif isinstance(bio_links, (str, dict)):
+        raw_links.append(bio_links)
+    links = _social_links(raw_links, skip_hosts=("instagram.com",
+                                                 "instagr.am", "facebook.com"))
+    emails = _social_emails(bio, user.get("business_email"),
+                            user.get("public_email"))
+    followers = _social_count(user.get("edge_followed_by")
+                              or user.get("follower_count"))
+    following = _social_count(user.get("edge_follow")
+                              or user.get("following_count"))
+    posts = _social_count(user.get("edge_owner_to_timeline_media")
+                          or user.get("media_count"))
+    avatar = str(user.get("profile_pic_url_hd")
+                 or user.get("profile_pic_url") or "")
+    return {
+        "username": handle,
+        "name": full_name or handle,
+        "full_name": full_name,
+        "bio": bio[:300],
+        "links": links[:6],
+        "emails": emails,
+        "followers": followers,
+        "following": following,
+        "posts": posts,
+        "verified": bool(user.get("is_verified")),
+        "private": bool(user.get("is_private")),
+        "category": str(user.get("category_name") or ""),
+        "avatar": avatar,
+        "id": str(user.get("id") or ""),
+    }
+
+
+def parse_instagram_page(body: str, username: str = "") -> dict:
+    """Instagram profile page meta and embedded profile fields."""
+    signals = parse_signals(body)
+    if signals.has_password:
+        return {}
+    title = (signals.meta.get("og:title") or signals.title or "").strip()
+    desc = (signals.meta.get("og:description")
+            or signals.meta.get("description") or "").strip()
+    low_title = title.lower()
+    if not title or "log in" in low_title or "login" in low_title \
+            or low_title in ("instagram", "instagram photos and videos"):
+        return {}
+    handle = ""
+    name = ""
+    match = re.match(r"^(.+?)\s*\(@([A-Za-z0-9._]+)\)", title)
+    if match:
+        name = match.group(1).strip()
+        handle = match.group(2)
+        if name.lower() in ("instagram", "log in", "sign up"):
+            name = ""
+    if not handle:
+        match = re.match(r"^@?([A-Za-z0-9._]+)\s*(?:\u2022|-|\u00b7|\|)",
+                         title)
+        if match:
+            handle = match.group(1)
+    if not handle:
+        canonical = (signals.meta.get("og:url")
+                     or signals.meta.get("canonical") or "")
+        if "instagram.com" in canonical:
+            handle = _handle_from_url(canonical)
+    if not handle:
+        match = re.search(r"\(@([A-Za-z0-9._]+)\)", desc)
+        if match:
+            handle = match.group(1)
+    if not handle or not INSTAGRAM_HANDLE_RE.fullmatch(handle):
+        return {}
+    wanted = str(username or "").strip().lstrip("@")
+    if wanted and handle.lower() != wanted.lower():
+        return {}
+    if not name:
+        name = (signals.h1 or "").strip()
+    if not name:
+        name = _json_string_field(body, "full_name")
+    bio = ""
+    quoted = re.search(r'on Instagram:\s*"(.+?)"', desc, re.S)
+    if quoted:
+        bio = html.unescape(quoted.group(1)).strip()
+    if not bio:
+        bio = _json_string_field(body, "biography")
+    external = _json_string_field(body, "external_url")
+    links = _social_links(external, skip_hosts=("instagram.com",
+                                               "instagr.am", "facebook.com"))
+    followers = following = posts = ""
+    for label, key in (("Followers", "followers"),
+                       ("Following", "following"), ("Posts", "posts")):
+        found = re.search(r"([\d.,]+[KMB]?)\s+" + label, desc, re.I)
+        if found:
+            if key == "followers":
+                followers = found.group(1)
+            elif key == "following":
+                following = found.group(1)
+            else:
+                posts = found.group(1)
+    emails = _social_emails(bio, desc)
+    if not any((name, bio, followers, links, emails)):
+        return {}
+    return {
+        "username": handle,
+        "name": name or handle,
+        "full_name": name,
+        "bio": bio[:300],
+        "links": links[:6],
+        "emails": emails,
+        "followers": followers,
+        "following": following,
+        "posts": posts,
+        "verified": False,
+        "private": False,
+        "category": "",
+        "avatar": signals.meta.get("og:image", ""),
+        "id": "",
+    }
+
+
+async def instagram_lookup(session, username, stream, limiter=None):
+    """Read a public Instagram profile from the web profile API or page."""
+    handle = instagram_username(username)
+    if not handle:
+        return []
+    data = await _json_page(
+        session,
+        "https://www.instagram.com/api/v1/users/web_profile_info/",
+        headers=INSTAGRAM_HEADERS, params={"username": handle},
+        limiter=limiter, timeout=15)
+    info = parse_instagram_user(data, handle)
+    confidence = 90 if info else 0
+    if not info:
+        page = await fetch_page(
+            session, "GET",
+            f"https://www.instagram.com/{quote(handle, safe='')}/",
+            headers=INSTAGRAM_HEADERS, limiter=limiter, timeout=15)
+        if not page.error and page.status == 200 and not bot_wall(
+                page.body or "", getattr(page, "content_type", "")):
+            info = parse_instagram_page(page.body or "", handle)
+            if info:
+                confidence = 86
+    if not info:
+        return []
+    uname = info["username"]
+    url = f"https://www.instagram.com/{quote(uname, safe='')}/"
+    parts: List[str] = []
+    if info.get("followers"):
+        parts.append(f"followers={info['followers']}")
+    if info.get("following"):
+        parts.append(f"following={info['following']}")
+    if info.get("posts"):
+        parts.append(f"posts={info['posts']}")
+    if info.get("bio"):
+        parts.append("bio=" + _clip(info["bio"], 70))
+    if info.get("emails"):
+        parts.append("email=" + ", ".join(info["emails"][:2]))
+    if info.get("links"):
+        parts.append("link=" + str(info["links"][0])[:80])
+    if info.get("private"):
+        parts.append("private")
+    extra = {
+        "username": uname,
+        "usernames": [uname],
+        "name": info.get("name") or uname,
+        "display_name": info.get("name") or "",
+        "full_name": info.get("full_name") or "",
+        "bio": info.get("bio") or "",
+        "links": info.get("links") or [],
+        "emails": info.get("emails") or [],
+        "followers": info.get("followers") or "",
+        "following": info.get("following") or "",
+        "posts": info.get("posts") or "",
+        "verified": bool(info.get("verified")),
+        "private": bool(info.get("private")),
+        "category": info.get("category") or "",
+        "avatar": info.get("avatar") or "",
+        "id": info.get("id") or "",
+        "platform": "instagram",
+        "profile_url": url,
+    }
+    hit = Hit("instagram", "profile:social", info.get("name") or uname,
+              detail="  ".join(parts) or "instagram profile", url=url,
+              confidence=confidence, extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+def twitter_username(value: Any) -> str:
+    """A handle from an X/Twitter URL, @handle or plain username."""
+    text = str(value or "").strip()
+    low = text.lower()
+    if "x.com" in low or "twitter.com" in low:
+        raw = text if "://" in text else "https://" + text
+        parsed = urlparse(raw)
+        host = _platform_base_host(parsed.hostname or "")
+        if host not in ("x.com", "twitter.com"):
+            return ""
+        parts = [part for part in parsed.path.split("/") if part]
+        if not parts or parts[0].lower() in TWITTER_RESERVED \
+                or parts[0].lower() in ("hashtag", "following", "followers"):
+            return ""
+        text = parts[0]
+    text = text.strip().strip("/").lstrip("@")
+    if not TWITTER_HANDLE_RE.fullmatch(text):
+        return ""
+    if text.lower() in TWITTER_RESERVED:
+        return ""
+    return text
+
+
+def parse_fxtwitter(data: Any, username: str = "") -> dict:
+    """Public FxTwitter JSON user object: name, bio, counts, links."""
+    if not isinstance(data, dict):
+        return {}
+    user = data.get("user")
+    if not isinstance(user, dict):
+        user = data
+    handle = str(user.get("screen_name") or user.get("username")
+                 or user.get("screenname") or "").strip().lstrip("@")
+    if not handle or not TWITTER_HANDLE_RE.fullmatch(handle):
+        return {}
+    wanted = str(username or "").strip().lstrip("@")
+    if wanted and handle.lower() != wanted.lower():
+        return {}
+    name = str(user.get("name") or "").strip()
+    bio = str(user.get("description") or user.get("bio") or "").strip()
+    website = str(user.get("website") or user.get("url") or "").strip()
+    links = _social_links(website, extract_bio_urls(bio),
+                          skip_hosts=("x.com", "twitter.com", "t.co"))
+    emails = _social_emails(bio)
+    followers = _social_count(user.get("followers")
+                              if user.get("followers") is not None
+                              else user.get("followers_count"))
+    following = _social_count(user.get("following")
+                              if user.get("following") is not None
+                              else user.get("friends_count"))
+    joined_raw = str(user.get("joined") or user.get("created_at")
+                     or "").strip()
+    joined = ""
+    if joined_raw:
+        found = re.search(r"(\d{4})-(\d{2})-(\d{2})", joined_raw)
+        if found:
+            joined = found.group(0)
+        else:
+            month_text = day_text = year_text = ""
+            found = re.search(
+                r"[A-Z][a-z]{2} ([A-Z][a-z]{2}) (\d{1,2}) "
+                r"\d{2}:\d{2}:\d{2} [+-]\d{4} (\d{4})", joined_raw)
+            if found:
+                month_text, day_text, year_text = (
+                    found.group(1), found.group(2), found.group(3))
+            else:
+                found = re.search(
+                    r"([A-Z][a-z]{2}) (\d{1,2}),? (\d{4})", joined_raw)
+                if found:
+                    month_text, day_text, year_text = (
+                        found.group(1), found.group(2), found.group(3))
+            months = {"Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5,
+                      "Jun": 6, "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10,
+                      "Nov": 11, "Dec": 12}
+            if month_text[:3] in months:
+                joined = "%s-%02d-%02d" % (
+                    year_text, months[month_text[:3]], int(day_text))
+    avatar = str(user.get("avatar_url")
+                 or user.get("profile_image_url_https") or "")
+    if not any((name, bio, links, followers)):
+        return {}
+    return {
+        "username": handle,
+        "name": name or handle,
+        "bio": bio[:300],
+        "location": str(user.get("location") or "").strip()[:80],
+        "followers": followers,
+        "following": following,
+        "joined": joined,
+        "verified": bool(user.get("verified")),
+        "protected": bool(user.get("protected")),
+        "links": links[:6],
+        "emails": emails,
+        "avatar": avatar,
+        "id": str(user.get("id") or user.get("id_str") or ""),
+    }
+
+
+def parse_twitter_page(body: str, username: str = "") -> dict:
+    """X profile page meta: display name, bio and counts."""
+    signals = parse_signals(body)
+    if signals.has_password:
+        return {}
+    title = (signals.meta.get("og:title") or signals.title or "").strip()
+    desc = (signals.meta.get("og:description")
+            or signals.meta.get("description") or "").strip()
+    match = re.match(r"^(.+?)\s*\(@([A-Za-z0-9_]{1,15})\)", title)
+    if not match:
+        return {}
+    name = match.group(1).strip()
+    handle = match.group(2)
+    wanted = str(username or "").strip().lstrip("@")
+    if wanted and handle.lower() != wanted.lower():
+        return {}
+    if not name or name.lower() in ("x", "twitter", "log in", "sign up"):
+        return {}
+    low_desc = desc.lower()
+    bio = desc
+    if low_desc.startswith("the latest tweets from") \
+            or "log in to x" in low_desc or "sign up" in low_desc \
+            or "don't miss what's happening" in low_desc:
+        bio = ""
+    links = _social_links(extract_bio_urls(desc),
+                          skip_hosts=("x.com", "twitter.com", "t.co"))
+    emails = _social_emails(bio)
+    followers = following = ""
+    found = re.search(r"([\d.,]+[KMB]?)\s+Followers", desc, re.I)
+    if found:
+        followers = found.group(1)
+    found = re.search(r"([\d.,]+[KMB]?)\s+Following", desc, re.I)
+    if found:
+        following = found.group(1)
+    return {
+        "username": handle,
+        "name": name,
+        "bio": bio[:300],
+        "location": "",
+        "followers": followers,
+        "following": following,
+        "joined": "",
+        "verified": False,
+        "protected": False,
+        "links": links[:6],
+        "emails": emails,
+        "avatar": signals.meta.get("og:image", ""),
+        "id": "",
+    }
+
+
+async def twitter_lookup(session, username, stream, limiter=None):
+    """Read a public X profile through FxTwitter JSON or the page meta."""
+    handle = twitter_username(username)
+    if not handle:
+        return []
+    data = await _json_page(
+        session, f"https://api.fxtwitter.com/{quote(handle, safe='')}",
+        limiter=limiter, timeout=15)
+    info = parse_fxtwitter(data, handle)
+    confidence = 90 if info else 0
+    if not info:
+        page = await fetch_page(
+            session, "GET", f"https://x.com/{quote(handle, safe='')}",
+            limiter=limiter, timeout=15)
+        if not page.error and page.status == 200 and not bot_wall(
+                page.body or "", getattr(page, "content_type", "")):
+            info = parse_twitter_page(page.body or "", handle)
+            if info:
+                confidence = 84
+    if not info:
+        return []
+    uname = info["username"]
+    url = f"https://x.com/{quote(uname, safe='')}"
+    parts: List[str] = []
+    if info.get("followers"):
+        parts.append(f"followers={info['followers']}")
+    if info.get("following"):
+        parts.append(f"following={info['following']}")
+    if info.get("location"):
+        parts.append("place=" + _clip(info["location"], 40))
+    if info.get("bio"):
+        parts.append("bio=" + _clip(info["bio"], 70))
+    if info.get("links"):
+        parts.append("link=" + str(info["links"][0])[:80])
+    if info.get("emails"):
+        parts.append("email=" + ", ".join(info["emails"][:2]))
+    extra = {
+        "username": uname,
+        "usernames": [uname],
+        "login": uname,
+        "name": info.get("name") or uname,
+        "display_name": info.get("name") or "",
+        "bio": info.get("bio") or "",
+        "location": info.get("location") or "",
+        "followers": info.get("followers") or "",
+        "following": info.get("following") or "",
+        "joined": info.get("joined") or "",
+        "verified": bool(info.get("verified")),
+        "protected": bool(info.get("protected")),
+        "links": info.get("links") or [],
+        "emails": info.get("emails") or [],
+        "avatar": info.get("avatar") or "",
+        "id": info.get("id") or "",
+        "platform": "twitter",
+        "profile_url": url,
+    }
+    hit = Hit("twitter", "profile:social", info.get("name") or uname,
+              detail="  ".join(parts) or "x profile", url=url,
+              confidence=confidence, extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+def facebook_username(value: Any) -> str:
+    """A username or numeric profile id from a Facebook URL or handle."""
+    text = str(value or "").strip()
+    low = text.lower()
+    if "facebook.com" in low or "fb.com" in low:
+        raw = text if "://" in text else "https://" + text
+        parsed = urlparse(raw)
+        host = _platform_base_host(parsed.hostname or "")
+        if host != "facebook.com":
+            return ""
+        parts = [part for part in parsed.path.split("/") if part]
+        first = parts[0].lower() if parts else ""
+        if first == "profile.php":
+            found = re.search(r"(?:^|&)id=(\d{5,})", parsed.query)
+            return found.group(1) if found else ""
+        if first == "people" and len(parts) >= 3 and parts[2].isdigit():
+            return parts[2]
+        if not parts or first in FACEBOOK_RESERVED:
+            return ""
+        text = parts[0]
+    text = text.strip().strip("/").lstrip("@")
+    if not FACEBOOK_HANDLE_RE.fullmatch(text):
+        return ""
+    if text.lower() in FACEBOOK_RESERVED or text.startswith(".") \
+            or text.endswith(".") or ".." in text:
+        return ""
+    return text
+
+
+def parse_facebook_page(body: str, username: str = "") -> dict:
+    """Facebook public page meta: name, intro, followers and links."""
+    signals = parse_signals(body)
+    title = (signals.meta.get("og:title") or signals.title or "").strip()
+    desc = (signals.meta.get("og:description")
+            or signals.meta.get("description") or "").strip()
+    canonical = (signals.meta.get("og:url")
+                 or signals.meta.get("canonical") or "").strip()
+    profile_id = ""
+    for key in ("al:android:url", "al:ios:url", "al:iphone:url"):
+        value = signals.meta.get(key, "")
+        found = re.search(r"fb://(?:profile|page)/(\d+)", value)
+        if found:
+            profile_id = found.group(1)
+            break
+    if not profile_id:
+        found = re.search(
+            r'"(?:userID|profile_id|pageID|entity_id)"\s*:\s*"?(\d{5,})',
+            body or "")
+        if found:
+            profile_id = found.group(1)
+    if not profile_id and canonical:
+        found = re.search(r"[?&]id=(\d{5,})", canonical)
+        if found:
+            profile_id = found.group(1)
+    name = re.sub(r"\s*[|\-\u2013]\s*Facebook\s*$", "", title,
+                  flags=re.I).strip()
+    low_name = name.lower()
+    if not name or low_name in ("facebook", "log in", "login", "sign up",
+                                "redirecting...") \
+            or "log in" in low_name or "log into" in low_name \
+            or "sign up" in low_name or "content not found" in low_name \
+            or "page not found" in low_name or "isn't available" in low_name \
+            or "not available" in low_name:
+        return {}
+    handle = ""
+    if canonical and "facebook.com" in canonical.lower():
+        parsed = urlparse(canonical if "://" in canonical
+                          else "https://" + canonical)
+        parts = [part for part in parsed.path.split("/") if part]
+        first = parts[0].lower() if parts else ""
+        if parts and first not in ("profile.php", "people", "pages",
+                                   "groups", "login.php"):
+            handle = parts[0]
+        if first == "people" and len(parts) >= 3 and parts[2].isdigit():
+            profile_id = profile_id or parts[2]
+        if not profile_id:
+            found = re.search(r"(?:^|&)id=(\d{5,})", parsed.query)
+            if found:
+                profile_id = found.group(1)
+    wanted = str(username or "").strip().lstrip("@")
+    if wanted:
+        want = wanted.lower()
+        matched = bool(handle and handle.lower() == want)
+        if profile_id and profile_id.lower() == want:
+            matched = True
+        if not matched and not canonical:
+            if re.search(r'"username"\s*:\s*"' + re.escape(wanted) + r'"',
+                         body or "", re.I) \
+                    or ("facebook.com/" + want) in (body or "").lower():
+                matched = True
+        if not matched:
+            return {}
+    bio = desc
+    low_desc = bio.lower()
+    generic = ("join facebook", "log in", "log into", "sign up",
+               "see posts, photos and more", "create an account",
+               "facebook helps you", "connect with")
+    if not bio or any(bit in low_desc for bit in generic):
+        bio = ""
+    bio = bio[:300]
+    location = ""
+    found = re.search(r"(?:Lives in|From)\s+([^.|\u00b7\n]+)", desc, re.I)
+    if found:
+        location = found.group(1).strip()[:80]
+    followers = ""
+    found = re.search(r"([\d.,]+[KMB]?)\s+followers", desc, re.I)
+    if found:
+        followers = found.group(1)
+    links = _social_links(_json_string_field(body, "website"),
+                          skip_hosts=("facebook.com", "fb.com", "fbcdn.net",
+                                      "facebook.net"))
+    emails = _social_emails(bio, desc if not generic else "")
+    if not any((name, bio, followers, links, emails, profile_id)):
+        return {}
+    return {
+        "username": handle or wanted or profile_id,
+        "name": name,
+        "bio": bio,
+        "location": location,
+        "followers": followers,
+        "links": links[:6],
+        "emails": emails,
+        "avatar": signals.meta.get("og:image", ""),
+        "id": profile_id,
+    }
+
+
+def _facebook_profile_url(handle: str) -> str:
+    if str(handle).isdigit():
+        return f"https://www.facebook.com/profile.php?id={handle}"
+    return f"https://www.facebook.com/{quote(str(handle), safe='')}"
+
+
+async def facebook_lookup(session, username, stream, limiter=None):
+    """Read a public Facebook page from the site or the mobile mirror."""
+    handle = facebook_username(username)
+    if not handle:
+        return []
+    encoded = quote(handle, safe="")
+    urls = [
+        _facebook_profile_url(handle),
+        (f"https://m.facebook.com/profile.php?id={encoded}" if handle.isdigit()
+         else f"https://m.facebook.com/{encoded}"),
+    ]
+    info: dict = {}
+    confidence = 0
+    for index, url in enumerate(urls):
+        page = await fetch_page(session, "GET", url, headers=FACEBOOK_HEADERS,
+                                limiter=limiter, timeout=15)
+        if page.error or page.status != 200:
+            continue
+        final = page.final_url or url
+        parsed = urlparse(final)
+        host = _platform_base_host(parsed.hostname or "")
+        path_low = (parsed.path or "").lower()
+        if host != "facebook.com" or any(part in path_low for part in
+                                         ("login", "checkpoint", "recover")):
+            continue
+        if bot_wall(page.body or "", getattr(page, "content_type", "")):
+            continue
+        info = parse_facebook_page(page.body or "", handle)
+        if info:
+            confidence = 88 if index == 0 else 84
+            break
+    if not info:
+        return []
+    uname = info.get("username") or handle
+    url = _facebook_profile_url(uname)
+    parts: List[str] = []
+    if info.get("followers"):
+        parts.append(f"followers={info['followers']}")
+    if info.get("location"):
+        parts.append("place=" + _clip(info["location"], 40))
+    if info.get("bio"):
+        parts.append("bio=" + _clip(info["bio"], 70))
+    if info.get("links"):
+        parts.append("link=" + str(info["links"][0])[:80])
+    if info.get("emails"):
+        parts.append("email=" + ", ".join(info["emails"][:2]))
+    extra = {
+        "username": uname,
+        "usernames": ([uname] if USERNAME_RE.fullmatch(uname) else []),
+        "name": info.get("name") or uname,
+        "display_name": info.get("name") or "",
+        "bio": info.get("bio") or "",
+        "location": info.get("location") or "",
+        "followers": info.get("followers") or "",
+        "links": info.get("links") or [],
+        "emails": info.get("emails") or [],
+        "avatar": info.get("avatar") or "",
+        "id": info.get("id") or "",
+        "platform": "facebook",
+        "profile_url": url,
+    }
+    hit = Hit("facebook", "profile:social", info.get("name") or uname,
+              detail="  ".join(parts) or "facebook profile", url=url,
+              confidence=confidence, extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+async def discord_lookup(session, value, stream, limiter=None):
+    """Read a Discord profile (and its visible links) from a user id or URL."""
+    text = str(value or "").strip()
+    did = ""
+    low = text.lower()
+    if text.startswith(("http://", "https://")) or "discord.com/" in low \
+            or "discordapp.com/" in low:
+        did = _discord_from_url(text if "://" in text else "https://" + text)
+    elif SNOWFLAKE_RE.fullmatch(text):
+        did = text
+    if not did:
+        return []
+    hits: List[Hit] = []
+    if discord_token():
+        try:
+            hits.extend(await discord_profile_full(session, did, stream,
+                                                   scope=""))
+        except Exception as exc:
+            debug_log("discord lookup profile", exc)
+        hits = [hit for hit in hits
+                if isinstance(hit, Hit) and hit.source != "snowflake"]
+    if not any(hit.source in ("discord-profile", "discord-lookup")
+               for hit in hits):
+        _user, public_hits = await discord_public_lookup(
+            session, did, stream, scope="")
+        hits.extend(public_hits)
+    if not any(hit.source == "discord-connection" for hit in hits):
+        try:
+            connections, link_hits = await discord_public_connections(
+                session, did, stream)
+        except Exception as exc:
+            debug_log("discord lookup connections", exc)
+            connections, link_hits = [], []
+        hits.extend(link_hits)
+        for conn in connections if isinstance(connections, list) else []:
+            if not isinstance(conn, dict):
+                continue
+            try:
+                found = await _lookup_connection(
+                    session, conn.get("type"), conn.get("name"),
+                    conn.get("id"), stream)
+            except Exception as exc:
+                debug_log("discord connection", exc)
+                continue
+            hits.extend(_tag_connection_results(
+                found, conn.get("type"), conn.get("name"),
+                _as_bool(conn.get("verified"))))
+    out: List[Hit] = []
+    seen = set()
+    for hit in hits:
+        if not isinstance(hit, Hit):
+            continue
+        key = (hit.source, hit.title)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(hit)
+    return out
+
+
 async def _lookup_connection(session, ctype, name, cid, stream):
     hits = []
     tl = (ctype or "").lower()
@@ -5404,14 +6239,53 @@ async def _lookup_connection(session, ctype, name, cid, stream):
             target = name
         hits.extend(await youtube_about(session, target, stream))
     elif tl in ("twitter", "x"):
-        handle = str(name or "").strip().lstrip("@")
-        if not handle or not USERNAME_RE.fullmatch(handle):
+        handle = twitter_username(name)
+        if not handle:
             return hits
-        h = Hit("discord-link", "social", f"twitter: @{handle}",
-                detail="linked via discord",
-                url=f"https://twitter.com/{handle}", confidence=85)
-        await stream.emit(h)
-        hits.append(h)
+        try:
+            hits.extend(await twitter_lookup(session, handle, stream))
+        except Exception as exc:
+            debug_log("discord twitter lookup", exc)
+        if not hits:
+            h = Hit("discord-link", "social", f"twitter: @{handle}",
+                    detail="linked via discord",
+                    url=f"https://twitter.com/{handle}", confidence=85)
+            await stream.emit(h)
+            hits.append(h)
+    elif tl == "instagram":
+        handle = instagram_username(name)
+        if not handle:
+            return hits
+        try:
+            hits.extend(await instagram_lookup(session, handle, stream))
+        except Exception as exc:
+            debug_log("discord instagram lookup", exc)
+        if not hits:
+            link = connection_url(ctype, name, cid)
+            h = Hit("discord-link", "social", f"{ctype}: {name}",
+                    detail=f"linked via discord  id={cid}", url=link,
+                    confidence=80,
+                    extra={"type": ctype, "name": name,
+                           "links": [link] if link else []})
+            await stream.emit(h)
+            hits.append(h)
+    elif tl == "facebook":
+        handle = facebook_username(name) or facebook_username(cid)
+        if not handle:
+            return hits
+        try:
+            hits.extend(await facebook_lookup(session, handle, stream))
+        except Exception as exc:
+            debug_log("discord facebook lookup", exc)
+        if not hits:
+            link = connection_url(ctype, name, cid)
+            h = Hit("discord-link", "social", f"{ctype}: {name}",
+                    detail=f"linked via discord  id={cid}", url=link,
+                    confidence=80,
+                    extra={"type": ctype, "name": name,
+                           "links": [link] if link else []})
+            await stream.emit(h)
+            hits.append(h)
     elif tl == "twitch":
         handle = str(name or "").strip().lstrip("@")
         if not handle or not USERNAME_RE.fullmatch(handle):
@@ -5435,8 +6309,7 @@ async def _lookup_connection(session, ctype, name, cid, stream):
         await stream.emit(h)
         hits.append(h)
     elif tl in ("xbox", "playstation", "battlenet", "epicgames",
-                "facebook", "tiktok", "instagram", "crunchyroll",
-                "leagueoflegends"):
+                "tiktok", "crunchyroll", "leagueoflegends"):
         link = connection_url(ctype, name, cid)
         h = Hit("discord-link", "social", f"{ctype}: {name}",
                 detail=f"linked via discord  id={cid}", url=link,
@@ -5572,7 +6445,8 @@ def _tag_connection_results(hits, ctype, name, verified: bool) -> List[Hit]:
 
 
 async def discord_profile_full(session, user_id, stream,
-                               state: Optional[dict] = None):
+                               state: Optional[dict] = None,
+                               scope: str = "target"):
     token = discord_token()
     if not token:
         return []
@@ -5637,7 +6511,7 @@ async def discord_profile_full(session, user_id, stream,
               detail="  ".join(part for part in parts if part)
               or "discord profile",
               url=f"https://discord.com/users/{user_id}",
-              confidence=95, scope="target",
+              confidence=95, scope=scope,
               extra={"id": user_id, "username": uname,
                      "usernames": [uname] if USERNAME_RE.fullmatch(uname)
                      else [], "global_name": gname, "bio": bio,
@@ -5790,7 +6664,8 @@ def discord_risk_flags(user: dict, connections: List[dict],
     return flags
 
 
-async def discord_public_lookup(session, user_id, stream) -> Tuple[dict, List[Hit]]:
+async def discord_public_lookup(session, user_id, stream,
+                                scope: str = "target") -> Tuple[dict, List[Hit]]:
     """Token-free public user lookup. japi.rest mirrors the public user."""
     url = f"https://japi.rest/discord/v1/user/{user_id}"
     data = await _json_page(session, url)
@@ -5812,7 +6687,7 @@ async def discord_public_lookup(session, user_id, stream) -> Tuple[dict, List[Hi
     ) if part) or "public discord user"
     hit = Hit("discord-lookup", "discord", user.get("username", user_id),
               detail=detail, url=f"https://discord.com/users/{user_id}",
-              confidence=90, scope="target",
+              confidence=90, scope=scope,
               extra={"id": user_id, "username": user.get("username"),
                      "usernames": ([str(user.get("username"))]
                                    if USERNAME_RE.fullmatch(
@@ -9969,6 +10844,14 @@ _TRACE_HOST_ALIASES = {
     "old.reddit.com": "reddit.com",
     "api.github.com": "github.com",
     "raw.githubusercontent.com": "github.com",
+    "mobile.twitter.com": "twitter.com",
+    "mobile.x.com": "x.com",
+    "m.facebook.com": "facebook.com",
+    "mbasic.facebook.com": "facebook.com",
+    "fb.com": "facebook.com",
+    "m.instagram.com": "instagram.com",
+    "instagr.am": "instagram.com",
+    "discordapp.com": "discord.com",
 }
 
 
@@ -10072,13 +10955,19 @@ def _handle_from_url(url: str) -> str:
         if first in ("user", "u") and len(parts) > 1:
             handle = parts[1]
     elif host == "facebook.com":
-        if first in ("pages", "groups", "share", "sharer", "watch",
-                     "events", "marketplace", "gaming", "reel", "reels",
-                     "story", "stories", "profile.php", "login", "help",
-                     "privacy", "terms", "policies", "settings",
-                     "messages", "notifications"):
+        if first == "profile.php":
+            found = re.search(r"(?:^|&)id=(\d{5,})", parsed.query)
+            handle = found.group(1) if found else ""
+        elif first == "people" and len(parts) >= 3 and parts[2].isdigit():
+            handle = parts[2]
+        elif first in ("pages", "groups", "share", "sharer", "watch",
+                       "events", "marketplace", "gaming", "reel", "reels",
+                       "story", "stories", "people", "profile.php",
+                       "login", "help", "privacy", "terms", "policies",
+                       "settings", "messages", "notifications"):
             return ""
-        handle = parts[0]
+        else:
+            handle = parts[0]
     elif host == "bsky.app":
         if first == "profile" and len(parts) > 1:
             handle = parts[1]
@@ -11639,6 +12528,20 @@ async def hub_social_lookup(session, hits, stream, limiter=None,
                 produced = await kick_profile(session, value, stream, limiter)
             elif platform == "bluesky" and "." not in value:
                 produced = await bluesky(session, value, stream, limiter)
+            elif platform == "instagram":
+                produced = await instagram_lookup(session, value, stream,
+                                                  limiter)
+            elif platform == "twitter":
+                produced = await twitter_lookup(session, value, stream,
+                                                limiter)
+            elif platform == "facebook":
+                produced = await facebook_lookup(session, value, stream,
+                                                 limiter)
+            elif platform == "discord":
+                produced = await discord_lookup(session, value, stream,
+                                                limiter)
+            elif platform == "spotify" and "/user/" in url.lower():
+                produced = await spotify_lookup(session, value, stream)
         except Exception as exc:
             debug_log(f"hub social {platform}", exc)
             produced = []
@@ -11653,13 +12556,18 @@ async def hub_social_lookup(session, hits, stream, limiter=None,
                  else f"{platform} link on {parent.source}")
         if produced:
             for item in produced:
+                item.extra = dict(item.extra or {})
                 if not item.via:
                     item.via = label
-                if item.scope != "target":
-                    item.scope = scope
-                if not trusted:
-                    item.extra = dict(item.extra or {})
-                    item.extra["weak_link"] = True
+                own_weak = bool(item.extra.get("weak_link")
+                                or item.extra.get("weak_chain")
+                                or item.scope == "handle")
+                if not trusted or own_weak:
+                    item.scope = "handle"
+                    if not trusted:
+                        item.extra["weak_link"] = True
+                else:
+                    item.scope = "linked"
                 out.append(item)
             continue
         link_hit = Hit("hub-link", "social", f"{platform}: {value}",
@@ -13089,6 +13997,7 @@ IDENTITY_WEIGHTS = {
     "steam": 3, "steam-pivot": 3, "codeberg": 2,
     "gitlab": 2, "dockerhub": 2, "chesscom": 2, "spotify": 2,
     "spotify-pivot": 2, "tiktok": 2, "mastodon": 2, "youtube": 2,
+    "instagram": 2, "twitter": 2, "facebook": 2,
     "gravatar": 3, "emailrep": 3, "telegram": 2, "bluesky": 1,
     "hackernews": 1, "stackoverflow": 1, "roblox": 1, "roblox-pivot": 1,
     "lichess": 1, "reddit": 1, "pypi": 1, "npm": 1, "discord": 2,
@@ -13109,6 +14018,7 @@ IDENTITY_PRIORITY = {
     "keybase": 4, "gitlab": 4, "codeberg": 4, "github-social": 3,
     "emailrep": 3, "mastodon": 3, "dockerhub": 3, "chesscom": 3,
     "spotify": 2, "spotify-pivot": 2, "tiktok": 2, "youtube": 2,
+    "instagram": 2, "twitter": 2, "facebook": 2,
     "discord": 2, "steam": 1, "steam-pivot": 1, "roblox": 1,
     "roblox-pivot": 1, "telegram": 2, "telegram-search": 3,
     "reddit": 1, "hackernews": 1,
@@ -13422,6 +14332,9 @@ async def identity_pass(session, username, stream, limiter=None):
         huggingface_full(session, username, stream, limiter),
         crates_full(session, username, stream, limiter),
         twitch_full(session, username, stream, limiter),
+        instagram_lookup(session, username, stream, limiter),
+        twitter_lookup(session, username, stream, limiter),
+        facebook_lookup(session, username, stream, limiter),
         duolingo_full(session, username, stream, limiter),
         threads_full(session, username, stream, limiter),
         soundcloud_full(session, username, stream, limiter),

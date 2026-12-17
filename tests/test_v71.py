@@ -208,6 +208,10 @@ class HubSocialLookupTests(unittest.IsolatedAsyncioTestCase):
             calls.append(("github", username))
             return [Tdox.Hit("github", "enriched", username, confidence=95)]
 
+        async def fake_instagram(session, username, stream, limiter=None):
+            calls.append(("instagram", username))
+            return []
+
         parent = Tdox.Hit("guns.lol", "profile:social", "Alice",
                           url="https://guns.lol/alice", confidence=86,
                           extra={"links": [
@@ -216,12 +220,15 @@ class HubSocialLookupTests(unittest.IsolatedAsyncioTestCase):
                               "https://github.com/alice_gh",
                               "https://t.me/alice_tg"]})
         stream = FakeStream()
-        with mock.patch.object(Tdox, "telegram_full",
+        with mock.patch.object(Tdox, "instagram_lookup",
+                               new=fake_instagram), \
+                mock.patch.object(Tdox, "telegram_full",
                                new=fake_telegram), \
                 mock.patch.object(Tdox, "github_full", new=fake_github):
             hits = await Tdox.hub_social_lookup(
                 None, [parent], stream, limit=6)
-        self.assertEqual(calls, [("telegram", "alice_tg"),
+        self.assertEqual(calls, [("instagram", "alice_ig"),
+                                 ("telegram", "alice_tg"),
                                  ("github", "alice_gh")])
         self.assertEqual([hit.source for hit in hits],
                          ["hub-link", "telegram", "github"])
@@ -244,13 +251,17 @@ class HubSocialLookupTests(unittest.IsolatedAsyncioTestCase):
             return [Tdox.Hit("telegram", "profile:chat", "Alice TG",
                              confidence=92, extra={"username": username})]
 
+        async def fake_twitter(session, username, stream, limiter=None):
+            return []
+
         parent = Tdox.Hit("discord-connection", "connection", "unknown: x",
                           confidence=95, scope="linked",
                           extra={"links": [
                               "https://x.com/alice_x",
                               "https://t.me/alice_tg"]})
         stream = FakeStream()
-        with mock.patch.object(Tdox, "telegram_full", new=fake_telegram):
+        with mock.patch.object(Tdox, "telegram_full", new=fake_telegram), \
+                mock.patch.object(Tdox, "twitter_lookup", new=fake_twitter):
             hits = await Tdox.hub_social_lookup(None, [parent], stream)
         self.assertEqual([hit.source for hit in hits],
                          ["hub-link", "telegram"])
@@ -262,11 +273,16 @@ class HubSocialLookupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("twitter link on discord-connection", hits[0].via)
 
     async def test_weak_link_flag_overrides_linked_parent(self):
+        async def fake_instagram(session, username, stream, limiter=None):
+            return []
+
         parent = Tdox.Hit("discord-connection", "connection", "steam: x",
                           confidence=95, scope="linked",
                           extra={"weak_link": True, "links": [
                               "https://instagram.com/alice_ig"]})
-        hits = await Tdox.hub_social_lookup(None, [parent], FakeStream())
+        with mock.patch.object(Tdox, "instagram_lookup",
+                               new=fake_instagram):
+            hits = await Tdox.hub_social_lookup(None, [parent], FakeStream())
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0].scope, "handle")
         self.assertEqual(hits[0].confidence, 70)
@@ -324,8 +340,13 @@ class HubSocialLookupTests(unittest.IsolatedAsyncioTestCase):
             await stream.emit(hit)
             return [hit]
 
+        async def fake_instagram(session, username, stream, limiter=None):
+            return []
+
         stream = FakeStream()
         with mock.patch.object(Tdox, "fetch_page", side_effect=fake_fetch), \
+                mock.patch.object(Tdox, "instagram_lookup",
+                                  new=fake_instagram), \
                 mock.patch.object(Tdox, "telegram_full",
                                   new=fake_telegram):
             hits = await Tdox.bio_link_lookup(
