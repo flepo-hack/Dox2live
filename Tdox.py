@@ -1015,6 +1015,7 @@ GRID_TIMEOUT = aiohttp.ClientTimeout(total=12)
 NORMAL = aiohttp.ClientTimeout(total=20)
 SLOW = aiohttp.ClientTimeout(total=40)
 MAIGRET_TIMEOUT = aiohttp.ClientTimeout(total=180)
+REGISTRY_MAX_BYTES = 32 * 1024 * 1024
 
 MAX_BODY = 512 * 1024
 YOUTUBE_BODY_CAP = 2 * 1024 * 1024
@@ -1572,16 +1573,18 @@ JSON_ECHO_SITES = {
 
 # Pages that answer 200 for every path still fail these checks.
 BOT_WALL_STRONG = (
-    "just a moment", "cf-chl", "_cf_chl_opt", "challenges.cloudflare.com",
+    "just a moment", "cf-chl", "_cf_chl_opt", "cf-browser-verification",
     "client challenge", "enable javascript and cookies to continue",
     "attention required! | cloudflare",
-    "checking if the site connection is secure", "ddos-guard", "px-captcha",
-    "perimeterx", "datadome", "incapsula incident",
-    "request unsuccessful. incapsula",
+    "checking if the site connection is secure",
+    "checking your browser", "ddos-guard", "px-captcha",
+    "incapsula incident", "request unsuccessful. incapsula",
+    "making sure you're not a bot",
 )
 BOT_WALL_WEAK = (
     "verify you are human", "bot verification", "captcha", "access denied",
     "request blocked", "unusual traffic", "too many requests",
+    "human verification",
 )
 
 # Phrases only trusted in the page identity fields. Body-wide matching
@@ -1600,6 +1603,13 @@ SOFT_404_TITLE = (
 SOFT_404_WEAK = (
     "not available", "unavailable", "no longer available", "nothing here",
     "no longer exists", "doesn't have an account", "does not have an account",
+)
+# Specific phrases that mean the handle is free or has no profile. Checked
+# against visible text even on long pages with navigation menus.
+SOFT_404_VISIBLE = (
+    "this page is up for grabs", "this handle is yours for the taking",
+    "this user has not registered", "does not have a profile to view",
+    "does not have a profile", "sorry, such user does not exist",
 )
 
 LOGIN_MARKERS = (
@@ -2148,8 +2158,19 @@ def iter_dicts(value: Any, depth: int = 0):
                              for child in item[:200])
 
 
+_HIDDEN_TAGS_RE = re.compile(
+    r"<(script|style|noscript|template)\b[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
 def bot_wall(body: str, content_type: str = "") -> str:
-    """Return the bot-wall marker when a page is a challenge, not a profile."""
+    """Return the bot-wall marker when a page is a challenge, not a profile.
+
+    Weak markers such as "captcha" are checked against visible text only.
+    Normal profile pages often load reCAPTCHA scripts, and those must not
+    turn a real profile into a bot wall.
+    """
     if not body:
         return ""
     low = body[:20000].lower()
@@ -2157,8 +2178,10 @@ def bot_wall(body: str, content_type: str = "") -> str:
         if marker in low:
             return marker
     if len(body) < 20000:
+        visible = _HIDDEN_TAGS_RE.sub(" ", body)
+        visible = html.unescape(_HTML_TAG_RE.sub(" ", visible)).lower()
         for marker in BOT_WALL_WEAK:
-            if marker in low:
+            if marker in visible:
                 return marker
     return ""
 
@@ -2267,6 +2290,8 @@ def verify_profile_signals(body: str, username: str, target_url: str,
     identity_low = identity.lower()
 
     if _contains_any(identity_low, SOFT_404_TITLE):
+        return False, "soft-404", 0, signals
+    if _contains_any(signals.visible, SOFT_404_VISIBLE):
         return False, "soft-404", 0, signals
 
     target = urlparse(target_url)
@@ -2858,17 +2883,21 @@ BLOCKED_REASONS = {"http-401", "http-403", "http-429", "blocked",
 def order_sites(sites: List[dict], stats: Dict[str, dict]) -> List[dict]:
     def score(item):
         index, site = item
+        # The curated WhatsMyName list carries the high-value social checks
+        # (Discord, Snapchat and others). Run it first so real hits appear
+        # early while the long maigret tail continues in the background.
+        group = 0 if site.get("registry") == "wmn" else 1
         stat = stats.get(site.get("name", ""))
         if not stat:
-            return (0.0, index)
+            return (group, 0.0, index)
         checked = max(1, int(stat.get("checked", 0)))
         hits = int(stat.get("hits", 0))
         if checked < 3:
-            return (0.0, index)
+            return (group, 0.0, index)
         rate = hits / checked
         if stat.get("last_reason") in BLOCKED_REASONS:
             rate -= 0.25
-        return (-rate, index)
+        return (group, -rate, index)
     return [site for _, site in sorted(enumerate(sites), key=score)]
 
 
@@ -3219,26 +3248,26 @@ class Stream:
         self._stop_event().set()
 
 async def fetch_maigret_data(session, stream):
-    if MAIGRET_CACHE.exists() and not CFG.refresh:
-        age = time.time() - MAIGRET_CACHE.stat().st_mtime
-        if age < MAIGRET_CACHE_TTL:
-            try:
-                data = json.loads(MAIGRET_CACHE.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and "sites" in data:
-                    if stream is not None:
-                        stream.note("✓ maigret cache hit", "32")
-                    return data
-            except (OSError, ValueError, TypeError) as exc:
-                debug_log("maigret cache", exc)
+    cached = None
+    cache_age = None
+    if MAIGRET_CACHE.exists():
+        try:
+            cache_age = time.time() - MAIGRET_CACHE.stat().st_mtime
+            data = json.loads(MAIGRET_CACHE.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and "sites" in data:
+                cached = data
+        except (OSError, ValueError, TypeError) as exc:
+            debug_log("maigret cache", exc)
+
+    if cached is not None and not CFG.refresh and cache_age is not None \
+            and cache_age < MAIGRET_CACHE_TTL:
+        if stream is not None:
+            stream.note("✓ maigret cache hit", "32")
+        return cached
 
     if CFG.offline:
-        if MAIGRET_CACHE.exists():
-            try:
-                data = json.loads(MAIGRET_CACHE.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and "sites" in data:
-                    return data
-            except (OSError, ValueError, TypeError):
-                pass
+        if cached is not None:
+            return cached
         if CFG.verbose:
             sys.stderr.write("  registry: offline, no cached copy\n")
         return None
@@ -3249,7 +3278,9 @@ async def fetch_maigret_data(session, stream):
                                    timeout=MAIGRET_TIMEOUT) as r:
                 if r.status != 200:
                     continue
-                raw = await _read_capped(r.content, 8 * 1024 * 1024)
+                raw = await _read_capped(r.content, REGISTRY_MAX_BYTES)
+                if not raw:
+                    continue
                 text = raw.decode("utf-8", errors="ignore")
 
                 if "api.github.com" in url:
@@ -3274,6 +3305,12 @@ async def fetch_maigret_data(session, stream):
                 sys.stderr.write(f"  registry fetch failed: "
                                  f"{type(exc).__name__}: {exc}\n")
             continue
+    # GitHub can be rate-limited or unreachable. A stale local registry is
+    # still far better than silently scanning only the small bundle.
+    if cached is not None:
+        if CFG.verbose:
+            sys.stderr.write("  registry: using stale maigret cache\n")
+        return cached
     return None
 
 
@@ -3924,11 +3961,13 @@ def wmn_verdict(page: Page, site: dict,
     m_code = _int_or(site.get("m_code"))
     e_string = str(site.get("e_string") or "")
     m_string = str(site.get("m_string") or "")
-    if bot_wall(body):
-        return False, "bot-wall", 0
+    # A 404 page that embeds a captcha or analytics script is still a miss.
+    # Check the absent contract before treating the page as a challenge.
     if m_code and page.status == m_code:
         if not m_string or m_string in body:
             return False, "wmn-absent", 0
+    if bot_wall(body):
+        return False, "bot-wall", 0
     if e_code and page.status == e_code:
         if not e_string:
             return False, "wmn-no-marker", 0
@@ -3986,6 +4025,21 @@ def _page_verdict(page: Page, site: dict, probe_user: str,
                 return False, "absence-match", 0
             if presence and not any(p.lower() in body_low for p in presence):
                 return False, "no-presence", 0
+            signals = parse_signals(page.body)
+            identity = " ".join(part for part in (
+                signals.title, signals.h1,
+                signals.meta.get("og:title", ""),
+                signals.meta.get("twitter:title", ""),
+            ) if part).lower()
+            if _contains_any(identity, SOFT_404_TITLE + NEG_TITLE) \
+                    or _contains_any(signals.visible, SOFT_404_VISIBLE):
+                return False, "soft-404", 0
+            if not presence and not (
+                    _name_in(probe_user, identity)
+                    or _name_in(probe_user,
+                                signals.meta.get("canonical", ""))
+                    or _name_in(probe_user, signals.visible[:4000])):
+                return False, "no-identity-signal", 0
             return True, "message", 72
     return verify_profile(page.body, probe_user, target_url,
                           page.final_url, site["name"], page.content_type)
@@ -4147,11 +4201,27 @@ async def check_site(session, site: dict, username: str, sem,
             if presence and not any(p.lower() in body_low for p in presence):
                 await stream.site_done(name, "no-presence")
                 return None
+            signals = parse_signals(page.body)
+            identity = " ".join(part for part in (
+                signals.title, signals.h1,
+                signals.meta.get("og:title", ""),
+                signals.meta.get("twitter:title", ""),
+            ) if part).lower()
+            if _contains_any(identity, SOFT_404_TITLE + NEG_TITLE) \
+                    or _contains_any(signals.visible, SOFT_404_VISIBLE):
+                await stream.site_done(name, "soft-404")
+                return None
+            if not presence and not (
+                    _name_in(username, identity)
+                    or _name_in(username, signals.meta.get("canonical", ""))
+                    or _name_in(username, signals.visible[:4000])):
+                await stream.site_done(name, "no-identity-signal")
+                return None
             if CFG.strict and await site_catch_all(
                     session, site, username, limiter, sem):
                 await stream.site_done(name, "catch-all")
                 return None
-            bio = bio_from_signals(parse_signals(page.body))
+            bio = bio_from_signals(signals)
             await stream.site_done(name, "ok")
             hit = Hit(name, f"profile:{site.get('category', 'other')}",
                       username, detail=bio or "presence match",
@@ -8652,34 +8722,228 @@ async def soundcloud_full(session, username, stream, limiter=None):
     return [hit]
 
 
-def parse_snapchat(body: str) -> dict:
-    """Snapchat public page: the display name the owner set."""
+SNAPCHAT_HANDLE_RE = re.compile(r"^[A-Za-z0-9._-]{1,50}$")
+
+
+def _snapchat_handle_from_url(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw if "://" in raw else "https://" + raw)
+    if _platform_base_host(parsed.hostname or "") != "snapchat.com":
+        return ""
+    parts = [part for part in parsed.path.split("/") if part]
+    if not parts:
+        return ""
+    handle = parts[0].lstrip("@")
+    if handle.lower() == "add" and len(parts) > 1:
+        handle = parts[1].lstrip("@")
+    if handle.lower() in ("add", "spotlight", "discover", "stories"):
+        return ""
+    return handle if SNAPCHAT_HANDLE_RE.fullmatch(handle) else ""
+
+
+def parse_snapchat(body: str, username: str = "") -> dict:
+    """Snapchat public page or Jina HTML: display name and public fields."""
+    body = body or ""
     signals = parse_signals(body)
-    title = (signals.meta.get("og:title") or signals.title).strip()
-    match = re.match(r"^(.+?)\s+on Snapchat$", title, re.I)
-    if not match:
-        return {}
-    name = match.group(1).strip()
+    meta_title = (signals.meta.get("og:title") or "").strip()
+    title = meta_title or signals.title.strip()
+    name = handle = ""
+    match = re.match(r"^(.+?)\s+on Snapchat!?$", title, re.I)
+    if match:
+        name = match.group(1).strip()
+    else:
+        page_title = signals.title.strip()
+        match = re.search(r"\(@([A-Za-z0-9._-]+)\)", page_title)
+        if match and "snapchat" in page_title.lower():
+            handle = match.group(1).strip()
+            name = re.split(r"\s*\(@", page_title, maxsplit=1)[0].strip()
     if not name or name.lower() in ("snapchat", "someone"):
         return {}
-    return {"name": name,
-            "bio": (signals.meta.get("og:description") or "")[:240]}
+    if not handle:
+        handle = (_snapchat_handle_from_url(signals.meta.get("og:url", ""))
+                  or _snapchat_handle_from_url(
+                      signals.meta.get("canonical", "")))
+    wanted = str(username or "").strip().lstrip("@")
+    if wanted:
+        if handle and handle.lower() != wanted.lower():
+            return {}
+        if not handle and wanted.lower() not in body.lower():
+            return {}
+    bio = ""
+    found = re.search(
+        r'data-testid="profile-bio"[^>]*>(.*?)</(?:p|div|span)>',
+        body, re.S)
+    if found:
+        bio = strip_tags(html.unescape(found.group(1))).strip()
+    desc = signals.meta.get("og:description") or ""
+    if not bio and desc and not re.match(
+            r"^.+ is on Snapchat!?$", desc.strip(), re.I):
+        bio = desc.strip()
+    if not bio:
+        full_desc = signals.meta.get("description") or ""
+        pieces = [piece.strip() for piece in full_desc.split("|")]
+        for piece in pieces[2:]:
+            if piece and not piece.lower().startswith(
+                    ("last updated", "see ")):
+                bio = piece
+                break
+    followers = ""
+    found = re.search(r'\\?"subscriberCount\\?"\s*:\s*(\d+)', body)
+    if found:
+        followers = _social_count(int(found.group(1)))
+    if not followers:
+        full_desc = signals.meta.get("description") or ""
+        found = re.search(
+            r"\|?\s*([\d.,]+[KMB]?)\s+Subscribers", full_desc, re.I)
+        if found:
+            followers = found.group(1)
+    links: List[str] = []
+    found = re.search(
+        r'\\?"websiteUrl\\?"\s*:\s*\\?"((?:[^"\\]|\\.)*)\\?"', body)
+    if found:
+        link = found.group(1).replace('\\"', '"').replace("\\/", "/")
+        links = _social_links(link, skip_hosts=("snapchat.com",))
+    emails = _social_emails(bio, desc)
+    return {"username": handle or wanted, "name": name,
+            "bio": bio[:300], "followers": followers,
+            "links": links[:6], "emails": emails,
+            "avatar": signals.meta.get("og:image", ""),
+            "verified": "Verified profile badge" in body}
+
+
+def parse_snapchat_truescrape(data: Any, username: str = "") -> dict:
+    """TrueScrape free-tool JSON for a public Snapchat profile."""
+    payload = _truescrape_social_payload(data, "snapchat")
+    if not payload:
+        return {}
+    handle = str(payload.get("handle") or payload.get("username")
+                 or "").strip().lstrip("@")
+    if not handle or not SNAPCHAT_HANDLE_RE.fullmatch(handle):
+        return {}
+    wanted = str(username or "").strip().lstrip("@")
+    if wanted and handle.lower() != wanted.lower():
+        return {}
+    display = str(payload.get("displayName") or payload.get("name")
+                  or "").strip()
+    bio = str(payload.get("bio") or "").strip()
+    raw_links = payload.get("externalLinks")
+    if not isinstance(raw_links, list):
+        raw_links = []
+    links = _social_links(raw_links, skip_hosts=("snapchat.com",))
+    emails = _social_emails(bio, payload.get("email"))
+    followers = _social_count(
+        payload.get("followerCount")
+        if payload.get("followerCount") is not None
+        else payload.get("followers"))
+    following = _social_count(payload.get("followingCount"))
+    posts = _social_count(payload.get("postCount"))
+    return {
+        "username": handle,
+        "name": display or handle,
+        "bio": bio[:300],
+        "followers": followers,
+        "following": following,
+        "posts": posts,
+        "links": links[:6],
+        "emails": emails,
+        "verified": bool(payload.get("verified")),
+        "private": bool(payload.get("isPrivate")
+                       or payload.get("private")),
+        "avatar": str(payload.get("avatarUrl")
+                      or payload.get("profilePictureUrl") or ""),
+        "id": str(payload.get("id") or ""),
+        "location": str(payload.get("location") or "").strip()[:80],
+        "created_at": str(payload.get("createdAt") or ""),
+    }
 
 
 async def snapchat_full(session, username, stream, limiter=None):
+    """Snapchat profile from the page, then TrueScrape, then Jina HTML."""
+    handle = str(username or "").strip().lstrip("@")
+    if not handle or not SNAPCHAT_HANDLE_RE.fullmatch(handle):
+        return []
+    info: dict = {}
+    resolver = ""
+    confidence = 86
     page = await fetch_page(
         session, "GET",
-        f"https://www.snapchat.com/add/{quote(username, safe='')}",
+        f"https://www.snapchat.com/add/{quote(handle, safe='')}",
         limiter=limiter, timeout=15)
-    if page.error or page.status != 200:
-        return []
-    info = parse_snapchat(page.body)
+    if not page.error and page.status == 200 and not bot_wall(
+            page.body or "", getattr(page, "content_type", "")):
+        info = parse_snapchat(page.body or "", handle)
+    if not info:
+        try:
+            payload = await _post_json(
+                session, TRUESCRAPE_TOOL_URL,
+                {"tool": "snapchat-profile-viewer",
+                 "endpoint": "snapchat.profile",
+                 "params": {"handle": handle}},
+                headers=dict(
+                    TRUESCRAPE_HEADERS,
+                    Referer="https://truescrape.com/tools/"
+                            "snapchat-profile-viewer"),
+                limiter=limiter, timeout=20)
+            info = parse_snapchat_truescrape(payload, handle)
+            if info:
+                resolver, confidence = "truescrape", 84
+        except Exception as exc:
+            debug_log("snapchat truescrape fallback", exc)
+    if not info:
+        try:
+            target = ("https://www.snapchat.com/add/"
+                      f"{quote(handle, safe='')}")
+            jina = await fetch_page(
+                session, "GET", JINA_READER_URL + target,
+                headers=dict(HEADERS, **{"X-Return-Format": "html"}),
+                limiter=limiter, timeout=25)
+            if not jina.error and jina.status == 200:
+                info = parse_snapchat(jina.body or "", handle)
+                if info:
+                    resolver, confidence = "jina", 80
+        except Exception as exc:
+            debug_log("snapchat jina fallback", exc)
     if not info:
         return []
-    hit = Hit("snapchat", "profile:social", info["name"],
-              detail="public display name",
-              url=f"https://www.snapchat.com/add/{username}", confidence=86,
-              extra={"name": info["name"], "bio": info["bio"]})
+    uname = info.get("username") or handle
+    url = f"https://www.snapchat.com/add/{quote(uname, safe='')}"
+    parts: List[str] = []
+    if info.get("followers"):
+        parts.append(f"followers={info['followers']}")
+    if info.get("bio"):
+        parts.append("bio=" + _clip(info["bio"], 70))
+    if info.get("links"):
+        parts.append("link=" + str(info["links"][0])[:80])
+    if info.get("emails"):
+        parts.append("email=" + ", ".join(info["emails"][:2]))
+    extra = {
+        "username": uname,
+        "usernames": ([uname] if USERNAME_RE.fullmatch(uname) else []),
+        "name": info.get("name") or uname,
+        "display_name": info.get("name") or "",
+        "bio": info.get("bio") or "",
+        "followers": info.get("followers") or "",
+        "following": info.get("following") or "",
+        "posts": info.get("posts") or "",
+        "links": info.get("links") or [],
+        "emails": info.get("emails") or [],
+        "avatar": info.get("avatar") or "",
+        "verified": bool(info.get("verified")),
+        "private": bool(info.get("private")),
+        "id": info.get("id") or "",
+        "location": info.get("location") or "",
+        "platform": "snapchat",
+        "profile_url": url,
+    }
+    if info.get("created_at"):
+        extra["created_at"] = info["created_at"]
+    if resolver:
+        extra["resolver"] = resolver
+    hit = Hit("snapchat", "profile:social", info.get("name") or uname,
+              detail="  ".join(parts) or "public display name",
+              url=url, confidence=confidence, extra=extra)
     await stream.emit(hit)
     return [hit]
 

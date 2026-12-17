@@ -1,7 +1,12 @@
 """Checks for v72: Instagram, X, Facebook, Discord and Spotify lookups."""
 
+import asyncio
 import inspect
+import json
+import os
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,9 +23,13 @@ UID = "123456789012345678"
 class FakeStream:
     def __init__(self):
         self.hits = []
+        self.site_results = {}
 
     async def emit(self, hit):
         self.hits.append(hit)
+
+    async def site_done(self, name, reason):
+        self.site_results[name] = reason
 
 
 class SocialTestBase(unittest.IsolatedAsyncioTestCase):
@@ -923,6 +932,166 @@ THREADS_TRUESCRAPE = {
 }
 
 
+SNAPCHAT_TRUESCRAPE = {
+    "success": True,
+    "data": {
+        "platform": "snapchat", "id": "djkhaled305",
+        "handle": "djkhaled305", "displayName": "DJ Khaled",
+        "bio": "FATHER | CEO | MOGUL  djkhaled@djkhaled.test",
+        "avatarUrl": "https://img.test/snap.jpg",
+        "url": "https://www.snapchat.com/@djkhaled305",
+        "verified": True, "followerCount": 11154800,
+        "followingCount": None, "postCount": 12, "isPrivate": False,
+        "externalLinks": ["https://djkhaled.test",
+                          "https://www.snapchat.com/@djkhaled305"],
+        "location": "Miami", "createdAt": "2019-05-16T15:46:50.483Z",
+    },
+}
+
+SNAPCHAT_JINA_HTML = (
+    '<html><head>'
+    '<title>DJ Khaled (@djkhaled305) | Snapchat Stories, Spotlight '
+    '&amp; Lenses</title>'
+    '<meta property="og:title" content="DJ Khaled on Snapchat">'
+    '<meta property="og:description" content="DJ Khaled is on Snapchat!">'
+    '<meta name="description" content="DJ Khaled is on Snapchat! (@djkhaled305) '
+    '| 11.2m Subscribers | FATHER | CEO | MOGUL | Last updated: 12/17/2026">'
+    '<meta property="og:url" content="https://www.snapchat.com/@djkhaled305">'
+    '<link rel="canonical" href="https://www.snapchat.com/@djkhaled305">'
+    '<meta property="og:image" content="https://img.test/snap.jpg">'
+    '</head><body>'
+    '<p data-testid="profile-bio">FATHER | CEO | MOGUL</p>'
+    '<span aria-label="Verified profile badge"></span>'
+    '<script>{"subscriberCount":11154800,'
+    '"websiteUrl":"https://djkhaled.test"}</script>'
+    '</body></html>'
+)
+
+
+class SnapchatTests(SocialTestBase):
+
+    def test_parse_direct_and_jina_pages_and_verify_handle(self):
+        direct = ('<meta property="og:title" content="Daniel Coble on Snapchat">'
+                  '<meta property="og:description" '
+                  'content="Daniel Coble is on Snapchat!">')
+        info = Tdox.parse_snapchat(direct)
+        self.assertEqual(info["name"], "Daniel Coble")
+        jina = Tdox.parse_snapchat(SNAPCHAT_JINA_HTML, "djkhaled305")
+        self.assertEqual(jina["username"], "djkhaled305")
+        self.assertEqual(jina["name"], "DJ Khaled")
+        self.assertEqual(jina["bio"], "FATHER | CEO | MOGUL")
+        self.assertEqual(jina["followers"], "11154800")
+        self.assertEqual(jina["links"], ["https://djkhaled.test"])
+        self.assertTrue(jina["verified"])
+        self.assertEqual(Tdox.parse_snapchat(SNAPCHAT_JINA_HTML,
+                                            "someoneelse"), {})
+        generic = ('<title>Snapchat</title>'
+                   '<meta property="og:title" content="Snapchat">')
+        self.assertEqual(Tdox.parse_snapchat(generic, "nobody"), {})
+
+    def test_parse_truescrape_profile_and_reject_other_handles(self):
+        info = Tdox.parse_snapchat_truescrape(SNAPCHAT_TRUESCRAPE,
+                                              "djkhaled305")
+        self.assertEqual(info["username"], "djkhaled305")
+        self.assertEqual(info["name"], "DJ Khaled")
+        self.assertEqual(info["followers"], "11154800")
+        self.assertEqual(info["posts"], "12")
+        self.assertEqual(info["links"], ["https://djkhaled.test"])
+        self.assertEqual(info["emails"], ["djkhaled@djkhaled.test"])
+        self.assertEqual(info["location"], "Miami")
+        self.assertTrue(info["verified"])
+        self.assertEqual(Tdox.parse_snapchat_truescrape(
+            SNAPCHAT_TRUESCRAPE, "someoneelse"), {})
+        wrong = {"success": True,
+                 "data": {"platform": "instagram", "handle": "djkhaled305"}}
+        self.assertEqual(Tdox.parse_snapchat_truescrape(wrong,
+                                                        "djkhaled305"), {})
+        self.assertEqual(Tdox.parse_snapchat_truescrape(
+            {"success": False, "error": "upstream_not_found"}), {})
+
+    async def test_snapchat_falls_back_to_truescrape_after_403(self):
+        calls = []
+
+        async def fake_fetch(session, method, url, **kwargs):
+            calls.append(url)
+            return Tdox.Page(403, "403 Forbidden", url, "text/html")
+
+        async def fake_post(session, url, body, **kwargs):
+            calls.append((url, body, kwargs))
+            return SNAPCHAT_TRUESCRAPE
+
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "fetch_page", side_effect=fake_fetch), \
+                mock.patch.object(Tdox, "_post_json", side_effect=fake_post):
+            hits = await Tdox.snapchat_full(
+                None, "djkhaled305", stream)
+        self.assertEqual([url for url in calls[:1]],
+                         ["https://www.snapchat.com/add/djkhaled305"])
+        url, body, kwargs = calls[1]
+        self.assertEqual(url, Tdox.TRUESCRAPE_TOOL_URL)
+        self.assertEqual(body, {
+            "tool": "snapchat-profile-viewer",
+            "endpoint": "snapchat.profile",
+            "params": {"handle": "djkhaled305"}})
+        self.assertIn("snapchat-profile-viewer", kwargs["headers"]["Referer"])
+        self.assertEqual(len(hits), 1)
+        hit = hits[0]
+        self.assertEqual(hit.source, "snapchat")
+        self.assertEqual(hit.title, "DJ Khaled")
+        self.assertEqual(hit.confidence, 84)
+        self.assertEqual(hit.extra["resolver"], "truescrape")
+        self.assertEqual(hit.extra["followers"], "11154800")
+        self.assertEqual(hit.extra["emails"], ["djkhaled@djkhaled.test"])
+        self.assertEqual(stream.hits, hits)
+
+    async def test_snapchat_jina_secondary_fallback(self):
+        fetched = []
+
+        async def fake_fetch(session, method, url, **kwargs):
+            fetched.append(url)
+            if url.startswith(Tdox.JINA_READER_URL):
+                return Tdox.Page(200, SNAPCHAT_JINA_HTML, url, "text/html")
+            return Tdox.Page(403, "403 Forbidden", url, "text/html")
+
+        async def fake_post(*args, **kwargs):
+            return {"success": False, "status": 429}
+
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "fetch_page", side_effect=fake_fetch), \
+                mock.patch.object(Tdox, "_post_json", side_effect=fake_post):
+            hits = await Tdox.snapchat_full(None, "djkhaled305", stream)
+        self.assertEqual(fetched, [
+            "https://www.snapchat.com/add/djkhaled305",
+            "https://r.jina.ai/https://www.snapchat.com/add/djkhaled305"])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].confidence, 80)
+        self.assertEqual(hits[0].extra["resolver"], "jina")
+        self.assertEqual(hits[0].extra["followers"], "11154800")
+        self.assertEqual(hits[0].extra["bio"], "FATHER | CEO | MOGUL")
+        self.assertEqual(stream.hits, hits)
+
+    async def test_snapchat_wrong_jina_handle_and_invalid_handle_skip(self):
+        wrong = SNAPCHAT_JINA_HTML.replace("@djkhaled305", "@someoneelse")
+
+        async def fake_fetch(session, method, url, **kwargs):
+            if url.startswith(Tdox.JINA_READER_URL):
+                return Tdox.Page(200, wrong, url, "text/html")
+            return Tdox.Page(403, "403 Forbidden", url, "text/html")
+
+        async def fake_post(*args, **kwargs):
+            return None
+
+        with mock.patch.object(Tdox, "fetch_page", side_effect=fake_fetch), \
+                mock.patch.object(Tdox, "_post_json", side_effect=fake_post):
+            self.assertEqual(await Tdox.snapchat_full(
+                None, "djkhaled305", FakeStream()), [])
+        fetch = mock.AsyncMock(side_effect=AssertionError("network"))
+        with mock.patch.object(Tdox, "fetch_page", new=fetch):
+            self.assertEqual(await Tdox.snapchat_full(
+                None, "bad name", FakeStream()), [])
+        fetch.assert_not_awaited()
+
+
 class ThreadsTests(SocialTestBase):
 
     def test_parse_truescrape_profile_and_reject_other_handles(self):
@@ -1246,6 +1415,180 @@ class HubAndConnectionTests(SocialTestBase):
 
     def test_version_is_bumped_to_44(self):
         self.assertEqual(Tdox.VERSION, "44.0")
+
+
+class BotWallFixTests(unittest.TestCase):
+
+    def test_scripts_do_not_trigger_weak_bot_wall(self):
+        script = ('<html><head><title>mixi</title></head><body>'
+                  '<p>Alice profile</p><script>recaptcha captcha</script>'
+                  '</body></html>')
+        self.assertEqual(Tdox.bot_wall(script), "")
+        self.assertEqual(Tdox.bot_wall(
+            '<p>Please solve the captcha</p>'), "captcha")
+        turnstile = ('<title>Alice</title>'
+                     '<script src="https://challenges.cloudflare.com/'
+                     'turnstile/v0/api.js"></script>' + "x" * 25000)
+        self.assertEqual(Tdox.bot_wall(turnstile), "")
+        cloudflare = ('<title>Just a moment...</title>'
+                      '<script>window._cf_chl_opt = {}</script>')
+        self.assertTrue(Tdox.bot_wall(cloudflare))
+
+    def test_wmn_absent_wins_over_data_script_on_404(self):
+        site = {"e_code": 200, "e_string": "member since",
+                "m_code": 404, "m_string": "<title>Not found</title>"}
+        page = Tdox.Page(
+            404, "<title>Not found</title><script>datadome</script>",
+            "https://x.test/alice", "text/html")
+        self.assertEqual(Tdox.wmn_verdict(page, site, "alice"),
+                         (False, "wmn-absent", 0))
+        wall = Tdox.Page(
+            403, "<title>Just a moment...</title> member since",
+            "https://x.test/alice", "text/html")
+        self.assertEqual(Tdox.wmn_verdict(wall, site, "alice"),
+                         (False, "bot-wall", 0))
+
+
+class Soft404AndMessageTests(SocialTestBase):
+
+    def test_available_handle_and_unregistered_forum_are_soft_404(self):
+        available = (
+            '<html><head><title>alice · RDLTR</title></head><body>'
+            + 'reading list text ' * 20
+            + '<p>This page is up for grabs</p></body></html>')
+        self.assertEqual(
+            Tdox.verify_profile(available, 'alice',
+                                'https://rdltr.app/@alice',
+                                'https://rdltr.app/@alice', 'rdltr.app',
+                                'text/html'),
+            (False, 'soft-404', 0))
+        forum = (
+            '<html><head><title>Newdigital World</title></head><body>'
+            + 'forum navigation ' * 80
+            + '<div>This user has not registered and therefore does not '
+              'have a profile to view.</div></body></html>')
+        self.assertEqual(
+            Tdox.verify_profile(forum, 'alice',
+                                'http://forum.test/members/alice.html',
+                                'http://forum.test/members/alice.html',
+                                'forum.test', 'text/html'),
+            (False, 'soft-404', 0))
+
+    async def test_absence_only_message_site_needs_handle_proof(self):
+        Tdox.CFG.strict = False
+        site = {'name': 'absdemo', 'url_tpl': 'https://abs.test/{u}',
+                'url_main': '', 'check': 'message', 'presence': [],
+                'absence': ['No such member'], 'category': 'other'}
+        shell = ('<html><head><title>App shell</title></head><body>'
+                 + 'menu item ' * 100 + '</body></html>')
+        page = Tdox.Page(200, shell, 'https://abs.test/alice', 'text/html')
+        stream = FakeStream()
+        with mock.patch.object(Tdox, 'fetch_page', return_value=page):
+            hit = await Tdox.check_site(
+                None, site, 'alice', asyncio.Semaphore(1), stream)
+        self.assertIsNone(hit)
+        self.assertEqual(stream.site_results['absdemo'],
+                         'no-identity-signal')
+        self.assertEqual(
+            Tdox._page_verdict(page, site, 'alice',
+                               'https://abs.test/alice'),
+            (False, 'no-identity-signal', 0))
+        profile = Tdox.Page(
+            200,
+            ('<html><head><title>alice · abs</title></head><body>'
+             + 'profile details ' * 30 + '</body></html>'),
+            'https://abs.test/alice', 'text/html')
+        stream2 = FakeStream()
+        with mock.patch.object(Tdox, 'fetch_page', return_value=profile):
+            hit = await Tdox.check_site(
+                None, site, 'alice', asyncio.Semaphore(1), stream2)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit.source, 'absdemo')
+        self.assertEqual(stream2.site_results['absdemo'], 'ok')
+
+
+class OrderSitesPriorityTests(unittest.TestCase):
+
+    def test_wmn_sites_run_before_maigret_tail(self):
+        sites = [
+            {'name': 'mg1'},
+            {'name': 'wmn1', 'registry': 'wmn'},
+            {'name': 'mg2'},
+            {'name': 'wmn2', 'registry': 'wmn'},
+        ]
+        stats = {
+            'mg1': {'checked': 10, 'hits': 9, 'last_reason': 'ok'},
+            'wmn1': {'checked': 10, 'hits': 8, 'last_reason': 'ok'},
+            'wmn2': {'checked': 10, 'hits': 0, 'last_reason': 'http-403'},
+        }
+        ordered = [s['name'] for s in Tdox.order_sites(sites, stats)]
+        self.assertEqual(ordered, ['wmn1', 'wmn2', 'mg1', 'mg2'])
+
+
+class _FakeChunks:
+    def __init__(self, data):
+        self.data = data
+
+    async def iter_chunked(self, size):
+        step = max(1, min(int(size), 1024 * 1024))
+        for start in range(0, len(self.data), step):
+            yield self.data[start:start + step]
+
+
+class _FakeRegistryResponse:
+    def __init__(self, status, body=b""):
+        self.status = status
+        self.content = _FakeChunks(body)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeRegistrySession:
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return self.response
+
+
+class RegistryReloadTests(unittest.IsolatedAsyncioTestCase):
+
+    async def test_large_maigret_body_and_stale_cache_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "maigret.json"
+            old = {"sites": {"old": {"url": "https://old.test/{username}"}}}
+            cache.write_text(json.dumps(old), encoding="utf-8")
+            old_time = time.time() - 3 * 86400
+            os.utime(cache, (old_time, old_time))
+            big = {
+                "sites": {"fresh": {"url": "https://fresh.test/{username}"}},
+                "padding": "x" * (8 * 1024 * 1024 + 1024),
+            }
+            payload = json.dumps(big).encode("utf-8")
+            self.assertGreater(len(payload), 8 * 1024 * 1024)
+            self.assertLessEqual(len(payload), Tdox.REGISTRY_MAX_BYTES)
+            session = _FakeRegistrySession(
+                _FakeRegistryResponse(200, payload))
+            old_cfg = Tdox.CFG
+            Tdox.CFG = Tdox.Config(quiet=True)
+            try:
+                with mock.patch.object(Tdox, "MAIGRET_CACHE", cache):
+                    data = await Tdox.fetch_maigret_data(session, None)
+                self.assertIn("fresh", data["sites"])
+                os.utime(cache, (old_time, old_time))
+                failed = _FakeRegistrySession(
+                    _FakeRegistryResponse(500, b"no"))
+                with mock.patch.object(Tdox, "MAIGRET_CACHE", cache):
+                    data = await Tdox.fetch_maigret_data(failed, None)
+                self.assertIn("fresh", data["sites"])
+            finally:
+                Tdox.CFG = old_cfg
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ runs only the leak checks. `--trace` follows a chain from one clue to the
 next: username -> Telegram -> email -> mail domain -> IP.
 
 - 144 bundled sites, fast first run.
-- 4,869 unique sites with `--full` (4,579 without WhatsMyName).
+- 5,253 unique sites with `--full` (4,965 without WhatsMyName).
 - 65 single-run modules with `--tool`.
 - 10 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
@@ -213,7 +213,8 @@ A 200 response only says that a page was served. TDOX checks the page, not
 just the status:
 
 - bot walls: Cloudflare `Just a moment`, `Client Challenge`, captcha and WAF
-  pages are rejected as `bot-wall`;
+  pages are rejected as `bot-wall`. Weak markers such as `captcha` count only
+  in visible text, so a normal profile that loads a captcha script stays valid;
 - soft 404s: "user not found" and similar titles are rejected;
 - echo rule: the handle must appear in the title, h1, og:title or
   twitter:title, or in the JSON body for JSON APIs;
@@ -308,7 +309,7 @@ connection id, not the display name.
 | Discord connections | yes | no | no | no |
 | Discord risk score | yes | yes | no | no |
 | Breach and stealer data | public APIs | paid aggregator | none | paid |
-| Username sites | up to 4,869 | Discord only | 750 | 60+ |
+| Username sites | up to 5,253 | Discord only | 750 | 60+ |
 | Spotify profile | yes, no login | no | no | no |
 | Exports | JSON, CSV, HTML, MD | PNG card | paid | no API |
 
@@ -510,7 +511,10 @@ Eleven read-only modules, all without an API key or an account:
   `Gennady Korotkevich · Gomel, Belarus · ITMO University`.
 - **Social display names.** `threads`, `soundcloud` and `snapchat` read the
   page metadata. Threads falls back to public tools when Meta returns 429
-  or an empty page. SoundCloud often shows a booking email in the bio.
+  or an empty page. Snapchat checks the direct page first, then TrueScrape
+  and Jina Reader; each fallback must show the requested handle, so a
+  missing profile or a different account is rejected. SoundCloud often
+  shows a booking email in the bio.
   `twitch` reads the public web GraphQL and returns the bio, followers and
   join date.
 - **Duolingo.** `duolingo` returns the first name, country, streak and the
@@ -852,7 +856,8 @@ the terminal report.
 ## What v37 added
 
 - **WhatsMyName registry.** `--full` merges 690 active WhatsMyName entries
-  with maigret. Entries use the published `e_code` + `e_string` /
+  with maigret (478 new names after maigret collisions). Entries use the
+  published `e_code` + `e_string` /
   `m_code` + `m_string` contract, not status alone. A mismatched page is
   `wmn-inconclusive`, not a miss. `--no-wmn` skips it.
 - **Alias variants.** `--variants N` checks up to six generated handles:
@@ -883,8 +888,10 @@ A site is a hit only when the username appears in at least one identity
 field: `<title>`, `<h1>`, `og:title` or `twitter:title`, or in the JSON body
 for a JSON API. Negative evidence rejects the page: bot walls, login walls,
 "user not found", parked domains, home redirects, soft 404s and a URL that
-only echoes the username. Two made-up usernames probe the same route; if one
-is reported as a profile, the site is a catch-all and its hits are dropped.
+only echoes the username. WhatsMyName's absent rule runs before the bot-wall
+check, so a 404 page with an analytics script is `wmn-absent`, not a wall.
+Two made-up usernames probe the same route; if one is reported as a profile,
+the site is a catch-all and its hits are dropped.
 
 Confidence is built from the signals, not a fixed label. The rejection reason
 for every miss is stored per site and printed in the report. With `--verbose`
@@ -895,12 +902,14 @@ every request logs status, milliseconds and cache state.
 | source | entries | notes |
 | --- | --- | --- |
 | bundled | 144 | hand-picked core sites, no download |
-| maigret | 4,515 | fetched from GitHub, cached 24 h |
+| maigret | 4,901 active | fetched from GitHub, cached 24 h |
 | WhatsMyName | 690 active | archived upstream November 2026, cached 7 days |
 
-`--full` merges all three and removes duplicate URLs: 4,869 unique sites.
-Counts change when upstream changes. The 24-hour and 7-day caches keep runs
-repeatable and let `--offline` work.
+`--full` merges all three and removes duplicate URLs: 5,253 unique sites
+(4,965 without WhatsMyName). Counts change when upstream changes. The
+maigret download accepts up to 32 MB, because the registry is now about
+10 MB, and a failed refresh falls back to the stale local cache. The
+24-hour and 7-day caches keep runs repeatable and let `--offline` work.
 
 - WhatsMyName by Micah Hoffman, **CC BY-SA 4.0**. TDOX downloads it at
   runtime and maps the fields; the dataset is not bundled. If you redistribute
@@ -1055,7 +1064,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1055 tests cover source paths, tiers, similar-handle scoring, stricter
+1066 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1098,4 +1107,6 @@ Discord and Spotify lookups, their parsers, direct routes, TrueScrape and
 Scrapier public fallbacks, Threads profile lookup via TrueScrape and Jina
 Reader, hub-link routing, Discord connection routing, trust scoping, the
 default-on every-start auto-updater with its settings toggle, YouTube
-renamed-channel handle verification and the 44.0 version bump.
+renamed-channel handle verification, the 32 MB maigret registry with
+stale-cache fallback, Snapchat TrueScrape/Jina fallbacks, visible-only
+bot-wall markers, WhatsMyName-first ordering, and the 44.0 version bump.
