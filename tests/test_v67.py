@@ -1,5 +1,6 @@
 """Checks for custom sites, update URL safety and repo hygiene (v67)."""
 
+import asyncio
 import io
 import json
 import os
@@ -238,6 +239,43 @@ class UpdateUrlSecurityTests(unittest.TestCase):
         self.assertEqual(version, "44.0")
         self.assertEqual(source.encode("utf-8"), body)
         self.assertEqual(seen["url"], "http://127.0.0.1:8765/Tdox.py")
+
+
+class AsyncPrimitivePortabilityTests(unittest.TestCase):
+
+    def _clear_loop(self):
+        async def noop():
+            return None
+        asyncio.run(noop())
+
+    def test_stream_constructs_without_current_event_loop(self):
+        self._clear_loop()
+        stream = Tdox.Stream()
+        stream.silent = True
+        self.assertIsNone(stream._stop)
+        self.assertIsNone(stream._lock)
+
+        async def run():
+            task = stream.start()
+            await stream.stop()
+            await task
+
+        asyncio.run(run())
+        self.assertIsNotNone(stream._stop)
+        self.assertTrue(stream._stop.is_set())
+        self.assertIsNone(stream._lock)
+
+    def test_host_limiter_constructs_without_current_event_loop(self):
+        self._clear_loop()
+        limiter = Tdox.HostLimiter(per_host=1, rate=1.0)
+        self.assertIsNone(limiter._pace)
+
+        async def run():
+            await limiter.wait("https://a.test/x")
+            await limiter.wait("https://b.test/x")
+
+        asyncio.run(run())
+        self.assertIsNotNone(limiter._pace)
 
 
 class RepoHygieneTests(unittest.TestCase):

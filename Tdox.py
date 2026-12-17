@@ -3120,10 +3120,21 @@ class Stream:
         self.changes: List[dict] = []
         self.started = time.monotonic()
         self.duration = 0.0
-        self._stop = asyncio.Event()
-        self._lock = asyncio.Lock()
+        # Created in the running loop. Python 3.9 binds primitives at creation.
+        self._stop: Optional[asyncio.Event] = None
+        self._lock: Optional[asyncio.Lock] = None
         self._last_ui = 0.0
         self.silent = False
+
+    def _stop_event(self) -> asyncio.Event:
+        if self._stop is None:
+            self._stop = asyncio.Event()
+        return self._stop
+
+    def _emit_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
 
     def _write(self, text: str) -> None:
         if CFG.quiet or self.silent:
@@ -3149,7 +3160,7 @@ class Stream:
         self._write("\r" + " " * 110 + "\r")
 
     async def emit(self, h) -> None:
-        async with self._lock:
+        async with self._emit_lock():
             self.n += 1
             self.hits.append(h)
             self._clear_line()
@@ -3193,10 +3204,11 @@ class Stream:
         self._write(f"\r  {c('90', msg)}" + " " * 40)
 
     async def spin(self) -> None:
-        while not self._stop.is_set():
+        stop = self._stop_event()
+        while not stop.is_set():
             self._prog()
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=0.15)
+                await asyncio.wait_for(stop.wait(), timeout=0.15)
             except asyncio.TimeoutError:
                 pass
         self._clear_line()
@@ -3205,7 +3217,7 @@ class Stream:
         return asyncio.create_task(self.spin())
 
     async def stop(self) -> None:
-        self._stop.set()
+        self._stop_event().set()
 
 async def fetch_maigret_data(session, stream):
     if MAIGRET_CACHE.exists() and not CFG.refresh:
@@ -3487,7 +3499,12 @@ class HostLimiter:
         self.interval = 1.0 / rate if rate > 0 else 0.0
         self._sems: Dict[str, asyncio.Semaphore] = {}
         self._next: Dict[str, float] = {}
-        self._pace = asyncio.Lock()
+        self._pace: Optional[asyncio.Lock] = None
+
+    def _pace_lock(self) -> asyncio.Lock:
+        if self._pace is None:
+            self._pace = asyncio.Lock()
+        return self._pace
 
     def slot(self, url: str):
         host = (urlparse(url).netloc or "-").lower()
@@ -3501,7 +3518,7 @@ class HostLimiter:
         if self.interval <= 0:
             return
         host = (urlparse(url).netloc or "-").lower()
-        async with self._pace:
+        async with self._pace_lock():
             now = time.monotonic()
             ready = self._next.get(host, 0.0)
             delay = ready - now
