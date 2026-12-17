@@ -1187,6 +1187,20 @@ class SettingsTests(MenuTestCase):
         init.assert_called_once_with()
         self.assertEqual(token_screen.call_count, 2)
 
+    def test_auto_update_toggle_is_shown_and_saved(self):
+        Tdox.write_updater_state({"enabled": True})
+        with mock.patch.object(Tdox, "_screen"), \
+                mock.patch.object(Tdox, "_ask",
+                                  side_effect=["u", "u", "b"]), \
+                mock.patch.object(Tdox, "auto_update_command",
+                                  wraps=Tdox.auto_update_command) as command, \
+                mock.patch.object(Tdox, "maybe_auto_update"):
+            _, out, _ = self._capture(Tdox._settings)
+        self.assertIn("u auto-update    on", out)
+        self.assertEqual([call.args[0] for call in command.call_args_list],
+                         ["off", "on"])
+        self.assertTrue(Tdox.read_updater_state()["enabled"])
+
     def test_numeric_values_and_timeout_validation(self):
         Tdox.CFG = Tdox.Config(
             quiet=True, cache_ttl=0, no_banner=True,

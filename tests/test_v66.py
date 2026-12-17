@@ -1659,6 +1659,9 @@ class CliMainTests(unittest.TestCase):
         self.config = self.dir / "missing-config.json"
         self.old = {name: getattr(Tdox, name) for name in self.GLOBALS}
         self.old["HEADERS"] = dict(Tdox.HEADERS)
+        self.env = mock.patch.dict(os.environ,
+                                   {"TDOX_NO_AUTO_UPDATE": "1"})
+        self.env.start()
         self.sigpipe = None
         if hasattr(signal, "SIGPIPE"):
             try:
@@ -1667,6 +1670,7 @@ class CliMainTests(unittest.TestCase):
                 self.sigpipe = None
 
     def tearDown(self):
+        self.env.stop()
         if Tdox._CACHE_CONN is not None:
             try:
                 Tdox._CACHE_CONN.close()
@@ -1694,6 +1698,16 @@ class CliMainTests(unittest.TestCase):
                 contextlib.redirect_stderr(err):
             rc = Tdox.main(self._args(*args))
         return rc, out.getvalue(), err.getvalue()
+
+    def test_main_checks_auto_update_on_startup(self):
+        with mock.patch.object(Tdox, "maybe_auto_update") as auto, \
+                mock.patch.object(sys, "stdin",
+                                  SimpleNamespace(isatty=lambda: False)), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = Tdox.main(self._args())
+        self.assertEqual(rc, 2)
+        auto.assert_called_once_with()
 
     def test_main_version_and_no_target_usage(self):
         out = io.StringIO()

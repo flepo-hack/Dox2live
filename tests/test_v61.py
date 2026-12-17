@@ -486,7 +486,10 @@ class SiteReliabilityTests(unittest.IsolatedAsyncioTestCase):
                  extra="<p>discord.gg/outside99</p>"),
         ]
 
+        caps = []
+
         async def fake_fetch(session, method, url, **kwargs):
+            caps.append(kwargs.get("max_bytes"))
             return Tdox.Page(200, pages.pop(0), url, "text/html")
 
         with mock.patch.object(Tdox, "fetch_page", side_effect=fake_fetch):
@@ -495,11 +498,40 @@ class SiteReliabilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 await Tdox.youtube_about(None, "alice", Tdox.Stream()), [])
             hits = await Tdox.youtube_about(None, "alice", Tdox.Stream())
+        self.assertTrue(caps)
+        self.assertTrue(all(cap and cap >= 1024 * 1024 for cap in caps))
         sources = [hit.source for hit in hits]
         self.assertEqual(sources.count("youtube-about"), 2)
         invites = [hit.title for hit in hits if hit.kind == "discord-invite"]
         self.assertEqual(invites, ["discord.gg/abc12345"])
         self.assertEqual(Tdox.parse_youtube_about("<html></html>"), {})
+
+    async def test_youtube_about_accepts_renamed_channel_by_canonical_handle(self):
+        def body(canonical_base_url):
+            data = {
+                "contents": {"aboutChannelViewModel": {
+                    "description": "bio here",
+                    "subscriberCountText": "10 subscribers"}},
+                "canonicalBaseUrl": canonical_base_url,
+            }
+            return ("<html><head><title>Studio Name - YouTube</title>"
+                    '<link rel="canonical" href="https://www.youtube.com/'
+                    'channel/UC12345678901234567890"></head><body>'
+                    "<script>var ytInitialData = " + json.dumps(data)
+                    + ";</script></body></html>")
+
+        pages = [body("/@alice"), body("/@bob")]
+
+        async def fake_fetch(session, method, url, **kwargs):
+            return Tdox.Page(200, pages.pop(0), url, "text/html")
+
+        with mock.patch.object(Tdox, "fetch_page", side_effect=fake_fetch):
+            hits = await Tdox.youtube_about(None, "alice", Tdox.Stream())
+            self.assertEqual(
+                await Tdox.youtube_about(None, "alice", Tdox.Stream()), [])
+        self.assertEqual([hit.source for hit in hits], ["youtube-about"])
+        self.assertEqual(hits[0].title, "alice")
+        self.assertIn("subs: 10 subscribers", hits[0].detail)
 
     def test_duolingo_rejects_wrong_single_row(self):
         data = {"users": [{"username": "bob", "name": "Bob"}]}

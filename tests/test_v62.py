@@ -905,7 +905,7 @@ class AutoUpdateTests(unittest.TestCase):
         text = out.getvalue()
         self.assertEqual(rc, 0, err.getvalue())
         self.assertIn("auto-update: on", text)
-        self.assertIn("24h", text)
+        self.assertIn("every start", text)
         self.assertIn("installs a newer update", text)
         self.assertNotIn("sign", text.lower())
         self.assertEqual(self.target.read_text(encoding="utf-8"), source)
@@ -930,9 +930,6 @@ class AutoUpdateTests(unittest.TestCase):
                     self.assertEqual(Tdox.auto_update_command("on"), 0)
                 Tdox.maybe_auto_update()
             self.assertEqual(server.paths.count("/assets/Tdox.py"), 1)
-            state = Tdox.read_updater_state()
-            state["last_check"] = 0.0
-            Tdox.write_updater_state(state)
             with mock.patch.dict(os.environ, env, clear=True), \
                     contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(io.StringIO()):
@@ -942,24 +939,22 @@ class AutoUpdateTests(unittest.TestCase):
         self.assertEqual(self.target.read_text(encoding="utf-8"), source)
         self.assertGreater(Tdox.read_updater_state()["last_check"], 0)
 
-    def test_auto_update_skips_when_disabled_offline_env_or_not_due(self):
+    def test_auto_update_skips_when_disabled_offline_or_env(self):
         with UpdateServer() as server:
             server.routes.update(self._routes(server, update_source("44.0")))
             with mock.patch.dict(os.environ, self._env(server.base),
                                  clear=True), \
                     contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(io.StringIO()):
+                Tdox.write_updater_state({"enabled": False})
                 Tdox.maybe_auto_update()
-                Tdox.write_updater_state({"enabled": True, "last_check": 0})
+                Tdox.write_updater_state({"enabled": True})
                 Tdox.CFG.offline = True
                 Tdox.maybe_auto_update()
                 Tdox.CFG.offline = False
                 with mock.patch.dict(
                         os.environ, {"TDOX_NO_AUTO_UPDATE": "1"}):
                     Tdox.maybe_auto_update()
-                Tdox.write_updater_state({"enabled": True,
-                                          "last_check": Tdox.time.time()})
-                Tdox.maybe_auto_update()
         self.assertEqual(server.requests, [])
         self.assertEqual(self.target.read_text(encoding="utf-8"),
                          "old code\n")

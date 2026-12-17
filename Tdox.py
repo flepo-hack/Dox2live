@@ -462,7 +462,7 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
                         help="check GitHub for a newer Tdox.py and exit")
     parser.add_argument("--auto-update", dest="auto_update", nargs="?",
                         const="on", default=None, metavar="on|off",
-                        help="turn the daily self-updater on or off")
+                        help="turn the self-updater (runs on every start) on or off")
     parser.add_argument("--version", action="version", version=f"tdox {VERSION}")
 
     ns = parser.parse_args(list(argv) if argv is not None else None)
@@ -1017,6 +1017,7 @@ SLOW = aiohttp.ClientTimeout(total=40)
 MAIGRET_TIMEOUT = aiohttp.ClientTimeout(total=180)
 
 MAX_BODY = 512 * 1024
+YOUTUBE_BODY_CAP = 2 * 1024 * 1024
 RETRY_STATUS = {429, 500, 502, 503, 504}
 
 OUTDIR = Path.home() / ".tdox"
@@ -1096,7 +1097,7 @@ def read_updater_state() -> dict:
         last_check = float(data.get("last_check") or 0.0)
     except (TypeError, ValueError):
         last_check = 0.0
-    return {"enabled": bool(data.get("enabled", False)),
+    return {"enabled": bool(data.get("enabled", True)),
             "interval": max(3600.0, interval),
             "last_check": last_check,
             "last_sha": str(data.get("last_sha") or ""),
@@ -1411,15 +1412,13 @@ def self_update_command(check_only: bool = False) -> int:
 
 
 def maybe_auto_update() -> None:
-    """Install a newer file when the daily check is due. Never fatal."""
+    """Check for a newer file on every start and install it. Never fatal."""
     if CFG.offline or os.environ.get("TDOX_NO_AUTO_UPDATE"):
         return
     state = read_updater_state()
     if not state.get("enabled"):
         return
     now = time.time()
-    if now - float(state.get("last_check") or 0.0) < state["interval"]:
-        return
     try:
         latest = fetch_latest_commit(timeout=4.0)
     except UPDATE_ERRORS as exc:
@@ -1476,9 +1475,8 @@ def auto_update_command(value: str) -> int:
         except OSError as exc:
             sys.stderr.write(f"  cannot save updater state: {exc}\n")
             return 1
-        hours = int(state.get("interval") or UPDATER_INTERVAL) // 3600
-        print(f"  auto-update: on · checks every {hours}h and installs a "
-              f"newer update")
+        print("  auto-update: on · checks on every start and installs a "
+              "newer update")
         maybe_auto_update()
         state = read_updater_state()
         if state.get("last_error"):
@@ -3574,7 +3572,8 @@ def http_cache_key(method: str, url: str,
 
 
 def _urlopen_page(method: str, url: str, *, headers=None, data=None,
-                  params=None, json_body=None, timeout=None) -> Page:
+                  params=None, json_body=None, timeout=None,
+                  max_bytes: Optional[int] = None) -> Page:
     """Blocking urllib fallback for hosts that stall aiohttp."""
     if params:
         url = f"{url}{'&' if '?' in url else '?'}{urlencode(params)}"
@@ -3583,6 +3582,8 @@ def _urlopen_page(method: str, url: str, *, headers=None, data=None,
     if json_body is not None:
         payload = json.dumps(json_body).encode("utf-8")
         hdrs.setdefault("Content-Type", "application/json")
+    cap = max(1, min(int(max_bytes), 4 * 1024 * 1024)) if max_bytes \
+        else MAX_BODY
     req = urllib.request.Request(url, data=payload, headers=hdrs,
                                  method=method)
     try:
@@ -3594,7 +3595,7 @@ def _urlopen_page(method: str, url: str, *, headers=None, data=None,
             response = urllib.request.urlopen(req,
                                               timeout=timeout or CFG.timeout)
         with response as r:
-            raw = r.read(MAX_BODY)
+            raw = r.read(cap)
             charset = r.headers.get_content_charset() or "utf-8"
             try:
                 body = raw.decode(charset, errors="replace")
@@ -3603,7 +3604,7 @@ def _urlopen_page(method: str, url: str, *, headers=None, data=None,
             return Page(r.status, body, r.geturl(),
                         (r.headers.get("Content-Type") or "").lower(), "", 0.0)
     except urllib.error.HTTPError as exc:
-        raw = exc.read(MAX_BODY)
+        raw = exc.read(cap)
         return Page(exc.code, raw.decode("utf-8", errors="replace"), url,
                     (exc.headers.get("Content-Type") or "").lower(), "", 0.0)
     except FETCH_ERRORS as exc:
@@ -3627,8 +3628,11 @@ async def fetch_page(session, method: str, url: str, *,
                      limiter: Optional[HostLimiter] = None,
                      retries: Optional[int] = None,
                      timeout: Optional[float] = None,
-                     use_cache: bool = True) -> Page:
+                     use_cache: bool = True,
+                     max_bytes: Optional[int] = None) -> Page:
     retries = CFG.retries if retries is None else retries
+    limit = (max(1, min(int(max_bytes), 4 * 1024 * 1024))
+             if max_bytes else MAX_BODY)
     # Callers pass either seconds or a ready aiohttp.ClientTimeout. The
     # urllib fallback below needs plain seconds in both cases.
     timeout_cfg, timeout_secs = _timeout_pair(timeout)
@@ -3640,6 +3644,8 @@ async def fetch_page(session, method: str, url: str, *,
     cache_key = ""
     if method == "GET" and use_cache:
         cache_key = http_cache_key(method, url, params, headers)
+        if limit != MAX_BODY:
+            cache_key += f" cap={limit}"
     if cache_key and CFG.cache_ttl > 0 and not CFG.refresh:
         cached = cache_get(cache_key, CFG.cache_ttl)
         if cached is not None:
@@ -3672,7 +3678,7 @@ async def fetch_page(session, method: str, url: str, *,
                     final_url = str(r.url)
                     ctype = (r.headers.get("Content-Type") or "").lower()
                     retry_after = r.headers.get("Retry-After", "")
-                    raw = await _read_capped(r.content, MAX_BODY)
+                    raw = await _read_capped(r.content, limit)
                     charset = r.charset or "utf-8"
                     try:
                         body = raw.decode(charset, errors="replace")
@@ -3694,9 +3700,14 @@ async def fetch_page(session, method: str, url: str, *,
         except NET_ERRORS as exc:
             last_error = type(exc).__name__
             if attempt >= retries:
+                fallback_args = {
+                    "headers": headers, "data": data, "params": params,
+                    "json_body": json_body, "timeout": timeout_secs,
+                }
+                if limit != MAX_BODY:
+                    fallback_args["max_bytes"] = limit
                 fallback = await asyncio.to_thread(
-                    _urlopen_page, method, url, headers=headers, data=data,
-                    params=params, json_body=json_body, timeout=timeout_secs)
+                    _urlopen_page, method, url, **fallback_args)
                 if not fallback.error:
                     if cache_key and fallback.status in (200, 404, 410):
                         cache_put(cache_key, fallback)
@@ -4282,7 +4293,7 @@ def parse_youtube_about(body: str) -> dict:
 
 async def youtube_about(session, username: str, stream: Stream,
                         limiter=None):
-    ident = str(username or "").strip()
+    ident = str(username or "").strip().lstrip("@")
     if not ident:
         return []
     if ident.startswith("UC") and len(ident) >= 20:
@@ -4292,7 +4303,7 @@ async def youtube_about(session, username: str, stream: Stream,
         url = f"https://www.youtube.com/@{quote(ident, safe='')}/about"
     page = await fetch_page(
         session, "GET", url, headers=HEADERS, limiter=limiter,
-        timeout=NORMAL)
+        timeout=NORMAL, max_bytes=YOUTUBE_BODY_CAP)
     if page.error or page.status != 200:
         return []
     body = page.body or ""
@@ -4307,7 +4318,15 @@ async def youtube_about(session, username: str, stream: Stream,
     )).lower()
     if _contains_any(identity_low, SOFT_404_TITLE + NEG_TITLE):
         return []
-    if ident.lower() not in identity_low:
+    handle_ok = False
+    if not (ident.startswith("UC") and len(ident) >= 20):
+        wanted_handle = ("/@" + ident).lower()
+        canonical = _json_string_field(body, "canonicalBaseUrl")
+        vanity = _json_string_field(body, "vanityChannelUrl")
+        handle_ok = (
+            canonical.strip().rstrip("/").lower() == wanted_handle
+            or vanity.strip().rstrip("/").lower().endswith(wanted_handle))
+    if ident.lower() not in identity_low and not handle_ok:
         return []
     info = parse_youtube_about(body)
     if not info:
@@ -8457,6 +8476,8 @@ async def duolingo_full(session, username: str, stream: Stream,
 
 
 THREADS_TITLE_RE = re.compile(r"^(.+?)\s*\(@([A-Za-z0-9._]+)\)")
+THREADS_HANDLE_RE = re.compile(r"^[A-Za-z0-9._]{1,60}$")
+JINA_READER_URL = "https://r.jina.ai/"
 
 
 def parse_threads(body: str, username: str = "") -> dict:
@@ -8481,26 +8502,106 @@ def parse_threads(body: str, username: str = "") -> dict:
             "followers": followers}
 
 
+def parse_threads_truescrape(data: Any, username: str = "") -> dict:
+    """TrueScrape free-tool JSON for a public Threads profile."""
+    payload = _truescrape_social_payload(data, "threads")
+    if not payload:
+        return {}
+    handle = str(payload.get("handle") or payload.get("username")
+                   or "").strip().lstrip("@")
+    if not handle or not THREADS_HANDLE_RE.fullmatch(handle):
+        return {}
+    wanted = str(username or "").strip().lstrip("@")
+    if wanted and handle.lower() != wanted.lower():
+        return {}
+    display = str(payload.get("displayName") or payload.get("name")
+                  or "").strip()
+    bio = str(payload.get("bio") or "").strip()
+    raw_links = payload.get("externalLinks")
+    if not isinstance(raw_links, list):
+        raw_links = []
+    links = _social_links(raw_links, skip_hosts=("threads.net",
+                                                 "threads.com"))
+    followers = _social_count(payload.get("followerCount"))
+    posts = _social_count(payload.get("postCount"))
+    avatar = str(payload.get("avatarUrl") or "")
+    return {
+        "username": handle,
+        "name": display or handle,
+        "bio": bio[:300],
+        "followers": followers,
+        "posts": posts,
+        "links": links[:6],
+        "verified": bool(payload.get("verified")),
+        "avatar": avatar,
+        "id": str(payload.get("id") or ""),
+    }
+
+
 async def threads_full(session, username, stream, limiter=None):
-    page = await fetch_page(
-        session, "GET", f"https://www.threads.net/@{quote(username, safe='')}",
-        limiter=limiter, timeout=15)
-    if page.error or page.status != 200:
+    """Threads profile from the page, then TrueScrape, then Jina HTML."""
+    handle = str(username or "").strip().lstrip("@")
+    if not handle or not THREADS_HANDLE_RE.fullmatch(handle):
         return []
-    info = parse_threads(page.body, username)
+    info: dict = {}
+    resolver = ""
+    confidence = 90
+    page = await fetch_page(
+        session, "GET", f"https://www.threads.net/@{quote(handle, safe='')}",
+        limiter=limiter, timeout=15)
+    if not page.error and page.status == 200:
+        info = parse_threads(page.body or "", handle)
+    if not info:
+        try:
+            payload = await _post_json(
+                session, TRUESCRAPE_TOOL_URL,
+                {"tool": "threads-profile-viewer",
+                 "endpoint": "threads.profile",
+                 "params": {"handle": handle}},
+                headers=dict(TRUESCRAPE_HEADERS, Referer=
+                             "https://truescrape.com/tools/threads-profile-viewer"),
+                limiter=limiter, timeout=20)
+            info = parse_threads_truescrape(payload, handle)
+            if info:
+                resolver, confidence = "truescrape", 84
+        except Exception as exc:
+            debug_log("threads truescrape fallback", exc)
+    if not info:
+        try:
+            target = f"https://www.threads.com/@{quote(handle, safe='')}"
+            jina = await fetch_page(
+                session, "GET", JINA_READER_URL + target,
+                headers=dict(HEADERS, **{"X-Return-Format": "html"}),
+                limiter=limiter, timeout=25)
+            if not jina.error and jina.status == 200:
+                info = parse_threads(jina.body or "", handle)
+                if info:
+                    resolver, confidence = "jina", 80
+        except Exception as exc:
+            debug_log("threads jina fallback", exc)
     if not info:
         return []
     parts = []
-    if info["followers"]:
-        parts.append(f"followers={info['followers']}")
-    if info["bio"]:
-        parts.append(f"bio={info['bio'][:70]}")
+    followers = info.get("followers") or ""
+    bio = info.get("bio") or ""
+    if followers:
+        parts.append(f"followers={followers}")
+    if bio:
+        parts.append(f"bio={bio[:70]}")
+    extra = {"name": info["name"], "bio": bio, "followers": followers,
+             "username": info.get("username") or handle}
+    for key in ("links", "avatar", "id", "posts"):
+        value = info.get(key)
+        if value:
+            extra[key] = value
+    if info.get("verified"):
+        extra["verified"] = True
+    if resolver:
+        extra["resolver"] = resolver
     hit = Hit("threads", "profile:social", info["name"],
               detail="  ".join(parts) or "profile",
               url=f"https://www.threads.net/@{info['username']}",
-              confidence=90,
-              extra={"name": info["name"], "bio": info["bio"],
-                     "followers": info["followers"]})
+              confidence=confidence, extra=extra)
     await stream.emit(hit)
     return [hit]
 
@@ -17876,6 +17977,7 @@ def _token_screen() -> None:
 def _settings() -> None:
     while True:
         _screen("settings · session only")
+        updater = read_updater_state()
         print(f"  1 registry       {registry_label()}")
         print(f"  2 fast mode      {CFG.fast}")
         print(f"  3 color          {not CFG.no_color}")
@@ -17885,8 +17987,10 @@ def _settings() -> None:
         print(f"  7 timeout        {CFG.timeout:g}s")
         print(f"  8 webhook        {CFG.webhook or 'off'}")
         print(f"  9 offline        {CFG.offline}")
+        print(f"  u auto-update    {'on' if updater.get('enabled') else 'off'}")
         print(f"  d discord token  {discord_token_source() or 'not set'}")
-        print("\n  Changes apply now and reset when you quit. b) back")
+        print("\n  Changes apply now and reset when you quit; "
+              "auto-update is saved. b) back")
         choice = (_ask("  setting › ") or "b").lower()
         if choice in ("b", "q", ""):
             return
@@ -17915,6 +18019,8 @@ def _settings() -> None:
                 pass
         elif choice in ("10", "d"):
             _token_screen()
+        elif choice in ("u", "update", "auto-update"):
+            auto_update_command("off" if updater.get("enabled") else "on")
         elif choice == "8":
             raw = _ask(f"  webhook URL (enter={CFG.webhook or 'none'}, "
                        "'off' clears) › ")

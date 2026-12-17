@@ -181,6 +181,14 @@ class CheckSiteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.status, 200)
         self.assertEqual(len(page.body), Tdox.MAX_BODY)
 
+    async def test_body_cap_can_be_raised_for_large_pages(self):
+        page = await Tdox.fetch_page(
+            self.session, "GET", self.base + "/huge",
+            limiter=self.limiter, use_cache=False, timeout=10,
+            max_bytes=Tdox.MAX_BODY * 2)
+        self.assertEqual(page.status, 200)
+        self.assertEqual(len(page.body), Tdox.MAX_BODY + 4096)
+
     async def test_profile_hit(self):
         hit = await Tdox.check_site(self.session, self.make_site("/alice"),
                                     "alice", self.limiter_as_sem(),

@@ -538,10 +538,16 @@ class UpdaterTests(unittest.TestCase):
                          update_source())
         self.assertEqual(Tdox.read_updater_state()["last_sha"], "c" * 40)
 
-    def test_auto_update_is_off_by_default(self):
+    def test_auto_update_is_on_by_default(self):
+        latest = {"sha": "e" * 40, "message": "new",
+                  "date": "2020-01-01T00:00:00Z", "url": ""}
         with mock.patch.object(Tdox, "fetch_latest_commit",
-                               side_effect=AssertionError("network")):
+                               return_value=latest) as fetch, \
+                mock.patch.object(Tdox, "download_update",
+                                  return_value=("new code", "44.0")):
             Tdox.maybe_auto_update()
+        fetch.assert_called_once_with(timeout=4.0)
+        self.assertEqual(Tdox.read_updater_state()["last_sha"], "e" * 40)
 
     def test_auto_update_runs_when_due(self):
         target = Path(self.tmp.name) / "Tdox.py"
@@ -558,12 +564,16 @@ class UpdaterTests(unittest.TestCase):
                          update_source())
         self.assertEqual(Tdox.read_updater_state()["last_sha"], "d" * 40)
 
-    def test_auto_update_respects_the_interval(self):
+    def test_auto_update_checks_on_every_start(self):
         Tdox.write_updater_state({"enabled": True,
-                                  "last_check": Tdox.time.time()})
+                                  "last_check": Tdox.time.time(),
+                                  "last_sha": "e" * 40})
+        latest = {"sha": "e" * 40, "message": "new", "date": "",
+                  "url": ""}
         with mock.patch.object(Tdox, "fetch_latest_commit",
-                               side_effect=AssertionError("network")):
+                               return_value=latest) as fetch:
             Tdox.maybe_auto_update()
+        fetch.assert_called_once_with(timeout=4.0)
 
     def test_auto_update_can_be_disabled_by_env(self):
         Tdox.write_updater_state({"enabled": True, "last_check": 0})

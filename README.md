@@ -23,7 +23,7 @@ next: username -> Telegram -> email -> mail domain -> IP.
 - Discord: token finder, saved token file, public risk score and leak checks.
 - Spotify: name, followers, following, playlists and top artists.
 - Gaming: Kick channel, Minecraft name, Steam, Roblox, osu!, FACEIT.
-- Update with one copied line: `curl -fsSL .../update.sh | sh`, or let the tool update itself: `tdox --auto-update on`.
+- Update with one copied line: `curl -fsSL .../update.sh | sh`, or let the tool update itself on every start (on by default; `tdox --auto-update off` disables it).
 
 ## Install
 
@@ -99,8 +99,11 @@ arrive over HTTPS from the configured repository (GitHub by default),
 compile and pass the version check. Plain HTTP is accepted only for local
 loopback test servers. A broken, older or oversized file is rejected before
 anything is written. The old file goes to `~/.tdox/backups` and the swap
-is atomic. `--auto-update on` checks once a day and installs only a newer
-build; `--auto-update off` disables it. Cases, tokens and settings stay
+is atomic. Auto-update is on by default: each start checks for a newer
+build and installs it before the scan or menu begins, and only a newer
+build is installed. `--auto-update on` enables it, `--auto-update off`
+disables it, `--auto-update status` shows the last check, and the console
+settings menu has the same toggle (`u`). Cases, tokens and settings stay
 untouched. No signing key or repository secret is needed.
 
 `update.sh` and `install.sh` fetch the same code without any signature
@@ -506,7 +509,8 @@ Eleven read-only modules, all without an API key or an account:
   school that the owner published. `tourist` on Codeforces returned
   `Gennady Korotkevich · Gomel, Belarus · ITMO University`.
 - **Social display names.** `threads`, `soundcloud` and `snapchat` read the
-  page metadata. SoundCloud often shows a booking email in the bio.
+  page metadata. Threads falls back to public tools when Meta returns 429
+  or an empty page. SoundCloud often shows a booking email in the bio.
   `twitch` reads the public web GraphQL and returns the bio, followers and
   join date.
 - **Duolingo.** `duolingo` returns the first name, country, streak and the
@@ -633,11 +637,13 @@ profile name is still a claim that the owner typed, not proof of a person.
 - **Extra sources.** Keyless profiles from CodeWars, Gitea/Forgejo, Mixcloud
   and Liberapay join the identity card, trace and pivots; Gravatar, Hacker
   News mentions and YouTube About feed the same passes.
-- **Self-update.** Updates come from the newest release that ships `Tdox.py`
-  when available, otherwise from `main`; the file must compile and pass the
-  version check before it replaces the old one. Discord tokens prefer the OS
-  keyring; SQL uses explicit columns; IP geo uses HTTPS providers only and
-  no third-party secret repository is contacted.
+- **Self-update.** Auto-update is on by default and checks on every start;
+  updates come from the newest release that ships `Tdox.py` when available,
+  otherwise from `main`. The file must compile and pass the version check
+  before it replaces the old one. `--auto-update off` disables it, and the
+  settings menu toggles it. Discord tokens prefer the OS keyring; SQL uses
+  explicit columns; IP geo uses HTTPS providers only and no third-party
+  secret repository is contacted.
 
 ## Nothing found?
 
@@ -739,13 +745,22 @@ The card reads these fields from the sources that publish them:
   fallback tries TrueScrape's `/api/tools/run` first and Scrapier's public
   tool route second. The returned handle or page id must match the request,
   and a fallback hit carries `resolver` (`truescrape` or `scrapier`) in its
-  extra data. Discord reads the public profile and its public connections,
-  or the token profile when a token is saved. Spotify uses the existing
-  anonymous web-player token. All five run on bio hub links and Discord
-  connections; Instagram, X and Facebook also run in the identity pass. A
-  login wall, private field or missing page gives no hit, never a guess.
-  Results from an untrusted hub stay `handle` leads under the Discord trust
-  rules.
+  extra data. Threads reads the page meta from `threads.net` or
+  `threads.com`; when Meta returns 429 or an empty page, a no-key fallback
+  tries TrueScrape's `threads.profile` tool first and Jina Reader HTML
+  second. The returned handle must match the request, and a fallback hit
+  carries `resolver` (`truescrape` or `jina`) in its extra data. Discord
+  reads the public profile and its public connections, or the token profile
+  when a token is saved. Spotify uses the existing anonymous web-player
+  token. All of them run on bio hub links and Discord connections;
+  Instagram, X and Facebook also run in the identity pass. A login wall,
+  private field or missing page gives no hit, never a guess. Results from an
+  untrusted hub stay `handle` leads under the Discord trust rules.
+- **YouTube about pages.** YouTube's head script can exceed the normal
+  512 KB page cap, so the about lookup uses a 2 MB cap. A channel whose
+  display name differs from its URL handle (for example `@Yurobomb` →
+  Project Lowkee) is accepted only when the page's canonical handle matches
+  the requested handle exactly.
 - **IP consensus**: five geo providers vote on city and country. A city
   needs two matching providers; a split vote keeps the country and lists
   the cities. The card shows the vote, the other places and proxy/hosting
@@ -1040,7 +1055,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1046 tests cover source paths, tiers, similar-handle scoring, stricter
+1055 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1080,5 +1095,7 @@ Discord profile/connection scope tags, weak-lead pivot blocking, weak
 chain labels and the candidate comparison verdicts in the dossier,
 Markdown and HTML exports. v72 covers the Instagram, X, Facebook,
 Discord and Spotify lookups, their parsers, direct routes, TrueScrape and
-Scrapier public fallbacks, hub-link routing, Discord connection routing,
-trust scoping and the 44.0 version bump.
+Scrapier public fallbacks, Threads profile lookup via TrueScrape and Jina
+Reader, hub-link routing, Discord connection routing, trust scoping, the
+default-on every-start auto-updater with its settings toggle, YouTube
+renamed-channel handle verification and the 44.0 version bump.

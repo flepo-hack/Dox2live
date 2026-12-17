@@ -900,6 +900,151 @@ class DiscordLookupTests(SocialTestBase):
         self.assertEqual(hits, [profile])
 
 
+THREADS_META = (
+    '<title>Threads</title>'
+    '<meta property="og:title" '
+    'content="Mark Zuckerberg (@zuck) &#8226; Threads">'
+    '<meta property="og:description" '
+    'content="5.8M Followers &#8226; 182 Threads &#8226; Mostly '
+    'superintelligence and MMA takes. See the latest conversations '
+    'with @zuck.">')
+THREADS_TRUESCRAPE = {
+    "success": True,
+    "data": {
+        "id": "39283092279", "platform": "threads",
+        "handle": "tchieu47", "displayName": "Tr\u1ea7n Hi\u1ebfu",
+        "bio": "", "verified": False,
+        "avatarUrl": "https://img.test/avatar.jpg",
+        "externalLinks": ["https://kayari.site",
+                         "https://guns.lol/hano47",
+                         "https://www.threads.com/@tchieu47"],
+        "followerCount": 0, "followingCount": None, "postCount": None,
+    },
+}
+
+
+class ThreadsTests(SocialTestBase):
+
+    def test_parse_truescrape_profile_and_reject_other_handles(self):
+        info = Tdox.parse_threads_truescrape(THREADS_TRUESCRAPE, "tchieu47")
+        self.assertEqual(info["username"], "tchieu47")
+        self.assertEqual(info["name"], "Tr\u1ea7n Hi\u1ebfu")
+        self.assertEqual(info["followers"], "0")
+        self.assertEqual(info["posts"], "")
+        self.assertEqual(info["links"],
+                         ["https://kayari.site",
+                          "https://guns.lol/hano47"])
+        self.assertEqual(info["id"], "39283092279")
+        self.assertEqual(Tdox.parse_threads_truescrape(
+            THREADS_TRUESCRAPE, "someoneelse"), {})
+        wrong = {"success": True,
+                 "data": {"platform": "instagram", "handle": "tchieu47"}}
+        self.assertEqual(Tdox.parse_threads_truescrape(wrong, "tchieu47"), {})
+        self.assertEqual(Tdox.parse_threads_truescrape(
+            {"success": False, "error": "upstream_not_found"}), {})
+
+    async def test_threads_falls_back_to_truescrape_after_429(self):
+        calls = []
+
+        async def fake_fetch(session, method, url, **kwargs):
+            calls.append(url)
+            return Tdox.Page(429, "", url, "text/html")
+
+        async def fake_post(session, url, body, **kwargs):
+            self.assertEqual(url, Tdox.TRUESCRAPE_TOOL_URL)
+            self.assertEqual(body, {
+                "tool": "threads-profile-viewer",
+                "endpoint": "threads.profile",
+                "params": {"handle": "tchieu47"}})
+            self.assertEqual(kwargs["headers"]["Origin"],
+                             "https://truescrape.com")
+            self.assertIn("threads-profile-viewer",
+                          kwargs["headers"]["Referer"])
+            return THREADS_TRUESCRAPE
+
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "fetch_page", side_effect=fake_fetch), \
+                mock.patch.object(Tdox, "_post_json", side_effect=fake_post):
+            hits = await Tdox.threads_full(None, "tchieu47", stream)
+        self.assertEqual(len(hits), 1)
+        hit = hits[0]
+        self.assertEqual(hit.source, "threads")
+        self.assertEqual(hit.extra["name"], "Tr\u1ea7n Hi\u1ebfu")
+        self.assertEqual(hit.extra["followers"], "0")
+        self.assertEqual(hit.extra["resolver"], "truescrape")
+        self.assertEqual(hit.extra["links"],
+                         ["https://kayari.site",
+                          "https://guns.lol/hano47"])
+        self.assertEqual(hit.confidence, 84)
+        self.assertEqual(stream.hits, hits)
+
+    async def test_threads_falls_back_to_jina_html_when_tools_fail(self):
+        async def fake_fetch(session, method, url, **kwargs):
+            if url.startswith("https://r.jina.ai/"):
+                self.assertEqual(
+                    url, "https://r.jina.ai/https://www.threads.com/@zuck")
+                self.assertEqual(kwargs["headers"].get("X-Return-Format"),
+                                 "html")
+                return Tdox.Page(200, THREADS_META, url, "text/html")
+            return Tdox.Page(429, "", url, "text/html")
+
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "fetch_page", side_effect=fake_fetch), \
+                mock.patch.object(Tdox, "_post_json", return_value=None):
+            hits = await Tdox.threads_full(None, "zuck", stream)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].extra["resolver"], "jina")
+        self.assertEqual(hits[0].extra["name"], "Mark Zuckerberg")
+        self.assertEqual(hits[0].extra["followers"], "5.8M")
+        self.assertEqual(hits[0].confidence, 80)
+
+    async def test_threads_rejects_wrong_account_from_fallbacks(self):
+        payload = {"success": True, "data": {
+            "platform": "threads", "handle": "someoneelse",
+            "displayName": "Other"}}
+
+        async def fake_fetch(session, method, url, **kwargs):
+            if url.startswith("https://r.jina.ai/"):
+                return Tdox.Page(200, THREADS_META, url, "text/html")
+            return Tdox.Page(429, "", url, "text/html")
+
+        fetch = mock.AsyncMock(side_effect=AssertionError("network"))
+        with mock.patch.object(Tdox, "fetch_page", side_effect=fake_fetch), \
+                mock.patch.object(Tdox, "_post_json", return_value=payload):
+            self.assertEqual(await Tdox.threads_full(
+                None, "tchieu47", FakeStream()), [])
+        with mock.patch.object(Tdox, "fetch_page", new=fetch):
+            self.assertEqual(await Tdox.threads_full(
+                None, "bad name", FakeStream()), [])
+        fetch.assert_not_awaited()
+
+    async def test_hub_social_lookup_emits_threads_profile_not_hub_link(self):
+        seen = []
+
+        async def fake_threads(session, value, stream, limiter=None):
+            seen.append(value)
+            hit = Tdox.Hit("threads", "profile:social", "Tr\u1ea7n Hi\u1ebfu",
+                           confidence=84,
+                           extra={"name": "Tr\u1ea7n Hi\u1ebfu",
+                                  "followers": "0",
+                                  "resolver": "truescrape"})
+            await stream.emit(hit)
+            return [hit]
+
+        parent = Tdox.Hit("guns.lol", "profile:social", "Tr\u1ea7n Hi\u1ebfu",
+                          url="https://guns.lol/trnchieu", confidence=86,
+                          extra={"links": [
+                              "https://www.threads.com/@tchieu47"]})
+        stream = FakeStream()
+        with mock.patch.object(Tdox, "threads_full", new=fake_threads):
+            hits = await Tdox.hub_social_lookup(None, [parent], stream)
+        self.assertEqual([hit.source for hit in hits], ["threads"])
+        self.assertEqual(seen, ["tchieu47"])
+        self.assertEqual(hits[0].extra["resolver"], "truescrape")
+        self.assertTrue(hits[0].via.endswith(" link on guns.lol"))
+        self.assertEqual(stream.hits, hits)
+
+
 class HubAndConnectionTests(SocialTestBase):
 
     async def test_hub_targets_parse_new_platform_urls(self):
