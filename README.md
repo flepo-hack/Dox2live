@@ -1103,7 +1103,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1094 tests cover source paths, tiers, similar-handle scoring, stricter
+1107 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1156,4 +1156,12 @@ the trace action on every case type. v74 covers stricter multi-provider
 city consensus, AWS Global Accelerator and CloudFront detection via PTR,
 CDN city hiding, hosting/datacenter location notes, public direct-host
 and origin-check discovery with third-party and same-page labels, SPF and
-URLSCAN CDN IP skipping, and IPv6 PTR lookup.
+URLSCAN CDN IP skipping, and IPv6 PTR lookup. v75 covers search completeness:
+non-CDN IPs keep location, PTR, DNS, reverse-IP and blocklist findings,
+non-CDN domains keep real raw hits while hiding server location on the
+identity card, mixed URLSCAN scans keep clean IPs, RapidDNS fallback finds a
+host when hostsearch only returns CDN edges, unconfirmed direct hosts are
+shown but not followed, URL pages keep contacts and non-CDN IPs, IPv6 PTR
+and Cloudflare edge checks work, exports keep all new hit types, and
+`--quiet` still shows results for `--tool` and `--trace` without an export
+file.

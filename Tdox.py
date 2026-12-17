@@ -10171,9 +10171,8 @@ async def urlscan_domain(session, domain, stream, limiter=None):
         parts.append("asn=" + parsed["asns"][0][:30])
     if cdn:
         parts.append("cdn=" + cdn)
-    clean_ips = [ip for ip in parsed["ips"] if not _edge_network_name(ip)]
     extra = {"scans": parsed["scans"],
-             "A": clean_ips if cdn else parsed["ips"],
+             "A": [] if cdn else parsed["ips"],
              "servers": parsed["servers"], "asns": parsed["asns"],
              "scanned_urls": parsed["urls"]}
     if cdn:
@@ -10186,9 +10185,10 @@ async def urlscan_domain(session, domain, stream, limiter=None):
     hits = [hit]
     for ip in parsed["ips"][:4]:
         edge = _edge_network_name(ip)
-        if cdn or edge:
+        if edge or _is_edge_ip(ip):
             # Shared edge addresses are not the site's own IP. Never emit
-            # them as individual page-IP hits.
+            # them as individual page-IP hits, but keep non-edge IPs from
+            # mixed scan history.
             continue
         ip_hit = Hit("urlscan-ip", "ip", ip,
                      detail=f"page IP in {parsed['scans']} public scan(s)",
@@ -10736,26 +10736,20 @@ async def _discover_direct_hosts(session, domain: str, stream,
         for row in parse_hostsearch(page.body):
             add(row["host"], row["ip"], "hostsearch")
 
-    names: List[Tuple[str, str]] = []
-    for name in crt_names or []:
-        name = str(name or "").strip().lower().rstrip(".")
-        if name and name != domain and name.endswith("." + domain) \
-                and name not in seen_hosts \
-                and all(name != item[0] for item in names):
-            names.append((name, "crt.sh"))
-    if not candidates:
-        page = await fetch_page(
-            session, "GET",
-            f"https://rapiddns.io/subdomain/{quote(domain, safe='')}?full=1",
-            limiter=limiter, timeout=20)
-        if page.status == 200 and not page.error:
-            for host in parse_rapiddns_subdomains(page.body, domain):
-                if host not in seen_hosts \
-                        and all(host != item[0] for item in names):
-                    names.append((host, "rapiddns"))
+    def name_entries(names: Iterable[Tuple[str, str]]) -> List[Tuple[str, str]]:
+        out: List[Tuple[str, str]] = []
+        for name, source in names:
+            name = str(name or "").strip().lower().rstrip(".")
+            if name and name != domain and name.endswith("." + domain) \
+                    and name not in seen_hosts \
+                    and all(name != item[0] for item in out):
+                out.append((name, source))
+        return out
 
-    if names:
-        picks = names[:12]
+    async def resolve_names(entries: List[Tuple[str, str]]) -> None:
+        picks = entries[:12]
+        if not picks:
+            return
         results = await asyncio.gather(
             *(doh_query(session, host, "A", limiter)
               for host, _source in picks), return_exceptions=True)
@@ -10765,7 +10759,20 @@ async def _discover_direct_hosts(session, domain: str, stream,
             for value in values[:2]:
                 add(host, value, f"{source} DNS")
 
-    if candidates:
+    async def rapiddns_names() -> List[Tuple[str, str]]:
+        page = await fetch_page(
+            session, "GET",
+            f"https://rapiddns.io/subdomain/{quote(domain, safe='')}?full=1",
+            limiter=limiter, timeout=20)
+        if page.status == 200 and not page.error:
+            return [(host, "rapiddns")
+                    for host in parse_rapiddns_subdomains(page.body, domain)]
+        return []
+
+    async def drop_edge_candidates() -> None:
+        nonlocal candidates
+        if not candidates:
+            return
         ptr_results = await asyncio.gather(
             *(_ptr_query_names(session, row["ip"], limiter)
               for row in candidates), return_exceptions=True)
@@ -10777,6 +10784,24 @@ async def _discover_direct_hosts(session, domain: str, stream,
                 continue
             direct.append(row)
         candidates = direct[:4]
+
+    names = name_entries((str(name), "crt.sh")
+                         for name in (crt_names or []))
+    rapiddns_checked = False
+    if not candidates:
+        rapiddns_checked = True
+        names.extend(item for item in name_entries(await rapiddns_names())
+                     if all(item[0] != known[0] for known in names))
+    await resolve_names(names)
+    await drop_edge_candidates()
+    if not candidates and not rapiddns_checked:
+        # hostsearch/crt.sh hits may all be CDN edges. Try RapidDNS too,
+        # so a public direct host is not missed.
+        rapiddns_checked = True
+        extra_names = [item for item in name_entries(await rapiddns_names())
+                       if all(item[0] != known[0] for known in names)]
+        await resolve_names(extra_names)
+        await drop_edge_candidates()
 
     if not candidates:
         note = Hit(
@@ -10835,6 +10860,7 @@ async def _discover_direct_hosts(session, domain: str, stream,
             extra={"domain": domain, "host": host, "A": [ip], "ip": ip,
                    "direct_host": True, "same_page": same,
                    "third_party": third_party,
+                   "unconfirmed": same is None,
                    "not_origin_proof": True})
         await stream.emit(hit)
         hits.append(hit)
@@ -11573,7 +11599,8 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
         if hit.source in TRACE_RELATED_SOURCES:
             continue
         extra = hit.extra or {}
-        if extra.get("third_party") or extra.get("infra"):
+        if extra.get("third_party") or extra.get("infra") \
+                or extra.get("unconfirmed"):
             continue
         text = " ".join((hit.detail or "", hit.title or "",
                          str(extra.get("bio") or "")))
@@ -12370,7 +12397,8 @@ def trace_candidates(hits: Iterable[Hit], target: str = "",
             # for the target account. Following those scans a stranger.
             continue
         extra = hit.extra or {}
-        if extra.get("third_party") or extra.get("infra"):
+        if extra.get("third_party") or extra.get("infra") \
+                or extra.get("unconfirmed"):
             continue
         weak = (hit.source not in TRACE_TECH_SOURCES
                 and (IDENTITY_WEIGHTS.get(hit.source, 1) < 3
@@ -16721,7 +16749,9 @@ def trace_command(target: str, target_type: str, depth: int = 2,
         persist_case(conn, case, stream)
     stdio = any(value == "-" for value in
                 (CFG.json_out, CFG.csv_out, CFG.html_out, CFG.md_out))
-    if not CFG.quiet and not stdio:
+    has_export = any(value is not None for value in
+                     (CFG.json_out, CFG.csv_out, CFG.html_out, CFG.md_out))
+    if not stdio and not (CFG.quiet and has_export):
         render_board(case)
     if CFG.json_out is not None:
         _write_output(CFG.json_out,
@@ -16983,7 +17013,9 @@ def run_tool(name: str, target: str, target_type: str) -> int:
     case.exposure = exposure_summary(case)
     stdio = any(value == "-" for value in
                 (CFG.json_out, CFG.csv_out, CFG.html_out, CFG.md_out))
-    if not CFG.quiet and not stdio:
+    has_export = any(value is not None for value in
+                     (CFG.json_out, CFG.csv_out, CFG.html_out, CFG.md_out))
+    if not stdio and not (CFG.quiet and has_export):
         render_board(case)
     if CFG.json_out is not None:
         _write_output(CFG.json_out,
