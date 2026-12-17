@@ -26,6 +26,8 @@ class InputRuleTests(unittest.TestCase):
             "call +1 415 555 0100 now")]
         self.assertEqual(found, ["+1 415 555 0100"])
 
+    @unittest.skipUnless(Tdox.phonenumbers is not None,
+                         "phonenumbers is not installed")
     def test_local_number_needs_a_region(self):
         old = Tdox.CFG
         Tdox.CFG = Tdox.Config(phone_region="FI")

@@ -235,7 +235,8 @@ class ReleaseMetadataTests(unittest.TestCase):
                 self.assertIsNone(self._release(payload(assets)))
         for bad_url in ("", "   ", "file:///tmp/Tdox.py", "ftp://cdn.test/x",
                         "javascript:alert(1)", "/assets/Tdox.py",
-                        "data:text/plain,Tdox", "https:///nohost"):
+                        "data:text/plain,Tdox", "https:///nohost",
+                        "http://cdn.test/Tdox.py"):
             assets = [{"name": "Tdox.py", "browser_download_url": bad_url}]
             with self.subTest(url=bad_url):
                 self.assertIsNone(self._release(payload(assets)))
@@ -261,7 +262,7 @@ class ReleaseMetadataTests(unittest.TestCase):
         self.assertTrue(release["release"])
         self.assertNotIn("signature_url", release)
         release = self._release(release_payload("http://cdn.test/Tdox.py"))
-        self.assertEqual(release["source_url"], "http://cdn.test/Tdox.py")
+        self.assertIsNone(release)
 
     def test_release_url_uses_repo_override_and_headers(self):
         captured = []

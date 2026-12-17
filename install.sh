@@ -17,8 +17,8 @@ set -eu
 REPO_URL="https://github.com/flepo-hack/Dox2live.git"
 INSTALL_DIR="${TDOX_DIR:-$HOME/dox2live}"
 GIT_BRANCH="${TDOX_BRANCH:-main}"
-# main can lag behind the working branch. If it has no code, use this one.
-FALLBACK_BRANCH="${TDOX_FALLBACK_BRANCH:-freebuff/89d77560c9cd43d16a96f459}"
+# Branch to try when the chosen branch has no runnable code.
+FALLBACK_BRANCH="${TDOX_FALLBACK_BRANCH:-main}"
 
 say() { printf '  %s\n' "$*"; }
 warn() { printf '  warn: %s\n' "$*" >&2; }

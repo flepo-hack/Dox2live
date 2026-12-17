@@ -71,6 +71,8 @@ class TargetTypeTests(unittest.TestCase):
 
 
 class PhoneTests(unittest.TestCase):
+    @unittest.skipUnless(Tdox.phonenumbers is not None,
+                         "phonenumbers is not installed")
     def test_parse_with_country_code(self):
         info = Tdox.normalize_phone("+14155550100")
         self.assertTrue(info["e164"].startswith("+1"))

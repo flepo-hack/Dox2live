@@ -7,5 +7,5 @@ out/
 *.db-wal
 *.db-shm
 
-# local release signing key - never commit
+# legacy local signing directory - keep out of git
 .tdox-signing/

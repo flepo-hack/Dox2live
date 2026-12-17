@@ -25,8 +25,8 @@ set -eu
 
 REPO_URL="${TDOX_REPO:-https://github.com/flepo-hack/Dox2live.git}"
 BRANCH="${TDOX_BRANCH:-main}"
-# main can lag behind the working branch. If it has no code, use this one.
-FALLBACK_BRANCH="${TDOX_FALLBACK_BRANCH:-freebuff/89d77560c9cd43d16a96f459}"
+# Branch to try when the chosen branch has no runnable code.
+FALLBACK_BRANCH="${TDOX_FALLBACK_BRANCH:-main}"
 INSTALL_DIR="${TDOX_DIR:-$HOME/dox2live}"
 DATA_DIR="${TDOX_DATA_DIR:-$HOME/.tdox}"
 MODE="update"
@@ -158,6 +158,7 @@ get_code() {
                 || die "git reset failed for $FALLBACK_BRANCH"
             say "switched to $FALLBACK_BRANCH"
         fi
+        has_code || die "$INSTALL_DIR has no Tdox.py after update"
         new="$(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null || echo '?')"
         if [ "$old" = "$new" ]; then
             say "already newest: $new"
@@ -182,6 +183,7 @@ get_code() {
         git -C "$INSTALL_DIR" reset --hard FETCH_HEAD >/dev/null 2>&1 \
             || die "git reset failed for $FALLBACK_BRANCH"
     fi
+    has_code || die "$INSTALL_DIR has no Tdox.py after clone"
 }
 
 install_deps() {

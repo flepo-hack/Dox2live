@@ -14,7 +14,7 @@ breach sources, exposed data classes and infostealer logs. `--tool leaks`
 runs only the leak checks. `--trace` follows a chain from one clue to the
 next: username -> Telegram -> email -> mail domain -> IP.
 
-- 143 bundled sites, fast first run.
+- 144 bundled sites, fast first run.
 - 4,869 unique sites with `--full` (4,579 without WhatsMyName).
 - 65 single-run modules with `--tool`.
 - 10 target types, no paid data, no account, no quota.
@@ -54,8 +54,9 @@ Want a `tdox` command in PATH? Run `sh install.sh`. It detects the package
 manager, clones the repo, makes a private venv, installs `aiohttp` and the
 optional `phonenumbers` parser, then writes a launcher to `$PREFIX/bin`
 (Termux) or `~/.local/bin`. Run it again to update.
-`sh install.sh --uninstall` removes the launcher and the venv. If the cloned
-branch has no runnable code, it switches to the development branch by itself.
+`sh install.sh --uninstall` removes the launcher and the venv. If the chosen
+branch has no runnable code, it tries the fallback branch (default `main`;
+set `TDOX_FALLBACK_BRANCH` to change it).
 
 ## Update
 
@@ -94,8 +95,9 @@ python3 Tdox.py --auto-update on
 
 `--update` prefers the newest GitHub release that ships a `Tdox.py`
 asset (otherwise it reads `main` at the newest commit). The download must
-arrive over HTTPS from the official repository, compile and pass the
-version check. A broken, older or oversized file is rejected before
+arrive over HTTPS from the configured repository (GitHub by default),
+compile and pass the version check. Plain HTTP is accepted only for local
+loopback test servers. A broken, older or oversized file is rejected before
 anything is written. The old file goes to `~/.tdox/backups` and the swap
 is atomic. `--auto-update on` checks once a day and installs only a newer
 build; `--auto-update off` disables it. Cases, tokens and settings stay
@@ -121,8 +123,8 @@ Run `python3 Tdox.py` with no target on a terminal. The console shows the
 registry, case count, recent cases and all actions.
 
 ```
-  TDOX 38.0 · console
-  registry   bundle (143)
+  TDOX 43.0 · console
+  registry   bundle (144)
   cases      12 in 4 targets · 87 hits
   data       /home/you/.tdox
   discord    no token · d to add · alerts off
@@ -759,7 +761,7 @@ the terminal report.
 
 - **False hits are blocked.** Bot-wall detection, an echo rule, an 8+ char
   WhatsMyName marker rule and two control probes per hit. A fake handle
-  returns 0 hits on the 143-site bundle and on a 300-site `--full` sample;
+  returns 0 hits on the bundled sites and on a 300-site `--full` sample;
   real handles still match.
 - **Discord token, one step.** `--save-token`, `--find-token` and
   `--forget-token`; the token lives in the OS keyring when available, else
@@ -832,7 +834,7 @@ every request logs status, milliseconds and cache state.
 
 | source | entries | notes |
 | --- | --- | --- |
-| bundled | 143 | hand-picked core sites, no download |
+| bundled | 144 | hand-picked core sites, no download |
 | maigret | 4,515 | fetched from GitHub, cached 24 h |
 | WhatsMyName | 690 active | archived upstream November 2026, cached 7 days |
 
@@ -993,7 +995,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-798 tests cover source paths, tiers, similar-handle scoring, stricter
+812 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1021,3 +1023,5 @@ The v63-v66 suite widens this to config and token handling, target
 validation, HTML/JSON/RDAP/DNS parsers, the HTTP layer, source lookups
 with wrong-user rejection, reports and exports, CSV injection guards,
 webhook URL checks, the database, the tool registry and CLI dispatch.
+v67 adds custom-site file validation, HTTPS-only remote update URLs with
+loopback-only HTTP, CI runner and dependency checks, and docs count checks.

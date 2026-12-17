@@ -1025,6 +1025,8 @@ class UrlHelperTests(unittest.TestCase):
         self.assertTrue(Tdox._name_in("a.b", "x a.b y"))
         self.assertFalse(Tdox._name_in("a.b", "x axb y"))
         self.assertTrue(Tdox._contains_any("Hello World", ["world"]))
+        self.assertTrue(Tdox._contains_any("Hello World", ["WORLD"]))
+        self.assertTrue(Tdox._contains_any("Hello", ["X", "LO"]))
         self.assertTrue(Tdox._contains_any("Hello", ["x", "lo"]))
         self.assertFalse(Tdox._contains_any("Hello", ["", None, "z"]))
         self.assertFalse(Tdox._contains_any(None, ["a"]))

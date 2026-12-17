@@ -1181,6 +1181,8 @@ def fetch_latest_release(timeout: float = 8.0) -> Optional[dict]:
     override = os.environ.get("TDOX_UPDATE_RELEASE_API", "").strip()
     url = override or (f"https://api.github.com/repos/{_update_repo()}/"
                        "releases/latest")
+    if not _is_secure_update_url(url):
+        raise ValueError("update release URL must use HTTPS")
     request = urllib.request.Request(
         url, headers={"User-Agent": f"tdox/{VERSION}",
                       "Accept": "application/vnd.github+json"})
@@ -1200,7 +1202,7 @@ def fetch_latest_release(timeout: float = 8.0) -> Optional[dict]:
               if isinstance(asset, dict)}
     source = assets.get("Tdox.py") or {}
     source_url = str(source.get("browser_download_url") or "").strip()
-    if not _is_http_url(source_url):
+    if not _is_secure_update_url(source_url):
         return None
     tag = str(data.get("tag_name") or data.get("name") or "release").strip()
     if not tag:
@@ -1223,8 +1225,11 @@ def fetch_latest_commit(timeout: float = 8.0) -> dict:
             release = None
         if release:
             return release
+    url = _update_api_url()
+    if not _is_secure_update_url(url):
+        raise ValueError("update URL must use HTTPS")
     request = urllib.request.Request(
-        _update_api_url(),
+        url,
         headers={"User-Agent": f"tdox/{VERSION}",
                  "Accept": "application/vnd.github+json"})
     with _update_open(request, timeout) as response:
@@ -1267,8 +1272,11 @@ def validate_update_source(source: str) -> str:
 def download_update(sha: str, timeout: float = 15.0,
                     source_url: Optional[str] = None) -> Tuple[str, str]:
     """Download Tdox.py and compile it before returning the source."""
+    url = source_url or _update_raw_url(sha)
+    if not _is_secure_update_url(url):
+        raise ValueError("update URL must use HTTPS")
     request = urllib.request.Request(
-        source_url or _update_raw_url(sha),
+        url,
         headers={"User-Agent": f"tdox/{VERSION}",
                  "Cache-Control": "no-cache"})
     with _update_open(request, timeout) as response:
@@ -1692,6 +1700,16 @@ def _is_http_url(url: str) -> bool:
     return p.scheme in ("http", "https") and bool(p.netloc)
 
 
+def _is_secure_update_url(url: str) -> bool:
+    """Updates use HTTPS. Plain HTTP is allowed only for loopback tests."""
+    if not _is_http_url(url):
+        return False
+    p = urlparse(url)
+    if (p.scheme or "").lower() == "https":
+        return True
+    return (p.hostname or "").lower() in ("localhost", "127.0.0.1", "::1")
+
+
 def _host_key(netloc: str) -> str:
     host = (netloc or "").split("@")[-1].split(":")[0].lower().rstrip(".")
     return host[4:] if host.startswith("www.") else host
@@ -1716,7 +1734,7 @@ def _name_in(username: str, text: str) -> bool:
 
 def _contains_any(text: str, needles: Iterable[str]) -> bool:
     low = (text or "").lower()
-    return any(n in low for n in needles if n)
+    return any(str(n).lower() in low for n in needles if n)
 
 
 def _json_error(body: str) -> bool:
@@ -2885,6 +2903,14 @@ def filter_sites(sites: Iterable[dict]) -> List[dict]:
     return out
 
 
+def _custom_text_list(value) -> List[str]:
+    if isinstance(value, str):
+        return [value] if value else []
+    if not isinstance(value, list):
+        return []
+    return [v for v in value if isinstance(v, str) and v]
+
+
 def load_custom_sites(path: str) -> List[dict]:
     try:
         data = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
@@ -2897,23 +2923,34 @@ def load_custom_sites(path: str) -> List[dict]:
         return []
     out = []
     for item in data:
-        if not isinstance(item, dict) or not item.get("name") or not item.get("url_tpl"):
+        if not isinstance(item, dict):
             continue
-        tpl = str(item["url_tpl"])
+        name = item.get("name")
+        tpl = item.get("url_tpl")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if not isinstance(tpl, str) or not tpl.strip():
+            continue
+        name, tpl = name.strip(), tpl.strip()
         if "{username}" not in tpl and "{u}" not in tpl:
             continue
+        raw_headers = item.get("headers")
+        raw_payload = item.get("payload")
+        headers = ({str(k): str(v) for k, v in raw_headers.items()
+                    if k is not None and v is not None}
+                   if isinstance(raw_headers, dict) else {})
         out.append({
-            "name": str(item["name"]),
+            "name": name,
             "url_tpl": tpl,
-            "url_main": str(item.get("url_main", "")),
-            "probe_tpl": str(item.get("probe_tpl", "")),
-            "check": str(item.get("check", "status")),
-            "presence": list(item.get("presence") or []),
-            "absence": list(item.get("absence") or []),
-            "category": str(item.get("category", "other")),
-            "method": str(item.get("method", "GET")).upper(),
-            "headers": dict(item.get("headers") or {}),
-            "payload": dict(item.get("payload") or {}),
+            "url_main": str(item.get("url_main") or ""),
+            "probe_tpl": str(item.get("probe_tpl") or ""),
+            "check": str(item.get("check") or "status"),
+            "presence": _custom_text_list(item.get("presence")),
+            "absence": _custom_text_list(item.get("absence")),
+            "category": str(item.get("category") or "other"),
+            "method": str(item.get("method") or "GET").upper(),
+            "headers": headers,
+            "payload": raw_payload if isinstance(raw_payload, dict) else {},
         })
     return out
 
