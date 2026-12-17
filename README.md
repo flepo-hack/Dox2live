@@ -995,7 +995,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-814 tests cover source paths, tiers, similar-handle scoring, stricter
+977 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1025,3 +1025,9 @@ with wrong-user rejection, reports and exports, CSV injection guards,
 webhook URL checks, the database, the tool registry and CLI dispatch.
 v67 adds custom-site file validation, HTTPS-only remote update URLs with
 loopback-only HTTP, CI runner and dependency checks, and docs count checks.
+v68 adds interactive-console tests for menu dispatch, case actions, new
+investigations, batch, monitor, case browsing and settings. v69 covers
+Spotify parsing, tokens, cache and lookup, plus Discord profile, public,
+connection, risk and username-search paths. v70 covers Steam, HTTP
+headers, Hacker News mentions, Duolingo, Codewars, Hugging Face socials
+and avatar correlation.

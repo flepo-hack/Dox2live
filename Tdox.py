@@ -4753,8 +4753,10 @@ async def steam_full(session, target, stream, limiter=None):
     for link in steam_bio_links(info.get("summary_html") or summary):
         if link not in links:
             links.append(link)
-    handles = [name for name in (persona, vanity)
-               if name and USERNAME_RE.fullmatch(name)]
+    handles = []
+    for name in (persona, vanity):
+        if name and USERNAME_RE.fullmatch(name) and name not in handles:
+            handles.append(name)
     parts = []
     if persona:
         parts.append(f"persona={persona}")
@@ -4997,8 +4999,15 @@ def spotify_initial_state(body: str, userid: str) -> dict:
         data = json.loads(decoded.decode("utf-8", "ignore"))
     except PARSE_ERRORS:
         return {}
-    entity = (((data.get("entities") or {}).get("items") or {})
-              .get(f"spotify:user:{userid}")) or {}
+    if not isinstance(data, dict):
+        return {}
+    entities = data.get("entities")
+    if not isinstance(entities, dict):
+        return {}
+    items = entities.get("items")
+    if not isinstance(items, dict):
+        return {}
+    entity = items.get(f"spotify:user:{userid}") or {}
     return entity if isinstance(entity, dict) else {}
 
 
@@ -5248,8 +5257,13 @@ async def _spotify_profile_json(session, userid: str, token: str):
 
 
 def spotify_parse_profile(data: dict) -> dict:
+    if not isinstance(data, dict):
+        return {}
     playlists = []
-    for row in (data.get("public_playlists") or [])[:10]:
+    raw_playlists = data.get("public_playlists")
+    if not isinstance(raw_playlists, list):
+        raw_playlists = []
+    for row in raw_playlists[:10]:
         if isinstance(row, dict) and row.get("name"):
             playlists.append(str(row["name"])[:60])
     image = str(data.get("image_url") or "")
@@ -5257,7 +5271,7 @@ def spotify_parse_profile(data: dict) -> dict:
         image = "https://i.scdn.co/image/" + image.split(":")[-1]
     elif not image.startswith("https://"):
         image = ""
-    return {
+    info = {
         "name": str(data.get("name") or "")[:80],
         "verified": bool(data.get("is_verified")),
         "followers": data.get("followers_count"),
@@ -5272,6 +5286,14 @@ def spotify_parse_profile(data: dict) -> dict:
         "artists": [],
         "country": "",
     }
+    if not (info["name"] or info["uri"] or info["account_id"]
+            or info["playlist_names"] or info["image"]
+            or info["followers"] is not None
+            or info["following"] is not None
+            or info["playlists"] is not None
+            or info["verified"] or info["has_image"]):
+        return {}
+    return info
 
 
 def spotify_userid(value: str) -> str:
@@ -5329,7 +5351,9 @@ async def spotify_lookup(session, userid, stream):
         entity = spotify_initial_state(body, userid) if body else {}
         counts = spotify_counts(body) if body else {}
         if entity or counts:
-            playlists = entity.get("publicPlaylistsV2") or {}
+            playlists = entity.get("publicPlaylistsV2")
+            if not isinstance(playlists, dict):
+                playlists = {}
             info = {
                 "name": str(entity.get("name") or "")[:80],
                 "followers": counts.get("followers", ""),
@@ -5379,22 +5403,33 @@ async def _lookup_connection(session, ctype, name, cid, stream):
             target = name
         hits.extend(await youtube_about(session, target, stream))
     elif tl in ("twitter", "x"):
-        h = Hit("discord-link", "social", f"twitter: @{name}",
+        handle = str(name or "").strip().lstrip("@")
+        if not handle or not USERNAME_RE.fullmatch(handle):
+            return hits
+        h = Hit("discord-link", "social", f"twitter: @{handle}",
                 detail="linked via discord",
-                url=f"https://twitter.com/{name}", confidence=85)
+                url=f"https://twitter.com/{handle}", confidence=85)
         await stream.emit(h)
         hits.append(h)
     elif tl == "twitch":
-        h = Hit("discord-link", "social", f"twitch: {name}",
+        handle = str(name or "").strip().lstrip("@")
+        if not handle or not USERNAME_RE.fullmatch(handle):
+            return hits
+        h = Hit("discord-link", "social", f"twitch: {handle}",
                 detail="linked via discord",
-                url=f"https://twitch.tv/{name}", confidence=85)
+                url=f"https://twitch.tv/{handle}", confidence=85)
         await stream.emit(h)
         hits.append(h)
     elif tl == "bluesky":
-        link = connection_url(ctype, name, cid)
-        h = Hit("discord-link", "social", f"bluesky: {name}",
+        handle = str(name or "").strip().lstrip("@")
+        if not handle or not USERNAME_RE.fullmatch(handle):
+            return hits
+        link = connection_url(ctype, handle, cid)
+        if not link:
+            return hits
+        h = Hit("discord-link", "social", f"bluesky: {handle}",
                 detail="linked via discord", url=link, confidence=85,
-                extra={"type": ctype, "name": name,
+                extra={"type": ctype, "name": handle,
                        "links": [link] if link else []})
         await stream.emit(h)
         hits.append(h)
@@ -5525,12 +5560,14 @@ async def discord_profile_full(session, user_id, stream,
 
     created = snowflake_created(user_id)
     if created is not None:
-        hits.append(Hit("snowflake", "discord", "account created",
-                        detail=created.strftime("%Y-%m-%d %H:%M:%S UTC"),
-                        confidence=100,
-                        extra={"iso": created.isoformat(),
-                               "age_days": (datetime.now(timezone.utc)
-                                            - created).days}))
+        snow_hit = Hit("snowflake", "discord", "account created",
+                       detail=created.strftime("%Y-%m-%d %H:%M:%S UTC"),
+                       confidence=100,
+                       extra={"iso": created.isoformat(),
+                              "age_days": (datetime.now(timezone.utc)
+                                           - created).days})
+        await stream.emit(snow_hit)
+        hits.append(snow_hit)
 
     profile = None
     for ep in (f"https://discord.com/api/v9/users/{user_id}/profile",
@@ -5548,18 +5585,29 @@ async def discord_profile_full(session, user_id, stream,
         except NET_PARSE_ERRORS as exc:
             debug_log("discord profile", exc)
             continue
-    if not profile:
+    if not isinstance(profile, dict) or not profile:
         return hits
 
-    user = profile.get("user", {})
-    uname = user.get("username", user_id)
-    gname = user.get("global_name", "")
-    user_profile = profile.get("user_profile") or {}
-    bio = user_profile.get("bio", "") or ""
-    pronouns = user_profile.get("pronouns", "") or ""
-    badges = [str(b.get("description", "")) for b in
-              (profile.get("badges") or []) if isinstance(b, dict)]
-    mutual_guilds = profile.get("mutual_guilds") or []
+    raw_user = profile.get("user")
+    user = raw_user if isinstance(raw_user, dict) else {}
+    uname = str(user.get("username") or user_id or "")
+    gname = str(user.get("global_name") or "")
+    user_profile = profile.get("user_profile")
+    if not isinstance(user_profile, dict):
+        user_profile = {}
+    bio = str(user_profile.get("bio") or "")
+    pronouns = str(user_profile.get("pronouns") or "")
+    raw_badges = profile.get("badges")
+    badges = []
+    if isinstance(raw_badges, list):
+        for badge in raw_badges:
+            if not isinstance(badge, dict):
+                continue
+            description = str(badge.get("description") or "").strip()
+            if description:
+                badges.append(description)
+    raw_guilds = profile.get("mutual_guilds")
+    mutual_guilds = raw_guilds if isinstance(raw_guilds, list) else []
     parts = [f"global_name={gname}" if gname else "",
              f"bio={bio[:60]}" if bio else "",
              f"pronouns={pronouns}" if pronouns else "",
@@ -5582,7 +5630,10 @@ async def discord_profile_full(session, user_id, stream,
     await stream.emit(hit)
     hits.append(hit)
 
-    connections = profile.get("connected_accounts", []) or []
+    raw_connections = profile.get("connected_accounts")
+    connections = ([conn for conn in raw_connections
+                    if isinstance(conn, dict)]
+                   if isinstance(raw_connections, list) else [])
     if state is not None:
         state["profile"] = profile
         state["user"] = user
@@ -5590,7 +5641,7 @@ async def discord_profile_full(session, user_id, stream,
     for conn in connections:
         ctype = conn.get("type", "?")
         name = conn.get("name", "?")
-        verified = conn.get("verified", False)
+        verified = _as_bool(conn.get("verified", False))
         link = connection_url(ctype, name, str(conn.get("id") or ""))
         hit2 = Hit("discord-connection", "connection", f"{ctype}: {name}",
                    detail=f"verified={verified}  id={conn.get('id', '?')}",
@@ -5636,7 +5687,10 @@ async def discord_username_search(session, username, stream):
         return []
     if not isinstance(guilds, list):
         return []
+    needle = str(username or "").strip().lower()
     for guild in guilds[:50]:
+        if not isinstance(guild, dict) or not guild.get("id"):
+            continue
         try:
             async with session.get(
                     f"https://discord.com/api/v10/guilds/{guild['id']}/members/search",
@@ -5653,16 +5707,25 @@ async def discord_username_search(session, username, stream):
         if not isinstance(members, list):
             continue
         for member in members:
-            user = member.get("user", {})
-            if user.get("username", "").lower() == username.lower():
-                state: dict = {}
-                found = await discord_profile_full(
-                    session, user.get("id"), stream, state)
-                found.extend(await discord_risk_pass(
-                    session, user.get("id"), state.get("user") or user,
-                    state.get("connections") or [],
-                    snowflake_created(user.get("id")), stream))
-                return found
+            if not isinstance(member, dict):
+                continue
+            user = member.get("user")
+            if not isinstance(user, dict):
+                continue
+            uname = user.get("username")
+            if not isinstance(uname, str) or uname.lower() != needle:
+                continue
+            user_id = user.get("id")
+            if not user_id:
+                continue
+            state: dict = {}
+            found = await discord_profile_full(
+                session, user_id, stream, state)
+            found.extend(await discord_risk_pass(
+                session, user_id, state.get("user") or user,
+                state.get("connections") or [],
+                snowflake_created(user_id), stream))
+            return found
     return []
 
 def discord_risk_flags(user: dict, connections: List[dict],
@@ -5674,7 +5737,8 @@ def discord_risk_flags(user: dict, connections: List[dict],
     if not isinstance(connections, list):
         connections = []
     unverified = [c for c in connections
-                  if isinstance(c, dict) and not c.get("verified")]
+                  if isinstance(c, dict)
+                  and not _as_bool(c.get("verified"))]
     if unverified:
         flags.append(("unverified-links", min(20, 5 * len(unverified)),
                       f"{len(unverified)} connected account(s) not verified"))
@@ -5773,7 +5837,7 @@ async def discord_public_connections(session, user_id,
             continue
         ctype = str(row.get("type") or "?")
         name = str(row.get("name") or "?")
-        verified = bool(row.get("verified"))
+        verified = _as_bool(row.get("verified"))
         link = connection_url(ctype, name, str(row.get("id") or ""))
         hit = Hit("discord-connection", "connection", f"{ctype}: {name}",
                   detail=f"verified={verified}  id={row.get('id', '?')}",
@@ -5791,12 +5855,17 @@ async def discord_risk_pass(session, user_id, user, connections, created,
                             stream) -> List[Hit]:
     """Score public risk and sniff leaks for a Discord id."""
     hits: List[Hit] = []
+    user = user if isinstance(user, dict) else {}
+    if isinstance(connections, list):
+        connections = [conn for conn in connections if isinstance(conn, dict)]
+    else:
+        connections = []
     if not user and not connections:
         # No profile and no links means there is nothing to score. Emitting
         # default-avatar or no-links here turned missing accounts into hits.
         return hits
-    is_bot = bool((user or {}).get("bot"))
-    flags = discord_risk_flags(user or {}, connections or [], created)
+    is_bot = bool(user.get("bot"))
+    flags = discord_risk_flags(user, connections, created)
     if is_bot:
         flags = [flag for flag in flags if flag[0] == "bot-account"]
     for name, weight, detail in flags:
@@ -5807,7 +5876,7 @@ async def discord_risk_pass(session, user_id, user, connections, created,
         await stream.emit(hit)
         hits.append(hit)
 
-    username = str((user or {}).get("username") or "")
+    username = str(user.get("username") or "")
     breach_hits: List[Hit] = []
     weak_attribution = False
     if username and not is_bot and len(username) >= 5:
@@ -5815,7 +5884,7 @@ async def discord_risk_pass(session, user_id, user, connections, created,
         weak_attribution = True
         rows = await hudson_rock_username(session, username, stream)
         rows.extend(await leakcheck(session, username, stream))
-        for conn in connections or []:
+        for conn in connections:
             linked = str(conn.get("name") or "")
             if linked and linked.lower() != username.lower() \
                     and len(linked) >= 5:
@@ -5863,20 +5932,24 @@ async def discord_id_full(session, user_id, stream):
         user, public_hits = await discord_public_lookup(session, user_id,
                                                         stream)
         hits.extend(public_hits)
+    follow_connections = False
     if not connections:
         connections, link_hits = await discord_public_connections(
             session, user_id, stream)
         hits.extend(link_hits)
+        follow_connections = bool(connections)
 
     if not user and not connections:
         sys.stderr.write(
             "  discord: no public profile visible. add a token: "
             "tdox --save-token\n")
         return []
-    # A public Discord connection is an identifier. Follow it at once, so a
-    # linked Steam or Roblox account is read without waiting for --trace.
-    if not state.get("user"):
+    # Token-profile connections were already followed inside profile_full.
+    # Public connections are new identifiers, so follow them here at once.
+    if follow_connections:
         for conn in connections:
+            if not isinstance(conn, dict):
+                continue
             try:
                 hits.extend(await _lookup_connection(
                     session, conn.get("type"), conn.get("name"),
@@ -6681,8 +6754,12 @@ def parse_codewars(data: Any, username: str = "") -> dict:
     clan = str(data.get("clan") or "")
     if clan.lower() in ("none", "null"):
         clan = ""
-    skills = [str(skill) for skill in (data.get("skills") or [])
-              if str(skill).strip()]
+    raw_skills = data.get("skills")
+    skills = []
+    if isinstance(raw_skills, list):
+        for skill in raw_skills:
+            if isinstance(skill, str) and skill.strip():
+                skills.append(skill.strip())
     challenges = data.get("codeChallenges") if isinstance(
         data.get("codeChallenges"), dict) else {}
     return {"username": uname, "name": str(data.get("name") or ""),
@@ -6886,29 +6963,47 @@ def parse_hf_socials(data: Any) -> dict:
 def hf_social_links(handles: dict) -> List[str]:
     """Profile URLs for the social handles of a Hugging Face account."""
     links: List[str] = []
-    for key, value in (handles or {}).items():
+    if not isinstance(handles, dict):
+        return links
+    for key, value in handles.items():
+        key = str(key or "").strip().lower()
         value = str(value or "").strip()
         if not value:
             continue
-        if value.startswith("http"):
+        if _is_http_url(value):
             url = value
         elif key in ("twitter", "x"):
+            if not USERNAME_RE.fullmatch(value):
+                continue
             url = "https://x.com/" + value
         elif key == "github":
+            if not USERNAME_RE.fullmatch(value):
+                continue
             url = "https://github.com/" + value
         elif key == "linkedin":
+            if not USERNAME_RE.fullmatch(value):
+                continue
             url = "https://www.linkedin.com/in/" + value
         elif key == "bluesky":
+            if not USERNAME_RE.fullmatch(value):
+                continue
             url = "https://bsky.app/profile/" + value
         elif key == "instagram":
+            if not USERNAME_RE.fullmatch(value):
+                continue
             url = "https://www.instagram.com/" + value
         elif key == "youtube":
+            if not USERNAME_RE.fullmatch(value):
+                continue
             url = "https://www.youtube.com/@" + value
         elif key in ("website", "homepage", "url"):
-            url = value if "://" in value else "https://" + value
+            if "://" in value or not DOMAIN_RE.fullmatch(
+                    value.split("/", 1)[0].lower()):
+                continue
+            url = "https://" + value
         else:
             continue
-        if url.startswith("http") and url not in links:
+        if _is_http_url(url) and url not in links:
             links.append(url[:140])
     return links
 
@@ -7362,19 +7457,22 @@ async def roblox_any(session, target, stream, limiter=None):
 
 async def avatar_correlation(session, hits, stream, limiter=None):
     candidates = []
-    seen = set()
     for hit in hits:
         url = (hit.extra or {}).get("avatar")
-        if isinstance(url, str) and url.startswith("https://") and url not in seen:
-            seen.add(url)
+        if isinstance(url, str) and url.startswith("https://"):
             candidates.append((hit, url))
     groups: Dict[str, List[str]] = {}
+    hashes: Dict[str, Tuple[str, int]] = {}
     for hit, url in candidates[:6]:
-        digest, size = await fetch_image_hash(session, url, limiter)
+        if url not in hashes:
+            hashes[url] = await fetch_image_hash(session, url, limiter)
+        digest, size = hashes[url]
         if not digest:
             continue
-        hit.extra["avatar_hash"] = digest
-        hit.extra["avatar_size"] = size
+        extra = hit.extra if isinstance(hit.extra, dict) else {}
+        extra["avatar_hash"] = digest
+        extra["avatar_size"] = size
+        hit.extra = extra
         groups.setdefault(digest, []).append(hit.source)
     out = []
     for digest, sources in groups.items():
@@ -8469,9 +8567,11 @@ async def hn_mentions(session, value, stream, limiter=None):
         limiter=limiter, timeout=20)
     if not isinstance(data, dict):
         return []
+    raw_hits = data.get("hits")
+    items = raw_hits if isinstance(raw_hits, list) else []
     authors: List[str] = []
     stories: List[int] = []
-    for item in data.get("hits") or []:
+    for item in items:
         if not isinstance(item, dict):
             continue
         author = str(item.get("author") or "").strip()
@@ -8481,7 +8581,7 @@ async def hn_mentions(session, value, stream, limiter=None):
             story = int(item.get("story_id") or 0)
         except (TypeError, ValueError):
             story = 0
-        if story and story not in stories:
+        if story > 0 and story not in stories:
             stories.append(story)
     if not authors:
         return []
@@ -8489,13 +8589,16 @@ async def hn_mentions(session, value, stream, limiter=None):
         total = int(data.get("nbHits") or 0)
     except (TypeError, ValueError):
         total = 0
-    parts = [f"mentions={total or len(authors)}",
+    if total < 0:
+        total = 0
+    mentions = total or len(authors)
+    parts = [f"mentions={mentions}",
              "by=" + ", ".join(authors[:4])]
     hit = Hit("hn-mention", "mention", query,
               detail="mention, not proof  " + "  ".join(parts),
               url=f"https://hn.algolia.com/?q={quote(query, safe='')}",
               confidence=55,
-              extra={"mentions": total or len(authors),
+              extra={"mentions": mentions,
                      "usernames": authors[:6], "stories": stories[:5],
                      "query": query})
     await stream.emit(hit)
@@ -15600,7 +15703,7 @@ def _case_actions(conn, case: Case, pin: bool = True) -> None:
             _pause()
         elif action == "e":
             _export_menu(conn, case)
-        elif action == "p":
+        elif action == "p" and pin:
             value = _ask("  hit index › ")
             try:
                 pin_hit(case, int(value))
@@ -15640,7 +15743,8 @@ def _new_investigation(conn) -> None:
     print(f"\n  target   {target}  ({target_type})")
     print(f"  registry {'full' if full else 'bundle'} · limit "
           f"{top or 'all'} · variants {variants}")
-    if (_ask("  start? [Y/n] › ") or "y").lower() not in ("y", "yes"):
+    confirm = _ask("  start? [Y/n] › ")
+    if confirm is None or confirm.lower() not in ("", "y", "yes"):
         return
     old = (CFG.full, CFG.no_bundle, CFG.top, CFG.variants)
     CFG.full, CFG.no_bundle, CFG.top, CFG.variants = full, False, top, variants
@@ -15774,9 +15878,12 @@ def _open_case(conn, query: str = "") -> None:
             _open_case(conn, query)
             return
         try:
-            case = cases[int(choice) - 1]
-        except (ValueError, IndexError):
+            number = int(choice)
+        except ValueError:
             continue
+        if not 1 <= number <= len(cases):
+            continue
+        case = cases[number - 1]
         render_board(case)
         _case_actions(conn, case)
 
