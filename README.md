@@ -1081,7 +1081,8 @@ Precedence: command line, then environment, then the file. Environment:
 `TDOX_CATEGORIES`, `TDOX_INCLUDE`, `TDOX_EXCLUDE`, `TDOX_DATA_DIR`,
 `TDOX_WEBHOOK`, `TDOX_OFFLINE`, `TDOX_QUIET`, `TDOX_VERBOSE`,
 `TDOX_STRICT`, `DISCORD_USER_TOKEN`, `SPOTIFY_TOKEN`, `GITHUB_TOKEN`,
-`HIBP_API_KEY`, `EMAILREP_API_KEY`, `STEAM_API_KEY`, `STEAM_COOKIE`.
+`HIBP_API_KEY`, `EMAILREP_API_KEY`, `STEAM_API_KEY`, `STEAM_COOKIE`,
+`RIOT_API_KEY`, `RIOT_REGION` (default `europe`).
 The Steam key is free and only unlocks the friends list. The profile, old
 names, groups and commenters need no key. `STEAM_COOKIE` is your own
 `steamcommunity.com` cookie; it reads the friends page that Steam shows to
@@ -1168,7 +1169,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1154 tests cover source paths, tiers, similar-handle scoring, stricter
+1171 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1241,4 +1242,14 @@ links and Markdown), wrong-handle and error-page rejection, exact GitHub
 commit author-email matching, the marked unverified user-index fallback,
 organization accounts kept as contacts instead of person names, removing
 phone digits from LeakCheck and its tool kinds, public Telegram search in
-phone scans, and direct phone/IP menu keys.
+phone scans, and direct phone/IP menu keys. v78 chains every lookup into
+what it found: Discord GitHub connections also run `github_identity` (commit,
+GPG and SSH data), Twitch/TikTok/Bluesky connections fetch their real
+profiles, Riot/League connections parse `name#tag` and use the official
+account API when `RIOT_API_KEY` (and optional `RIOT_REGION`) is set. Full
+names from strong hits are matched against exact GitHub profile names
+(`github-name`, kept as a lead), `extra` IPs and phones pivot, web pages
+extract visible, JSON-LD and `tel:` phone numbers, phone lookups include
+Telegram search, platform footer accounts are not attributed to a person,
+and `--dossier`, `--tool`, direct menu lookups and normal runs share the
+same bounded `chain_enrich` pivot (30 hints / 8 links, deep 60 / 16).

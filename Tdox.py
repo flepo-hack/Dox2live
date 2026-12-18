@@ -7190,24 +7190,94 @@ async def discord_lookup(session, value, stream, limiter=None):
             hits.extend(_tag_connection_results(
                 found, conn.get("type"), conn.get("name"),
                 _as_bool(conn.get("verified"))))
-    out: List[Hit] = []
-    seen = set()
-    for hit in hits:
-        if not isinstance(hit, Hit):
-            continue
-        key = (hit.source, hit.title)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(hit)
+    return dedupe_hits(hit for hit in hits if isinstance(hit, Hit))
+
+
+def parse_riot_connection(name, cid="") -> dict:
+    """Split a Discord Riot/League connection name into game name and tag."""
+    raw = str(name or "").strip()
+    if "#" in raw:
+        game, tag = raw.rsplit("#", 1)
+    else:
+        game, tag = raw, ""
+    game = game.strip()
+    tag = tag.strip()
+    out = {"game_name": game, "tag_line": tag,
+           "riot_id": (game + "#" + tag) if game and tag else game,
+           "puuid": str(cid or "").strip()}
     return out
 
 
-async def _lookup_connection(session, ctype, name, cid, stream):
+async def riot_connection_lookup(session, ctype, name, cid, stream,
+                                  limiter=None):
+    """Public Riot ID from a Discord connection. Uses RIOT_API_KEY if set."""
+    info = parse_riot_connection(name, cid)
+    game, tag = info["game_name"], info["tag_line"]
+    key = os.environ.get("RIOT_API_KEY", "").strip()
+    if key and game and tag:
+        regions = []
+        for region in (os.environ.get("RIOT_REGION", "europe"),
+                       "europe", "americas", "asia"):
+            region = str(region or "").strip().lower()
+            if region and region not in regions:
+                regions.append(region)
+        for region in regions:
+            data = await _json_page(
+                session,
+                f"https://{region}.api.riotgames.com/riot/account/v1/"
+                f"accounts/by-riot-id/{quote(game, safe='')}/"
+                f"{quote(tag, safe='')}",
+                headers={**HEADERS, "X-Riot-Token": key},
+                limiter=limiter, timeout=15)
+            if not isinstance(data, dict) or not data.get("puuid"):
+                continue
+            gname = str(data.get("gameName") or game).strip()
+            tline = str(data.get("tagLine") or tag).strip()
+            puuid = str(data.get("puuid") or "").strip()
+            extra = {"type": ctype, "name": name, "id": cid,
+                     "riot_id": (gname + "#" + tline
+                                 if gname and tline else gname),
+                     "game_name": gname, "tag_line": tline,
+                     "riot_puuid": puuid, "display_name": gname,
+                     "links": []}
+            handle = _clean_handle(gname)
+            if handle:
+                extra["username"] = handle
+                extra["usernames"] = [handle]
+            hit = Hit("riot", "profile:gaming",
+                      (gname + "#" + tline) if gname and tline else gname,
+                      detail=(f"riot_id={extra['riot_id']}  "
+                              f"puuid={puuid[:12]}"),
+                      confidence=88, extra=extra)
+            await stream.emit(hit)
+            return [hit]
+    link = connection_url(ctype, name, cid)
+    extra = {"type": ctype, "name": name, "id": cid,
+             "riot_id": info["riot_id"], "game_name": game,
+             "tag_line": tag, "connection_id": info["puuid"],
+             "display_name": game, "links": [link] if link else []}
+    handle = _clean_handle(game)
+    if handle:
+        extra["username"] = handle
+        extra["usernames"] = [handle]
+    hit = Hit("discord-link", "social", f"{ctype}: {name}",
+              detail=f"linked via discord  riot_id={info['riot_id']}  id={cid}",
+              url=link, confidence=80, extra=extra)
+    await stream.emit(hit)
+    return [hit]
+
+
+async def _lookup_connection(session, ctype, name, cid, stream,
+                              limiter=None):
     hits = []
     tl = (ctype or "").lower()
     if tl == "github":
         hits.extend(await github_full(session, name, stream))
+        try:
+            # GitHub publish commit emails, GPG emails and social links here.
+            hits.extend(await github_identity(session, name, stream))
+        except Exception as exc:
+            debug_log("discord github identity", exc)
     elif tl == "steam":
         hits.extend(await steam_lookup(session, cid or name, stream))
     elif tl == "reddit":
@@ -7275,26 +7345,63 @@ async def _lookup_connection(session, ctype, name, cid, stream):
         handle = str(name or "").strip().lstrip("@")
         if not handle or not USERNAME_RE.fullmatch(handle):
             return hits
-        h = Hit("discord-link", "social", f"twitch: {handle}",
-                detail="linked via discord",
-                url=f"https://twitch.tv/{handle}", confidence=85)
-        await stream.emit(h)
-        hits.append(h)
+        try:
+            hits.extend(await twitch_full(session, handle, stream))
+        except Exception as exc:
+            debug_log("discord twitch lookup", exc)
+        if not hits:
+            h = Hit("discord-link", "social", f"twitch: {handle}",
+                    detail="linked via discord",
+                    url=f"https://twitch.tv/{handle}", confidence=85,
+                    extra={"type": ctype, "name": handle,
+                           "links": [f"https://twitch.tv/{handle}"]})
+            await stream.emit(h)
+            hits.append(h)
     elif tl == "bluesky":
         handle = str(name or "").strip().lstrip("@")
         if not handle or not USERNAME_RE.fullmatch(handle):
             return hits
-        link = connection_url(ctype, handle, cid)
-        if not link:
+        probe = (handle[:-len(".bsky.social")]
+                 if handle.lower().endswith(".bsky.social") else handle)
+        try:
+            if probe and USERNAME_RE.fullmatch(probe):
+                hits.extend(await bluesky(session, probe, stream,
+                                          limiter=limiter))
+        except Exception as exc:
+            debug_log("discord bluesky lookup", exc)
+        if not hits:
+            link = connection_url(ctype, handle, cid)
+            if not link:
+                return hits
+            h = Hit("discord-link", "social", f"bluesky: {handle}",
+                    detail="linked via discord", url=link, confidence=85,
+                    extra={"type": ctype, "name": handle,
+                           "links": [link] if link else []})
+            await stream.emit(h)
+            hits.append(h)
+    elif tl == "tiktok":
+        handle = str(name or "").strip().lstrip("@")
+        if not handle or not USERNAME_RE.fullmatch(handle):
             return hits
-        h = Hit("discord-link", "social", f"bluesky: {handle}",
-                detail="linked via discord", url=link, confidence=85,
-                extra={"type": ctype, "name": handle,
-                       "links": [link] if link else []})
-        await stream.emit(h)
-        hits.append(h)
+        try:
+            hits.extend(await tiktok_lookup(session, handle, stream,
+                                            limiter=limiter))
+        except Exception as exc:
+            debug_log("discord tiktok lookup", exc)
+        if not hits:
+            link = connection_url(ctype, handle, cid)
+            h = Hit("discord-link", "social", f"tiktok: {handle}",
+                    detail=f"linked via discord  id={cid}", url=link,
+                    confidence=80,
+                    extra={"type": ctype, "name": handle,
+                           "links": [link] if link else []})
+            await stream.emit(h)
+            hits.append(h)
+    elif tl in ("leagueoflegends", "riot"):
+        hits.extend(await riot_connection_lookup(
+            session, ctype, name, cid, stream, limiter))
     elif tl in ("xbox", "playstation", "battlenet", "epicgames",
-                "tiktok", "crunchyroll", "leagueoflegends"):
+                "crunchyroll"):
         link = connection_url(ctype, name, cid)
         h = Hit("discord-link", "social", f"{ctype}: {name}",
                 detail=f"linked via discord  id={cid}", url=link,
@@ -7850,16 +7957,7 @@ async def discord_id_full(session, user_id, stream):
                 _as_bool(conn.get("verified"))))
     hits.extend(await discord_risk_pass(
         session, user_id, user, connections, created, stream))
-
-    seen = set()
-    out: List[Hit] = []
-    for hit in hits:
-        key = (hit.source, hit.title)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(hit)
-    return out
+    return dedupe_hits(hit for hit in hits if isinstance(hit, Hit))
 
 
 _GITHUB_BUDGET = {"remaining": None, "at": 0.0}
@@ -11057,6 +11155,74 @@ async def github_email_search(session, email, stream, limiter=None):
     return []
 
 
+async def person_name_search(session, name, stream, limiter=None):
+    """Exact full-name GitHub profiles found by public user search.
+
+    A matching name alone is not proof: every hit stays a handle lead.
+    """
+    wanted = _pivot_person_name(name)
+    needle = _normalise_person_name(wanted)
+    if not wanted or not needle:
+        return []
+    headers = {**HEADERS, "Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = await _json_page(
+        session, "https://api.github.com/search/users",
+        params={"q": f'"{wanted}" in:full_name', "per_page": 10},
+        headers=headers, limiter=limiter)
+    items = data.get("items") if isinstance(data, dict) else None
+    hits: List[Hit] = []
+    for item in (items[:4] if isinstance(items, list) else []):
+        login = str((item or {}).get("login") or "").strip()
+        if not login:
+            continue
+        profile = await _json_page(
+            session,
+            "https://api.github.com/users/" + quote(login, safe=""),
+            headers=headers, limiter=limiter)
+        if not isinstance(profile, dict):
+            continue
+        pname = str(profile.get("name") or "").strip()
+        if _normalise_person_name(pname) != needle:
+            continue
+        company = str(profile.get("company") or "").strip().lstrip("@")[:60]
+        location = str(profile.get("location") or "").strip()[:60]
+        email = str(profile.get("email") or "").strip().lower()
+        blog = str(profile.get("blog") or "").strip()
+        links: List[str] = []
+        if blog:
+            if "://" not in blog:
+                blog = "https://" + blog.lstrip("/")
+            if blog.startswith("http"):
+                links.append(blog)
+        twitter = str(profile.get("twitter_username") or "").strip().lstrip("@")
+        if twitter:
+            links.append("https://x.com/" + twitter)
+        parts = ["name match on GitHub (lead, not proof)",
+                 f"github={login}", "name=" + pname[:40]]
+        if company:
+            parts.append("company=" + company)
+        if location:
+            parts.append("location=" + location)
+        if email:
+            parts.append("email=" + email)
+        hit = Hit("github-name", "identity", login, detail="  ".join(parts),
+                  url=str(profile.get("html_url")
+                          or f"https://github.com/{login}"),
+                  confidence=72, scope="handle",
+                  extra={"login": login, "username": login,
+                         "usernames": [login], "name": pname,
+                         "company": company, "location": location,
+                         "bio": str(profile.get("bio") or ""),
+                         "blog": blog, "email": email, "links": links,
+                         "name_match": wanted, "weak_link": True})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
+
+
 async def http_headers(session, url, stream, limiter=None):
     """Status, server, redirects, cookies and security headers of one URL."""
     if not _is_http_url(url):
@@ -12268,16 +12434,16 @@ async def ip_lookup(session, target, stream, limiter=None):
     return hits
 
 
-PIVOT_CAPS = {"email": 4, "name": 2, "ip": 4, "domain": 4,
-              "steam": 2, "roblox": 2, "url": 2, "phone": 1,
+PIVOT_CAPS = {"email": 5, "name": 3, "person": 2, "ip": 5, "domain": 5,
+              "steam": 3, "roblox": 2, "url": 4, "phone": 2,
               "wallet": 1, "discord_id": 2}
 PIVOT_IP_SKIP = {"mail-ip", "urlscan-ip", "spf-ip", "dnsbl", "ptr",
                  "rdap", "rdap-ip", "origin-check"}
 # Abuse and policy mailboxes are infrastructure, not the target's mailbox.
 PIVOT_EMAIL_SKIP = {"rdap-ip", "rdap", "email-policy", "mail-ip", "dns"}
-PIVOT_CAPS_DEEP = {"email": 10, "name": 4, "ip": 10, "domain": 8,
-                   "steam": 5, "roblox": 5, "url": 4, "phone": 2,
-                   "wallet": 3, "discord_id": 4}
+PIVOT_CAPS_DEEP = {"email": 12, "name": 6, "person": 4, "ip": 10,
+                   "domain": 8, "steam": 5, "roblox": 5, "url": 8,
+                   "phone": 4, "wallet": 3, "discord_id": 4}
 
 
 def _trace_email_valid(email: Any, allow_role: bool = False) -> str:
@@ -12325,12 +12491,30 @@ def _hit_is_lead(hit: Hit) -> bool:
     return hit.source in ("discord-pivot", "email-pivot", "auto-pivot")
 
 
+def _pivot_person_name(value: Any, handle: str = "") -> str:
+    """A full human name with at least two tokens; single handles are skipped."""
+    text = _identity_name(value, handle)
+    if not text or not 4 <= len(text) <= 60:
+        return ""
+    tokens = [tok for tok in text.split() if re.search(r"[^\W\d_]", tok)]
+    if not 2 <= len(tokens) <= 5:
+        return ""
+    if any(tok.lower().strip(".,'") in IDENTITY_SKIP for tok in tokens):
+        return ""
+    return text
+
+
+def _normalise_person_name(value: Any) -> str:
+    text = re.sub(r"[^\w\s]", " ", str(value or "").casefold())
+    return " ".join(text.split())
+
+
 def _pivot_buckets(hits: Iterable[Hit]) -> dict:
     """Emails, names, IPs, domains and bio links that hits already published."""
-    buckets: Dict[str, List[str]] = {"email": [], "name": [], "ip": [],
-                                     "domain": [], "steam": [], "roblox": [],
-                                     "url": [], "phone": [], "wallet": [],
-                                     "discord_id": []}
+    buckets: Dict[str, List[str]] = {"email": [], "name": [], "person": [],
+                                     "ip": [], "domain": [], "steam": [],
+                                     "roblox": [], "url": [], "phone": [],
+                                     "wallet": [], "discord_id": []}
     items = [hit for hit in hits if isinstance(hit, Hit)]
     cdn_ips = _cdn_ips_from_hits(items)
     for hit in items:
@@ -12367,6 +12551,7 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
                     buckets["ip"].append(ip)
         # A name that already went through the grid is not searched again.
         searched = bool(extra.get("via")) or hit.source.endswith("-pivot")
+        handles: List[str] = []
         if not searched:
             for key in ("username", "usernames"):
                 values = extra.get(key)
@@ -12374,6 +12559,43 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
                     handle = _clean_handle(value)
                     if handle and handle not in buckets["name"]:
                         buckets["name"].append(handle)
+                    if handle:
+                        handles.append(handle)
+        for key in ("name", "full_name", "display_name", "global_name",
+                    "realname", "real_name", "names"):
+            values = extra.get(key)
+            for value in values if isinstance(values, list) else [values]:
+                person = _pivot_person_name(
+                    value, handles[0] if handles else "")
+                if person and person not in buckets["person"]:
+                    buckets["person"].append(person)
+        ctype_conn = str(extra.get("type") or "").strip().lower()
+        if hit.source in ("discord-connection", "discord-link") \
+                and ctype_conn in ("leagueoflegends", "riot"):
+            raw = str(extra.get("game_name") or extra.get("name") or "").strip()
+            if "#" in raw and not extra.get("game_name"):
+                raw = raw.split("#", 1)[0]
+            handle = _clean_handle(raw)
+            if not searched and handle and handle not in buckets["name"]:
+                buckets["name"].append(handle)
+            person = _pivot_person_name(raw)
+            if person and person not in buckets["person"]:
+                buckets["person"].append(person)
+        for key in ("ip", "ips", "ip_address", "ipaddress", "client_ip"):
+            values = extra.get(key)
+            for value in values if isinstance(values, list) else [values]:
+                if not isinstance(value, str):
+                    continue
+                raw_ip = value.strip()
+                try:
+                    if not ipaddress.ip_address(raw_ip).is_global:
+                        continue
+                except ValueError:
+                    continue
+                if raw_ip in cdn_ips or _is_edge_ip(raw_ip):
+                    continue
+                if raw_ip not in buckets["ip"]:
+                    buckets["ip"].append(raw_ip)
         for key in ("steam_id", "steamid"):
             value = extra.get(key)
             if isinstance(value, str) and value and value not in buckets["steam"]:
@@ -12387,7 +12609,7 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
             if isinstance(value, str) and SNOWFLAKE_RE.fullmatch(value.strip()) \
                     and value.strip() not in buckets["discord_id"]:
                 buckets["discord_id"].append(value.strip())
-        for key in ("phone", "phones"):
+        for key in ("phone", "phones", "telephone", "telephones"):
             values = extra.get(key)
             for value in values if isinstance(values, list) else [values]:
                 if isinstance(value, str) and PHONE_RE.fullmatch(value.strip()):
@@ -12517,7 +12739,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
                       if target_low.startswith(("http://", "https://"))
                       else target_low)
     seen = {"email": {target_low} if "@" in target_low else set(),
-            "name": {target_low}, "ip": {target_low}, "domain": {target_low},
+            "name": {target_low}, "person": set(),
+            "ip": {target_low}, "domain": {target_low},
             "steam": {target_low}, "roblox": {target_low},
             "phone": ({_trace_key("phone", target_low)}
                       if PHONE_RE.fullmatch(str(target or "").strip())
@@ -12582,11 +12805,12 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             if seen_id:
                 seen[ctype].add(seen_id)
         if done.source == "discord-connection" \
-                and ctype in DISCORD_HANDLED_TYPES:
+                and ctype in DISCORD_HANDLED_TYPES \
+                and ctype not in ("leagueoflegends", "riot"):
             seen_handle = _clean_handle(done.extra.get("name"))
             if seen_handle:
                 seen["name"].add(seen_handle.lower())
-    counts = {"email": 0, "name": 0, "ip": 0, "domain": 0,
+    counts = {"email": 0, "name": 0, "person": 0, "ip": 0, "domain": 0,
               "steam": 0, "roblox": 0, "url": 0, "phone": 0,
               "wallet": 0, "discord_id": 0}
     caps = PIVOT_CAPS_DEEP if CFG.deep else PIVOT_CAPS
@@ -12702,6 +12926,19 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             batch.extend(await identity_pass(session, name, stream, limiter))
             tag(batch, start, f"username {name}", "handle",
                 weak=is_weak("name", name))
+        for person in work.get("person", []):
+            seen["person"].add(_pivot_seen_key("person", person))
+            counts["person"] += 1
+            stream.phase = "pivot:person"
+            stream.note("⟳ pivot full name=" + _clip(person, 50), "33")
+            start = len(batch)
+            try:
+                batch.extend(await person_name_search(session, person,
+                                                      stream, limiter))
+            except Exception as exc:
+                debug_log("person name search", exc)
+            tag(batch, start, f"name {person}", "handle",
+                weak=is_weak("person", person))
         for ip in work.get("ip", []):
             if _is_edge_ip(ip):
                 continue
@@ -12748,6 +12985,8 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             stream.note("⟳ pivot phone=" + phone, "33")
             start = len(batch)
             batch.extend(await phone_full(session, phone, stream, limiter))
+            batch.extend(await telegram_search(session, phone, stream,
+                                               limiter))
             tag(batch, start, f"phone {phone}", "linked",
                 weak=is_weak("phone", phone))
         for wallet in work.get("wallet", []):
@@ -12802,6 +13041,25 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
     await stream.emit(summary)
     pivot_hits.append(summary)
     return pivot_hits
+
+
+async def chain_enrich(session, hits, stream, limiter=None, target="",
+                       target_type="", cap=None, crawl=None):
+    """Chain every public clue from a lookup into the next lookup."""
+    current = [hit for hit in (hits or []) if isinstance(hit, Hit)]
+    if not current or CFG.offline or CFG.fast:
+        return current
+    cap = (60 if CFG.deep else 30) if cap is None else cap
+    crawl = (16 if CFG.deep else 8) if crawl is None else crawl
+    try:
+        stream.phase = "pivot"
+        extra = await auto_pivot(
+            session, current, stream, limiter, cap=cap, crawl=crawl,
+            target=target, target_type=target_type)
+    except Exception as exc:
+        debug_log("chain enrich", exc)
+        extra = []
+    return dedupe_hits(list(current) + list(extra or []))
 
 
 # --------------------------------------------------------------------------
@@ -13352,7 +13610,7 @@ async def trace_node(session, kind, value, stream, limiter=None, deep=False):
         if deep:
             jobs.append(http_headers(session, value, stream, limiter))
     elif kind == "phone":
-        jobs.append(phone_full(session, value, stream, limiter))
+        jobs.append(phone_lookup(session, value, stream, limiter))
     elif kind == "discord_id":
         jobs.append(discord_id_full(session, value, stream))
     elif kind == "steam":
@@ -13572,6 +13830,14 @@ async def phone_full(session, phone, stream, limiter=None):
     # LeakCheck Public accepts email addresses, email hashes and usernames
     # only. Sending phone digits there returns username-prefix matches, not
     # records for this number, so phone stays on real libphonenumber fields.
+    return hits
+
+
+async def phone_lookup(session, target, stream, limiter=None):
+    """Number metadata plus public Telegram channel mentions."""
+    hits = await phone_full(session, target, stream, limiter)
+    if not CFG.offline:
+        hits.extend(await telegram_search(session, target, stream, limiter))
     return hits
 
 
@@ -14139,8 +14405,8 @@ def _add_social(out: dict, kind: str, value: str) -> None:
 
 def _empty_profile(platform: str = "") -> dict:
     return {"platform": platform, "name": "", "bio": "", "location": "",
-            "links": [], "emails": [], "handles": [], "username": "",
-            "avatar": "", "_has_config": False}
+            "links": [], "emails": [], "phones": [], "handles": [],
+            "username": "", "avatar": "", "_has_config": False}
 
 
 def parse_guns_lol(body: str) -> dict:
@@ -14273,14 +14539,27 @@ def parse_generic_profile(body: str, base_url: str = "",
     out["username"] = signals.meta.get("profile:username", "")
     out["avatar"] = signals.meta.get("og:image", "")
     out["links"] = _page_links(body, base_url)
-    out["emails"] = extract_emails(out["bio"] + " " + signals.visible)[:8]
+    visible = signals.visible or ""
+    out["emails"] = extract_emails(out["bio"] + " " + visible)[:8]
+    phone_text = out["bio"] + " " + visible
+    for raw in re.findall(r'"telephone"\s*:\s*"([^"]{5,25})"',
+                          body or ""):
+        phone_text += " " + html.unescape(raw)
+    for raw in re.findall(r'href\s*=\s*["\']tel:([^"\']+)',
+                          body or "", flags=re.I):
+        phone_text += " " + html.unescape(raw)
+    phones: List[str] = []
+    for value in extract_phones(phone_text):
+        if value not in phones:
+            phones.append(value)
+    out["phones"] = phones[:5]
     return out
 
 
 def _merge_profile(primary: dict, fallback: dict) -> dict:
     out = dict(primary or {})
     for key, value in (fallback or {}).items():
-        if key in ("links", "emails", "handles"):
+        if key in ("links", "emails", "phones", "handles"):
             merged = list(out.get(key) or [])
             for item in value or []:
                 if item and item not in merged:
@@ -14331,7 +14610,8 @@ async def solo_lookup(session, username, stream, limiter=None):
               url=f"https://solo.to/{handle}", confidence=88,
               extra={"name": name, "display_name": name, "bio": bio,
                      "location": location, "links": profile["links"][:16],
-                     "emails": [], "usernames": handles[:12],
+                     "emails": [], "phones": [],
+                     "usernames": handles[:12],
                      "username": handle, "platform": "solo.to",
                      "avatar": profile["avatar"]})
     await stream.emit(hit)
@@ -14379,11 +14659,20 @@ async def bio_link_lookup(session, url, stream, limiter=None):
         if link.startswith("http") and link not in links:
             links.append(link)
     profile["links"] = links[:16]
+    visible = parse_signals(body).visible or ""
     emails = list(profile.get("emails") or [])
-    emails.extend(extract_emails(parse_signals(body).visible))
+    emails.extend(extract_emails(visible))
     email_hit = Hit("bio-link", "profile:social", "",
                     extra={"emails": emails, "bio": profile.get("bio")})
     profile["emails"] = _identity_emails(email_hit)[:5]
+    phones = list(profile.get("phones") or [])
+    for raw in re.findall(r'"telephone"\s*:\s*"([^"]{5,25})"',
+                          body or ""):
+        phones.extend(extract_phones(html.unescape(raw)))
+    phones.extend(extract_phones(visible))
+    phone_hit = Hit("bio-link", "profile:social", "",
+                    extra={"phones": phones})
+    profile["phones"] = _identity_phones(phone_hit)[:5]
     handles: List[str] = []
     for link in profile["links"]:
         found = _handle_from_url(link)
@@ -14399,7 +14688,8 @@ async def bio_link_lookup(session, url, stream, limiter=None):
                             extra={"bio": profile.get("bio")})) or ""
     location = _identity_location(profile.get("location"), "") or ""
     if not any((name, bio, location, profile["links"], profile["emails"],
-                profile["handles"], profile.get("username"))):
+                profile["phones"], profile["handles"],
+                profile.get("username"))):
         return []
     if platform == "guns.lol":
         source = "guns.lol"
@@ -14426,12 +14716,15 @@ async def bio_link_lookup(session, url, stream, limiter=None):
         parts.append(f"links={len(profile['links'])}")
     if profile["emails"]:
         parts.append("email=" + ", ".join(profile["emails"][:2]))
+    if profile["phones"]:
+        parts.append("phone=" + ", ".join(profile["phones"][:2]))
     hit = Hit(source, "profile:social", title,
               detail="  ".join(parts)[:200], url=final,
               confidence=62 if generic else 86,
               extra={"name": name, "display_name": name, "bio": bio,
                      "location": location, "links": profile["links"],
                      "emails": profile["emails"],
+                     "phones": profile["phones"],
                      "usernames": profile["handles"],
                      "username": (profile.get("username")
                                   or ("" if generic else path_handle)),
@@ -14486,6 +14779,35 @@ HUB_SOCIAL_PLATFORMS = {
 _HUB_SOCIAL_ACTIVE = contextvars.ContextVar("tdox_hub_social", default=False)
 
 
+def _hub_is_platform_official(parent: Hit, value: str) -> bool:
+    """A platform profile page often links the platform's own socials in
+    its footer; those are not the person's accounts."""
+    host = _host_of(getattr(parent, "url", "") or "")
+    labels = [part for part in host.split(".") if part]
+    if len(labels) < 2:
+        return False
+    brand = re.sub(r"[^a-z0-9]", "", "".join(labels[-2:]))
+    handle = re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+    if not brand or not handle:
+        return False
+    parent_handles = set()
+    extra = parent.extra if isinstance(parent.extra, dict) else {}
+    clean = _clean_handle(extra.get("username"))
+    if clean:
+        parent_handles.add(clean.lower())
+    if len(labels) >= 3 and labels[0] not in ("www", "m", "mobile"):
+        parent_handles.add(labels[0].lower())
+    parts = [part for part in urlparse(
+        getattr(parent, "url", "") or "").path.split("/") if part]
+    if parts:
+        clean = _clean_handle(parts[-1])
+        if clean:
+            parent_handles.add(clean.lower())
+    known = {brand, brand + "games", brand + "official", brand + "hq",
+             brand + "app", brand + "io"}
+    return handle in known and handle not in parent_handles
+
+
 def hub_social_targets(hits: Iterable[Hit], limit: int = 6) -> List[dict]:
     """Social profiles that a bio hub or profile page links to."""
     out: List[dict] = []
@@ -14519,6 +14841,8 @@ def hub_social_targets(hits: Iterable[Hit], limit: int = 6) -> List[dict]:
             else:
                 value = _handle_from_url(url)
             if not value:
+                continue
+            if _hub_is_platform_official(hit, value):
                 continue
             identity = (platform, value.lower())
             if identity in seen_keys:
@@ -16038,7 +16362,7 @@ IDENTITY_WEIGHTS = {
     "hn-mention": 1, "kick": 3, "minecraft": 3,
     "bitcoin-peer": 2, "ethereum-peer": 2, "email-pivot": 2,
     "discord-pivot": 2,
-    "github-commits": 3, "github-email": 3,
+    "github-commits": 3, "github-email": 3, "github-name": 2, "riot": 2,
     "steam": 3, "steam-pivot": 3, "codeberg": 2,
     "gitlab": 2, "dockerhub": 2, "chesscom": 2, "spotify": 2,
     "spotify-pivot": 2, "tiktok": 2, "mastodon": 2, "youtube": 2,
@@ -16059,7 +16383,7 @@ IDENTITY_PRIORITY = {
     "security-txt": 3, "telegram-site": 3, "urlscan": 2, "kick": 3,
     "minecraft": 3,
     "github": 5, "github-gpg": 5, "github-commits": 5,
-    "github-email": 5, "gravatar": 5,
+    "github-email": 5, "github-name": 2, "riot": 2, "gravatar": 5,
     "keybase": 4, "gitlab": 4, "codeberg": 4, "github-social": 3,
     "emailrep": 3, "mastodon": 3, "dockerhub": 3, "chesscom": 3,
     "spotify": 2, "spotify-pivot": 2, "tiktok": 2, "youtube": 2,
@@ -16438,9 +16762,7 @@ async def identity_lookup(session, target, stream, limiter=None):
     if EMAIL_RE.fullmatch(target):
         return await identity_pass_email(session, target, stream, limiter)
     if PHONE_RE.fullmatch(target):
-        hits = await phone_full(session, target, stream, limiter)
-        hits.extend(await telegram_search(session, target, stream, limiter))
-        return hits
+        return await phone_lookup(session, target, stream, limiter)
     return await identity_pass(session, target, stream, limiter)
 
 
@@ -16639,11 +16961,13 @@ def _identity_bio(hit: Hit) -> str:
 def _identity_phones(hit: Hit) -> List[str]:
     extra = hit.extra or {}
     out: List[str] = []
-    for key in ("phone", "phones"):
+    for key in ("phone", "phones", "telephone", "telephones"):
         value = extra.get(key)
         for row in value if isinstance(value, list) else [value]:
             if isinstance(row, str) and row.strip():
-                out.extend(extract_phones(row))
+                for number in extract_phones(row):
+                    if number not in out:
+                        out.append(number)
     # Only a number with a country code is a person's number in free text.
     text = " ".join((str(extra.get("bio") or ""),
                      str(extra.get("note") or "")))
@@ -17341,8 +17665,7 @@ async def dossier_lookup(session, target, target_type, stream, limiter=None):
     if target_type == "email":
         hits = await identity_pass_email(session, target, stream, limiter)
     elif target_type == "phone":
-        hits = await phone_full(session, target, stream, limiter)
-        hits.extend(await telegram_search(session, target, stream, limiter))
+        hits = await phone_lookup(session, target, stream, limiter)
     elif target_type == "ip":
         hits = await ip_full(session, target, stream, limiter)
     elif target_type == "domain":
@@ -17386,8 +17709,13 @@ def dossier_command(target: str, target_type: str) -> int:
         timeout = aiohttp.ClientTimeout(total=max(30.0, CFG.timeout * 3))
         async with aiohttp.ClientSession(headers=HEADERS,
                                          timeout=timeout) as session:
-            return await dossier_lookup(session, target, target_type, stream,
+            hits = await dossier_lookup(session, target, target_type, stream,
                                         limiter)
+            if hits:
+                hits = await chain_enrich(
+                    session, hits, stream, limiter,
+                    target=target, target_type=target_type)
+            return hits
 
     if not CFG.quiet:
         print(f"\n  identity card · {target}", file=sys.stderr)
@@ -17670,7 +17998,7 @@ TOOLKIT: Dict[str, dict] = {
             "func": lambda s, t, st, l: reverse_dns(s, t, st, l)},
     "phone": {"kinds": ("phone",),
               "help": "Country, line type, carrier and timezone",
-              "func": lambda s, t, st, l: phone_full(s, t, st, l)},
+              "func": lambda s, t, st, l: phone_lookup(s, t, st, l)},
     "wallet": {"kinds": ("wallet",), "help": "BTC or ETH balance and volume",
                "func": lambda s, t, st, l: wallet_full(s, t, st, l)},
     "url": {"kinds": ("url",), "help": "One page: signals and contacts",
@@ -17739,7 +18067,13 @@ def run_tool(name: str, target: str, target_type: str) -> int:
         timeout = aiohttp.ClientTimeout(total=max(30.0, CFG.timeout * 3))
         async with aiohttp.ClientSession(headers=HEADERS,
                                          timeout=timeout) as session:
-            return await spec["func"](session, target, stream, limiter)
+            hits = await spec["func"](session, target, stream, limiter)
+            hits = [hit for hit in hits if isinstance(hit, Hit)]
+            if hits:
+                hits = await chain_enrich(
+                    session, hits, stream, limiter,
+                    target=target, target_type=target_type)
+            return hits
 
     if not CFG.quiet:
         print(f"\n  tool {name} · target {target} ({target_type})",
@@ -18015,11 +18349,8 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
 
             elif target_type == "phone":
                 stream.phase = "phone"
-                hits.extend(await phone_full(
+                hits.extend(await phone_lookup(
                     session, target, stream, limiter))
-                if not CFG.offline:
-                    hits.extend(await telegram_search(
-                        session, target, stream, limiter))
 
             elif target_type == "wallet":
                 if not CFG.offline:
@@ -18056,14 +18387,9 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
             # Every type then follows what it found: an email, a published
             # name, an IP or a domain. Two bounded rounds, no guessing.
             if hits and not CFG.fast and not CFG.offline:
-                hits = dedupe_hits(hits)
-                stream.phase = "pivot"
-                hits.extend(await auto_pivot(
-                    session, hits, stream, limiter,
-                    cap=60 if CFG.deep else 20,
-                    crawl=8 if CFG.deep else 4, target=target,
-                    target_type=target_type))
-                hits = dedupe_hits(hits)
+                hits = await chain_enrich(
+                    session, dedupe_hits(hits), stream, limiter,
+                    target=target, target_type=target_type)
 
     finally:
         await stream.stop()
@@ -18102,7 +18428,19 @@ def dedupe_hits(hits: Iterable[Hit]) -> List[Hit]:
             key = (source, kind, title, url)
         if key in index_by_key:
             index = index_by_key[key]
-            if int(hit.confidence or 0) > int(out[index].confidence or 0):
+            old = out[index]
+            old_conf = int(old.confidence or 0)
+            new_conf = int(hit.confidence or 0)
+            old_extra = old.extra or {}
+            new_extra = hit.extra or {}
+            old_weak = bool(old_extra.get("weak_link")
+                            or old_extra.get("weak_chain")
+                            or old.scope == "handle")
+            new_weak = bool(new_extra.get("weak_link")
+                            or new_extra.get("weak_chain")
+                            or hit.scope == "handle")
+            if new_conf > old_conf or (new_conf == old_conf
+                                       and old_weak and not new_weak):
                 out[index] = hit
             continue
         index_by_key[key] = len(out)
@@ -19408,6 +19746,11 @@ def _direct_social(conn, platform: str) -> None:
                 hits = await telegram_full(session, handle, stream, limiter)
             else:
                 hits = await snapchat_full(session, handle, stream, limiter)
+            hits = [hit for hit in hits if isinstance(hit, Hit)]
+            if hits:
+                hits = await chain_enrich(
+                    session, hits, stream, limiter,
+                    target=handle, target_type="username")
         return hits, stream
 
     try:
@@ -19458,6 +19801,11 @@ def _direct_email(conn) -> None:
         async with aiohttp.ClientSession(
                 headers=HEADERS, timeout=timeout) as session:
             hits = await identity_pass_email(session, target, stream, limiter)
+            hits = [hit for hit in hits if isinstance(hit, Hit)]
+            if hits:
+                hits = await chain_enrich(
+                    session, hits, stream, limiter,
+                    target=target, target_type="email")
         return hits, stream
 
     try:
@@ -19525,10 +19873,12 @@ def _direct_phone(conn) -> None:
         timeout = aiohttp.ClientTimeout(total=max(30.0, CFG.timeout * 3))
         async with aiohttp.ClientSession(
                 headers=HEADERS, timeout=timeout) as session:
-            hits = await phone_full(session, target, stream, limiter)
-            if not CFG.offline:
-                hits.extend(await telegram_search(
-                    session, target, stream, limiter))
+            hits = await phone_lookup(session, target, stream, limiter)
+            hits = [hit for hit in hits if isinstance(hit, Hit)]
+            if hits:
+                hits = await chain_enrich(
+                    session, hits, stream, limiter,
+                    target=target, target_type="phone")
         return hits, stream
 
     try:
@@ -19568,6 +19918,11 @@ def _direct_ip(conn) -> None:
         async with aiohttp.ClientSession(
                 headers=HEADERS, timeout=timeout) as session:
             hits = await ip_lookup(session, target, stream, limiter)
+            hits = [hit for hit in hits if isinstance(hit, Hit)]
+            if hits:
+                hits = await chain_enrich(
+                    session, hits, stream, limiter,
+                    target=target, target_type="ip")
         return hits, stream
 
     try:

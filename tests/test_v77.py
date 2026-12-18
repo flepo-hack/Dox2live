@@ -323,8 +323,10 @@ class PhoneTests(unittest.TestCase):
         run_source = inspect.getsource(Tdox.run_case)
         phone_part = run_source.split('elif target_type == "phone":', 1)[1]
         phone_part = phone_part.split("elif target_type", 1)[0]
-        self.assertIn("phone_full", phone_part)
-        self.assertIn("telegram_search", phone_part)
+        self.assertIn("phone_lookup", phone_part)
+        helper = inspect.getsource(Tdox.phone_lookup)
+        self.assertIn("phone_full", helper)
+        self.assertIn("telegram_search", helper)
         self.assertNotIn("phone", Tdox.TOOLKIT["leakcheck"]["kinds"])
 
 
