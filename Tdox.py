@@ -3605,6 +3605,11 @@ async def load_sites(session, stream, full=False, no_bundle=False):
                     if not isinstance(engine, dict):
                         engine = {}
                     merged = {**engine, **info}
+                    protocol = str(merged.get("protocol") or "http").strip().lower()
+                    if protocol != "http":
+                        # DNS, Tor and I2P probes are not profile pages; the
+                        # HTTP site check can only mark them bad-url.
+                        continue
                     url_main = merged.get("urlMain", "") or ""
                     url_tpl = merged.get("url", "") or ""
                     if not url_tpl or "{username}" not in url_tpl:
@@ -3828,7 +3833,11 @@ def _urlopen_page(method: str, url: str, *, headers=None, data=None,
             return Page(r.status, body, r.geturl(),
                         (r.headers.get("Content-Type") or "").lower(), "", 0.0)
     except urllib.error.HTTPError as exc:
-        raw = exc.read(cap)
+        try:
+            raw = exc.read(cap)
+        except FETCH_ERRORS as read_exc:
+            debug_log("fetch_page", read_exc)
+            return Page(error=type(read_exc).__name__, elapsed=0.0)
         return Page(exc.code, raw.decode("utf-8", errors="replace"), url,
                     (exc.headers.get("Content-Type") or "").lower(), "", 0.0)
     except FETCH_ERRORS as exc:
@@ -3942,8 +3951,13 @@ async def fetch_page(session, method: str, url: str, *,
                     fallback_args["max_bytes"] = limit
                 if not verify_ssl:
                     fallback_args["insecure"] = True
-                fallback = await asyncio.to_thread(
-                    _urlopen_page, method, url, **fallback_args)
+                try:
+                    fallback = await asyncio.to_thread(
+                        _urlopen_page, method, url, **fallback_args)
+                except NET_ERRORS as fallback_exc:
+                    debug_log("fetch_page fallback", fallback_exc)
+                    return Page(error=type(fallback_exc).__name__,
+                                elapsed=time.monotonic() - started)
                 if not fallback.error:
                     if cache_key and fallback.status in (200, 404, 410):
                         cache_put(cache_key, fallback)
@@ -7527,26 +7541,35 @@ def connection_url(ctype: str, name: str, cid: str = "") -> str:
 
 
 def discord_handles(hits: Iterable[Hit]) -> List[str]:
-    """Names on a Discord account that can be searched on other sites."""
+    """Names on a Discord account: current name, old names, connections."""
+    items = [hit for hit in hits if isinstance(hit, Hit)]
     out: List[str] = []
-    for hit in hits:
-        extra = hit.extra or {}
+    seen = set()
+
+    def add(value: Any) -> None:
+        name = str(value or "").strip()
+        key = name.lower()
+        if name and USERNAME_RE.fullmatch(name) and key not in seen:
+            seen.add(key)
+            out.append(name)
+
+    for hit in items:
         if hit.source in ("discord-profile", "discord-lookup"):
-            value = str(extra.get("username") or hit.title or "").strip()
-            if value and USERNAME_RE.fullmatch(value) and value not in out:
-                out.append(value)
+            extra = hit.extra or {}
+            add(extra.get("username") or hit.title)
+    for hit in items:
+        extra = hit.extra or {}
         if hit.source == "discord-history" \
                 and extra.get("history_type") == "username":
-            value = str(extra.get("username") or hit.title or "").strip()
-            if value and USERNAME_RE.fullmatch(value) and value not in out:
-                out.append(value)
+            add(extra.get("username") or hit.title)
+    for hit in items:
         if hit.source != "discord-connection":
             continue
+        extra = hit.extra or {}
         kind = str(extra.get("type") or "").strip().lower()
         name = str(extra.get("name") or "").strip().lstrip("@")
-        if kind in DISCORD_SEARCH_TYPES and name \
-                and USERNAME_RE.fullmatch(name) and name not in out:
-            out.append(name)
+        if kind in DISCORD_SEARCH_TYPES:
+            add(name)
     return out[:6]
 
 
@@ -7782,7 +7805,9 @@ def discord_risk_flags(user: dict, connections: List[dict],
                           f"account is {age_days} days old"))
     if user.get("bot"):
         flags.append(("bot-account", 15, "account is a bot"))
-    if not user.get("avatar"):
+    if "avatar" in user and not user.get("vaultcord") \
+            and not user.get("avatar"):
+        # The VaultCord fallback has no avatar field; unknown is not default.
         flags.append(("default-avatar", 10, "no custom avatar"))
     if not user.get("global_name"):
         flags.append(("no-display-name", 5, "no global display name"))
@@ -7791,17 +7816,71 @@ def discord_risk_flags(user: dict, connections: List[dict],
     return flags
 
 
+def _vaultcord_current_user(data: Any, user_id: str) -> dict:
+    """Read the current Discord name and display name from VaultCord history."""
+    if not isinstance(data, dict) or not data.get("success"):
+        return {}
+
+    def current_name(rows: Any) -> str:
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or not _as_bool(row.get("current")):
+                continue
+            name = str(row.get("username") or "").strip()
+            if name:
+                return name
+        return ""
+
+    username = current_name(data.get("history"))
+    if not username or not USERNAME_RE.fullmatch(username):
+        return {}
+    display = current_name(data.get("display_name_history"))
+    return {"id": str(user_id), "username": username,
+            "global_name": display if display and display != username else "",
+            "vaultcord": True}
+
+
+async def discord_vaultcord_lookup(session, user_id, stream,
+                                   scope: str = "target") -> Tuple[dict, List[Hit]]:
+    """Current Discord name from VaultCord's public history endpoint."""
+    did = str(user_id or "").strip()
+    if not SNOWFLAKE_RE.fullmatch(did) or CFG.offline:
+        return {}, []
+    data = await _json_page(
+        session,
+        f"https://api.vaultcord.com/webhooks/username-history/{did}",
+        headers={**HEADERS, "Accept": "application/json"}, timeout=15)
+    user = _vaultcord_current_user(data, did)
+    if not user:
+        return {}, []
+    username = str(user.get("username") or "")
+    gname = str(user.get("global_name") or "")
+    detail = "username from VaultCord public index"
+    if gname:
+        detail += f"  global_name={gname}"
+    hit = Hit("discord-lookup", "discord", username,
+              detail=detail, url=f"https://discord.com/users/{did}",
+              confidence=88, scope=scope,
+              extra={"id": did, "username": username,
+                     "usernames": [username], "global_name": gname,
+                     "bio": "", "links": [], "bot": False,
+                     "created_at": None, "flags": None, "tag": None,
+                     "clan": None, "avatar": None, "public_flags": None,
+                     "public_source": "vaultcord"})
+    await stream.emit(hit)
+    return user, [hit]
+
+
 async def discord_public_lookup(session, user_id, stream,
                                 scope: str = "target") -> Tuple[dict, List[Hit]]:
     """Token-free public user lookup. japi.rest mirrors the public user."""
     url = f"https://japi.rest/discord/v1/user/{user_id}"
     data = await _json_page(session, url)
     user = data.get("data") if isinstance(data, dict) else None
-    if not isinstance(user, dict) or not user.get("id"):
-        return {}, []
-    if str(user.get("id")).strip() != str(user_id).strip():
-        # The mirror must return the id we asked about, not someone else.
-        return {}, []
+    if not isinstance(user, dict) or not user.get("id") \
+            or str(user.get("id")).strip() != str(user_id).strip():
+        # japi.rest can return a cached rate-limit payload with no matching
+        # id. VaultCord's public history still has the current username.
+        return await discord_vaultcord_lookup(session, user_id, stream, scope)
     detail = "  ".join(part for part in (
         f"global_name={user.get('global_name')}" if user.get("global_name")
         else "",
@@ -8096,6 +8175,140 @@ def _without_self_discord_name(hits, target_id: str) -> List[Hit]:
                 continue
         out.append(hit)
     return out
+
+
+def account_handles(hits: Iterable[Hit], sources: Iterable[str]) -> List[str]:
+    """Current handles from the account's own profile hits, in order."""
+    allowed = {str(source) for source in sources}
+    out: List[str] = []
+    seen = set()
+    for hit in hits:
+        if not isinstance(hit, Hit) or hit.source not in allowed:
+            continue
+        extra = hit.extra or {}
+        values: List[Any] = []
+        for key in ("username", "usernames"):
+            value = extra.get(key)
+            if isinstance(value, list):
+                values.extend(value)
+            elif value:
+                values.append(value)
+        for value in values:
+            handle = _clean_handle(value)
+            key = handle.lower()
+            if handle and key not in seen:
+                seen.add(key)
+                out.append(handle)
+    return out
+
+
+def history_handles(hits: Iterable[Hit]) -> List[str]:
+    """Old usernames from Discord and Roblox account history hits."""
+    out: List[str] = []
+    seen = set()
+    for hit in hits:
+        if not isinstance(hit, Hit):
+            continue
+        if hit.source not in ("discord-history", "roblox-history"):
+            continue
+        extra = hit.extra or {}
+        if hit.source == "discord-history" \
+                and extra.get("history_type") != "username":
+            continue
+        values = extra.get("usernames")
+        names = values if isinstance(values, list) else [extra.get("username")]
+        for value in names:
+            handle = _clean_handle(value)
+            key = handle.lower()
+            if handle and key not in seen:
+                seen.add(key)
+                out.append(handle)
+    return out
+
+
+def _mark_searched_handles(hits: Iterable[Hit], names: Iterable[str]) -> None:
+    """Remember which handles already went through the site scan."""
+    wanted = {str(name or "").strip().lower() for name in names}
+    wanted.discard("")
+    if not wanted:
+        return
+    for hit in hits:
+        if not isinstance(hit, Hit):
+            continue
+        extra = dict(hit.extra or {})
+        values: List[Any] = []
+        for key in ("username", "usernames"):
+            value = extra.get(key)
+            if isinstance(value, list):
+                values.extend(value)
+            elif value:
+                values.append(value)
+        done = [str(value) for value in values
+                if str(value or "").strip().lower() in wanted]
+        if not done:
+            continue
+        searched = list(extra.get("searched_usernames") or [])
+        for value in done:
+            if value not in searched:
+                searched.append(value)
+        extra["searched_usernames"] = searched
+        hit.extra = extra
+
+
+async def handle_site_pass(session, handles: Iterable[str], sem, stream,
+                           limiter=None, *, full=False, no_bundle=False,
+                           top=0, stats=None, only=None, target="",
+                           target_type="", source="discord",
+                           label="Discord name", old_names=(),
+                           skip=()) -> List[Hit]:
+    """Search handles on the site grid and the identity modules, in order.
+
+    The current handle goes first and old names follow. Every result stays
+    a same-handle lead: hits carry `via` and one <source>-pivot summary
+    counts them. `old_names` marks which handles are historical names.
+    """
+    old = {str(name or "").strip().lower() for name in old_names}
+    done = {str(name or "").strip().lower() for name in skip}
+    origin = f"{target_type} {target}".strip() if target else ""
+    hits: List[Hit] = []
+    for raw in handles:
+        name = _clean_handle(raw)
+        key = name.lower()
+        if not name or key in done:
+            continue
+        done.add(key)
+        is_old = key in old
+        stream.phase = f"{source}-name:{name}"
+        stream.note(f"⟳ {source} name={name}", "33")
+        batch: List[Hit] = []
+        batch.extend(await username_grid(
+            session, name, sem, stream, limiter, full, no_bundle, top,
+            stats, only))
+        batch.extend(await identity_pass(session, name, stream, limiter))
+        if target_type == "discord_id":
+            batch = _without_self_discord_name(batch, target)
+        for hit in batch:
+            if not isinstance(hit, Hit):
+                continue
+            if hit.extra is None:
+                hit.extra = {}
+            hit.extra["via"] = f"{source}:{name}"
+            if not hit.via:
+                where = f"old username {name}" if is_old else f"username {name}"
+                hit.via = (f"{origin} → {where}" if origin else where)
+            if not hit.scope:
+                hit.scope = "handle"
+        hits.extend(hit for hit in batch if isinstance(hit, Hit))
+        summary = Hit(
+            f"{source}-pivot", "pivot", f"searched '{name}' on other sites",
+            detail=(f"{len(batch)} hit(s) from the "
+                    + ("old username" if is_old else label)),
+            confidence=85,
+            extra={"username": name, "usernames": [name],
+                   **({"old_username": True} if is_old else {})})
+        await stream.emit(summary)
+        hits.append(summary)
+    return hits
 
 
 async def discord_public_connections(session, user_id,
@@ -12864,12 +13077,20 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
                     buckets["ip"].append(ip)
         # A name that already went through the grid is not searched again.
         searched = bool(extra.get("via")) or hit.source.endswith("-pivot")
+        raw_searched = extra.get("searched_usernames")
+        searched_names = {
+            str(item or "").strip().lower()
+            for item in (raw_searched if isinstance(raw_searched, list) else [])
+            if str(item or "").strip()
+        }
         handles: List[str] = []
         if not searched:
             for key in ("username", "usernames"):
                 values = extra.get(key)
                 for value in values if isinstance(values, list) else [values]:
                     handle = _clean_handle(value)
+                    if handle and handle.lower() in searched_names:
+                        continue
                     if handle and handle not in buckets["name"]:
                         buckets["name"].append(handle)
                     if handle:
@@ -18571,6 +18792,23 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                         hits.extend(variant_hits)
                 if not CFG.fast:
                     hits = dedupe_hits(hits)
+                    old_names = [name for name in history_handles(hits)
+                                 if name.lower() != str(target).strip().lower()]
+                    if old_names:
+                        stream.phase = "old-name"
+                        if not CFG.quiet:
+                            print(f"\n  {c('36', 'old name')} "
+                                  f"{len(old_names)} historical username(s)",
+                                  file=sys.stderr)
+                        old_hits = await handle_site_pass(
+                            session, old_names, sem, stream, limiter,
+                            full=full, no_bundle=no_bundle, top=top,
+                            stats=stats, only=None, target=target,
+                            target_type="username", source="old-name",
+                            label="old username", skip=(target,))
+                        _mark_searched_handles(hits, old_names)
+                        hits.extend(old_hits)
+                        hits = dedupe_hits(hits)
                     hits.extend(await avatar_correlation(
                         session, hits, stream, limiter))
 
@@ -18603,7 +18841,7 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                                       file=sys.stderr)
                             name_hits = await username_grid(
                                 session, name, sem, stream, limiter, full,
-                                no_bundle, top or 60, stats, None)
+                                no_bundle, top, stats, None)
                             name_hits.extend(await identity_pass(
                                 session, name, stream, limiter))
                             for hit in name_hits:
@@ -18633,39 +18871,20 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                     hits.extend(discord_hits)
                     names = discord_handles(discord_hits)
                     if names and not CFG.fast:
-                        for name in names[:4 if CFG.deep else 2]:
-                            stream.phase = f"discord-name:{name}"
-                            if not CFG.quiet:
-                                print(f"\n  {c('36', 'discord name')} {name}"
-                                      f"  search other sites",
-                                      file=sys.stderr)
-                            name_hits = await username_grid(
-                                session, name, sem, stream, limiter, full,
-                                no_bundle, top or 60, stats, None)
-                            name_hits.extend(await identity_pass(
-                                session, name, stream, limiter))
-                            name_hits = _without_self_discord_name(
-                                name_hits, target)
-                            for hit in name_hits:
-                                hit.extra["via"] = f"discord:{name}"
-                                if not hit.via:
-                                    hit.via = (f"discord_id {target} → "
-                                               f"username {name}")
-                                if not hit.scope:
-                                    hit.scope = "handle"
-                            hits.extend(name_hits)
-                            summary = Hit(
-                                "discord-pivot", "pivot",
-                                f"searched '{name}' on other sites",
-                                detail=f"{len(name_hits)} hit(s) from the "
-                                       f"Discord name",
-                                confidence=85,
-                                extra={"username": name,
-                                       "usernames": [name]})
-                            await stream.emit(summary)
-                            hits.append(summary)
-                        if not CFG.fast:
-                            hits = dedupe_hits(hits)
+                        if not CFG.quiet:
+                            print(f"\n  {c('36', 'discord name')} "
+                                  f"{len(names)} name(s) search other sites",
+                                  file=sys.stderr)
+                        old_names = history_handles(discord_hits)
+                        name_hits = await handle_site_pass(
+                            session, names, sem, stream, limiter,
+                            full=full, no_bundle=no_bundle, top=top,
+                            stats=stats, only=None, target=target,
+                            target_type="discord_id", source="discord",
+                            label="Discord name", old_names=old_names)
+                        _mark_searched_handles(discord_hits, names)
+                        hits.extend(name_hits)
+                        hits = dedupe_hits(hits)
                     elif not names:
                         sys.stderr.write(
                             "  discord: no username published, so the id "
@@ -18675,14 +18894,42 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
             elif target_type == "steam":
                 if not CFG.offline:
                     stream.phase = "steam"
-                    hits.extend(await steam_full(
-                        session, target, stream, limiter))
+                    steam_hits = await steam_full(
+                        session, target, stream, limiter)
+                    hits.extend(steam_hits)
+                    if not CFG.fast:
+                        handles = account_handles(steam_hits, ("steam-pivot",))
+                        if handles:
+                            hits.extend(await handle_site_pass(
+                                session, handles, sem, stream, limiter,
+                                full=full, no_bundle=no_bundle, top=top,
+                                stats=stats, only=None, target=target,
+                                target_type="steam", source="steam-name",
+                                label="Steam name"))
+                            _mark_searched_handles(steam_hits, handles)
+                            hits = dedupe_hits(hits)
 
             elif target_type == "roblox":
                 if not CFG.offline:
                     stream.phase = "roblox"
-                    hits.extend(await roblox_any(
-                        session, target, stream, limiter))
+                    roblox_hits = await roblox_any(
+                        session, target, stream, limiter)
+                    hits.extend(roblox_hits)
+                    if not CFG.fast:
+                        old_names = history_handles(roblox_hits)
+                        handles = account_handles(
+                            roblox_hits, ("roblox-pivot", "roblox"))
+                        handles.extend(old_names)
+                        if handles:
+                            hits.extend(await handle_site_pass(
+                                session, handles, sem, stream, limiter,
+                                full=full, no_bundle=no_bundle, top=top,
+                                stats=stats, only=None, target=target,
+                                target_type="roblox", source="roblox-name",
+                                label="Roblox name",
+                                old_names=old_names))
+                            _mark_searched_handles(roblox_hits, handles)
+                            hits = dedupe_hits(hits)
 
             elif target_type == "phone":
                 stream.phase = "phone"

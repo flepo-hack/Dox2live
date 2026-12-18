@@ -15,7 +15,7 @@ runs only the leak checks. `--trace` follows a chain from one clue to the
 next: username -> Telegram -> email -> mail domain -> IP.
 
 - 144 bundled sites, fast first run.
-- 5,201 unique sites with `--full` (4,940 without WhatsMyName).
+- 5,191 unique sites with `--full` (4,930 without WhatsMyName).
 - 68 single-run modules with `--tool` (including `facebook`, `instagram`,
   `snapchat` and `twitter`/`x`).
 - 10 target types, no paid data, no account, no quota.
@@ -292,13 +292,14 @@ folders on Windows, macOS and Linux. Encrypted values need
   name, unverified links, no visible links;
 - leak sniff for the username and each linked name (Hudson Rock stealer
   records and LeakCheck source names);
-- the Discord name, then searched like a normal username: bundled sites,
-  GitHub, Telegram, Kick, Steam, YouTube, TikTok, Minecraft and the rest.
-  Each of those hits carries `via: discord:<name>` and one `discord-pivot`
-  hit counts them;
+- the current Discord name first, searched like a normal username: bundled
+  sites, GitHub, Telegram, Kick, Steam, YouTube, TikTok, Minecraft and the
+  rest. Each of those hits carries `via: discord:<name>` and one
+  `discord-pivot` hit counts them;
 - past usernames and display names from VaultCord's free public history
-  (`discord-history`); old usernames join the pivot list, so a renamed
-  account can still lead to its Roblox or other profiles;
+  (`discord-history`); every old username is searched on the same sites
+  right after the current name, so a renamed account can still lead to its
+  Roblox or other profiles;
 - the guild badge on the profile: Discord's public widget and invite
   endpoints resolve the server name, invite, vanity URL, description and
   approximate member/online counts (`discord-guild`); the badge is profile
@@ -357,7 +358,7 @@ connection id, not the display name.
 | Discord connections | yes | no | no | no |
 | Discord risk score | yes | yes | no | no |
 | Breach and stealer data | public APIs | paid aggregator | none | paid |
-| Username sites | up to 5,201 | Discord only | 750 | 60+ |
+| Username sites | up to 5,191 | Discord only | 750 | 60+ |
 | Spotify profile | yes, no login | no | no | no |
 | Exports | JSON, CSV, HTML, MD | PNG card | paid | no API |
 
@@ -917,6 +918,27 @@ the terminal report.
   `main` is a stub, and never runs `pip --user` inside a venv. The README has
   copy-paste blocks, so no `sh` step is needed.
 
+## What v81 adds
+
+- **One handle search for every account type.** A Discord id, Roblox id or
+  Steam profile now finds its public handle first and runs the same site
+  grid and identity modules as a normal username scan. Old names follow in
+  order (Discord history, Roblox username history), so a renamed account is
+  checked with its current name first and its old names right after.
+- **All sites, not a short slice.** Discord handle searches used to stop at
+  60 sites and at two names. Every current and old name now runs the full
+  active site list (all bundled sites by default, all 5,191 with `--full`),
+  and an old name is marked so the pivot pass does not search it twice. The
+  email local-part scan also honors `--full` now.
+- **Discord name fallback.** When japi.rest returns a cached rate-limit
+  payload without the user, the current username comes from VaultCord's
+  public history endpoint instead. The fallback does not invent an avatar
+  or a default-avatar risk flag.
+- **Site check fixes.** maigret DNS, Tor and I2P entries are skipped instead
+  of failing as `bad-url`; they are not profile pages. A urllib fallback
+  timeout and an HTTP error-body read timeout now return a normal error
+  page, so those sites are counted as timeouts instead of `internal-error`.
+
 ## What v80 adds
 
 - **Discord guild badge.** The clan/primary guild shown on a Discord
@@ -945,8 +967,8 @@ the terminal report.
   for the socials) and stay available as hidden menu keys.
 - **Discord username history.** A Discord id lookup reads VaultCord's free
   public username and display-name history. Old usernames are marked
-  `discord-history`, added to the pivot list, and searched on the other
-  sites (normal runs use up to two names, `--deep` up to four).
+  `discord-history` and searched on the other sites right after the current
+  name; v81 removes the two-name cap and checks every returned handle.
 - **No invented links.** A history entry belongs to the Discord id itself;
   names found on other sites stay `handle` leads.
 
@@ -1060,8 +1082,9 @@ every request logs status, milliseconds and cache state.
 | maigret | 4,901 active | fetched from GitHub, cached 24 h |
 | WhatsMyName | 690 active | archived upstream November 2026, cached 7 days |
 
-`--full` merges all three and removes duplicate URLs: 5,201 unique sites
-(4,940 without WhatsMyName). Counts change when upstream changes. The
+`--full` merges all three and removes duplicate URLs: 5,191 usable HTTP
+sites (4,930 without WhatsMyName). DNS/Tor/I2P probes are skipped. Counts
+change when upstream changes. The
 maigret download accepts up to 32 MB, because the registry is now about
 10 MB, and a failed refresh falls back to the stale local cache. The
 24-hour and 7-day caches keep runs repeatable and let `--offline` work.
@@ -1220,7 +1243,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1198 tests cover source paths, tiers, similar-handle scoring, stricter
+1215 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
