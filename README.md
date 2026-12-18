@@ -15,9 +15,9 @@ runs only the leak checks. `--trace` follows a chain from one clue to the
 next: username -> Telegram -> email -> mail domain -> IP.
 
 - 144 bundled sites, fast first run.
-- 5,253 unique sites with `--full` (4,965 without WhatsMyName).
-- 67 single-run modules with `--tool` (including `facebook`, `instagram`
-  and `snapchat`).
+- 5,201 unique sites with `--full` (4,940 without WhatsMyName).
+- 68 single-run modules with `--tool` (including `facebook`, `instagram`,
+  `snapchat` and `twitter`/`x`).
 - 10 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
@@ -338,7 +338,7 @@ connection id, not the display name.
 | Discord connections | yes | no | no | no |
 | Discord risk score | yes | yes | no | no |
 | Breach and stealer data | public APIs | paid aggregator | none | paid |
-| Username sites | up to 5,253 | Discord only | 750 | 60+ |
+| Username sites | up to 5,201 | Discord only | 750 | 60+ |
 | Spotify profile | yes, no login | no | no | no |
 | Exports | JSON, CSV, HTML, MD | PNG card | paid | no API |
 
@@ -378,10 +378,11 @@ Modules: `identity`, `email`, `domain`, `leaks`, `hibp`, `github`,
 `dmarc`, `trace`, `headers`, `securitytxt`, `urlscan`, `mentions`, `kick`,
 `minecraft`, `devto`, `codeforces`, `leetcode`, `huggingface`, `crates`,
 `twitch`, `duolingo`, `threads`, `soundcloud`, `snapchat`, `facebook`,
-`instagram`, `openpgp`.
+`instagram`, `twitter` (`x` is an alias), `openpgp`.
 The menu has the same list under `t`. Direct menu keys are `f` Facebook,
-`i` Instagram and `s` Snapchat; each takes a handle or profile URL and
-saves the result as a case.
+`i` Instagram, `s` Snapchat, `x` X/Twitter, `tg` Telegram and `e`
+Email/Gmail; each takes a handle, profile URL or address and saves the
+result as a case.
 
 ## Trace: one clue into the next
 
@@ -784,9 +785,13 @@ The card reads these fields from the sources that publish them:
   names such as `nasa` are accepted. When the direct Instagram or Facebook
   routes return nothing (login wall, 429 or 400), a no-key public free-tool
   fallback tries TrueScrape's `/api/tools/run` first and Scrapier's public
-  tool route second. The returned handle or page id must match the request,
-  and a fallback hit carries `resolver` (`truescrape` or `scrapier`) in its
-  extra data. Threads reads the page meta from `threads.net` or
+  tool route second. Those free tools can answer 429 after a few lookups, so
+  Facebook then asks the official public oEmbed page card
+  (`graph.facebook.com/oembed_page`), which confirms the page URL and its
+  display name (resolver `oembed`, conf 78). The returned handle or page id
+  must match the request, and a fallback hit carries `resolver`
+  (`truescrape`, `scrapier` or `oembed`) in its extra data. A login wall or
+  rate limit from a datacenter IP gives no hit, never a guess. Threads reads the page meta from `threads.net` or
   `threads.com`; when Meta returns 429 or an empty page, a no-key fallback
   tries TrueScrape's `threads.profile` tool first and Jina Reader HTML
   second. The returned handle must match the request, and a fallback hit
@@ -878,6 +883,46 @@ the terminal report.
   `main` is a stub, and never runs `pip --user` inside a venv. The README has
   copy-paste blocks, so no `sh` step is needed.
 
+## What v76 adds
+
+- **Social lookups in every username scan.** Telegram, Instagram, X/Twitter,
+  Facebook and Snapchat direct modules now run in `run_case` as well as the
+  identity pass and bio hubs, so a normal username scan finds the same
+  public profiles as `--tool x`, `--tool telegram`, etc.
+- **Direct menu entries.** `x` (X/Twitter), `tg` (Telegram) and `e`
+  (Email/Gmail) join `f`, `i` and `s` in the console menu. `--tool x` is an
+  alias for `--tool twitter`.
+- **WhatsMyName checks really run.** The WMN registry gets priority over
+  maigret and bundled entries with the same name or URL, and multiple WMN
+  contracts on one public URL are preserved. Previously most WMN entries
+  were dropped by dedupe and WordPress/Docker Hub user checks were lost.
+- **Facebook without rate-limited keys.** Official Facebook oEmbed page
+  cards confirm a public page or profile name and URL when TrueScrape or
+  Scrapier answer 429 or fail.
+- **More JSON profile APIs.** A short JSON body such as
+  `{"username": "alice"}` now verifies as `json-value` when the handle is a
+  JSON value (not a key), guarded by the same catch-all probes.
+- **TLS fallback.** Sites with expired or incomplete certificate chains or
+  failed TLS handshakes get one anonymous GET retry without certificate
+  checks, so they are checked
+  instead of counted as connection errors. Requests with Authorization,
+  API-key, auth-token or custom Cookie headers never use this retry.
+- **Home redirect rejection.** Message and WMN checks that redirect to the
+  site home page are `redirect-home`, not profile hits. Weak WMN marker
+  results with the handle in the title or JSON get a guarded `wmn-signal`
+  hit, and WMN search/API endpoints become low-confidence `presence` notes
+  instead of profile candidates. A canonical URL alone is not proof (generic
+  shells echo the requested path there), and the canary control probes use
+  the same weak-marker fallback so such catch-all pages are rejected. The
+  identity clusters skip presence-only hits.
+- **Gmail and email honesty.** Email lookups name the mail provider from MX
+  records and state that free mailboxes (Gmail, Outlook, etc.) do not reveal
+  the person's IP address or location; those are provider servers, not the
+  person's device. Company domains still get RDAP and mail infrastructure
+  notes.
+- **Deduplicated profile cards.** The same profile URL from a direct lookup
+  and the grid collapses into one hit, keeping the higher-confidence copy.
+
 ## What v38 adds
 
 - **Eight target types.** Phone, wallet and URL join the existing five.
@@ -893,7 +938,11 @@ the terminal report.
 ## What v37 added
 
 - **WhatsMyName registry.** `--full` merges 690 active WhatsMyName entries
-  with maigret (478 new names after maigret collisions). Entries use the
+  with maigret. WMN entries now replace maigret or bundled entries with the
+  same name or public URL, so their published probes and markers are the
+  ones actually used; multiple WMN contracts that share a public URL (for
+  example Docker Hub user/org or WordPress public/private/deleted) stay as
+  separate checks. Entries use the
   published `e_code` + `e_string` /
   `m_code` + `m_string` contract, not status alone. A mismatched page is
   `wmn-inconclusive`, not a miss. `--no-wmn` skips it.
@@ -944,8 +993,8 @@ every request logs status, milliseconds and cache state.
 | maigret | 4,901 active | fetched from GitHub, cached 24 h |
 | WhatsMyName | 690 active | archived upstream November 2026, cached 7 days |
 
-`--full` merges all three and removes duplicate URLs: 5,253 unique sites
-(4,965 without WhatsMyName). Counts change when upstream changes. The
+`--full` merges all three and removes duplicate URLs: 5,201 unique sites
+(4,940 without WhatsMyName). Counts change when upstream changes. The
 maigret download accepts up to 32 MB, because the registry is now about
 10 MB, and a failed refresh falls back to the stale local cache. The
 24-hour and 7-day caches keep runs repeatable and let `--offline` work.
@@ -1103,7 +1152,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1107 tests cover source paths, tiers, similar-handle scoring, stricter
+1140 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1164,4 +1213,10 @@ host when hostsearch only returns CDN edges, unconfirmed direct hosts are
 shown but not followed, URL pages keep contacts and non-CDN IPs, IPv6 PTR
 and Cloudflare edge checks work, exports keep all new hit types, and
 `--quiet` still shows results for `--tool` and `--trace` without an export
-file.
+file. v76 covers WMN priority merge and duplicate-contract preservation,
+JSON handle-value verification, WMN home-redirect rejection and weak-marker
+fallback, canonical-only proof rejection and catch-all parity, presence-only
+cluster skipping, TLS certificate and SSL handshake retry safety,
+direct social tasks in username scans, `--tool x`, the `x`/`tg`/`e` menu
+entries, Facebook oEmbed parsing and fallback, profile-URL hit dedupe, and
+the Gmail/mail-provider note.

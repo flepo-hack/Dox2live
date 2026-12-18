@@ -35,6 +35,7 @@ import re
 import secrets
 import signal
 import sqlite3
+import ssl
 import struct
 import sys
 import time
@@ -217,6 +218,39 @@ NET_B64_ERRORS = NET_ERRORS + B64_ERRORS
 FILE_ERRORS = (OSError, UnicodeError, ValueError, TypeError)
 FETCH_ERRORS = NET_ERRORS + (ValueError, TypeError, UnicodeError)
 UPDATE_ERRORS = NET_PARSE_ERRORS + (KeyError,)
+
+
+def _is_cert_error(exc: BaseException) -> bool:
+    """True for TLS handshake failures, which have a safe GET fallback."""
+    for attr in ("ClientConnectorCertificateError",
+                 "ClientConnectorSSLError"):
+        cert_cls = getattr(aiohttp, attr, None)
+        if cert_cls is not None and isinstance(exc, cert_cls):
+            return True
+    name = type(exc).__name__.lower()
+    if "certificate" in name or "sslcert" in name or "sslerror" in name:
+        return True
+    cause = getattr(exc, "__cause__", None)
+    if cause is not None and cause is not exc:
+        cname = type(cause).__name__.lower()
+        if "certificate" in cname or "sslcert" in cname or "sslerror" in cname:
+            return True
+        if isinstance(cause, ssl.SSLError):
+            return True
+    return False
+
+
+def _allows_insecure_retry(headers: Optional[dict]) -> bool:
+    """Only anonymous public GETs may retry without certificate checks."""
+    hdrs = headers or HEADERS
+    for key, value in hdrs.items():
+        low = str(key).lower()
+        if low in ("authorization", "proxy-authorization", "x-api-key",
+                   "x-auth-token"):
+            return False
+        if low == "cookie" and str(value) != str(HEADERS.get("Cookie", "")):
+            return False
+    return True
 UPDATE_DOWNLOAD_ERRORS = NET_B64_ERRORS + (KeyError,)
 
 
@@ -1729,6 +1763,27 @@ def _url_key(url: str) -> str:
     return f"{_host_key(p.netloc)}{p.path.rstrip('/') or '/'}"
 
 
+SEARCH_ENGINE_HOSTS = {"google.com", "bing.com", "duckduckgo.com",
+                       "search.brave.com", "yandex.com", "yandex.ru",
+                       "baidu.com", "ask.com"}
+
+
+def _is_search_or_api_url(url: str) -> bool:
+    """True for search-result or raw API URLs, which are not profile pages."""
+    parsed = urlparse(url or "")
+    host = _host_key(parsed.hostname or "")
+    path = (parsed.path or "").lower()
+    if not host:
+        return False
+    if host in SEARCH_ENGINE_HOSTS or host.startswith("google."):
+        return True
+    if path.rstrip("/").endswith("/search") or "/search/" in path:
+        return True
+    if host.startswith("api.") or "/api/" in path or path.startswith("/graphql"):
+        return True
+    return False
+
+
 @lru_cache(maxsize=512)
 def _username_re(username: str) -> "re.Pattern[str]":
     return re.compile(
@@ -2247,11 +2302,12 @@ def _wmn_handle_proof(body: str, username: str) -> bool:
         except PARSE_ERRORS:
             pass
     signals = parse_signals(body or "")
+    # Canonical URLs are not proof: many generic shells echo the requested
+    # path there (for example Kwai and Spotify login pages).
     identity = " ".join((
         signals.title, signals.h1,
         signals.meta.get("og:title", ""),
         signals.meta.get("twitter:title", ""),
-        signals.meta.get("canonical", ""),
         signals.meta.get("profile:username", ""),
     ))
     return _name_in(username, identity)
@@ -2320,6 +2376,18 @@ def verify_profile_signals(body: str, username: str, target_url: str,
         if _name_in(username, identity):
             return True, "trust-404", 88, signals
         return False, "no-echo", 0, signals
+
+    # JSON APIs often return a short object such as {"username": "alice"}.
+    # The exact value is strong evidence even when there is no HTML title.
+    # Catch-all probes still guard the route.
+    if "json" in (content_type or "").lower():
+        if _contains_any(identity_low, NEG_TITLE):
+            return False, "negative-title", 0, signals
+        if _json_echoes_handle(body, username):
+            confidence = 76
+            if _name_in(username, target.path):
+                confidence += 6
+            return True, "json-value", min(95, confidence), signals
 
     title_ok = _name_in(username, signals.title)
     h1_ok = _name_in(username, signals.h1)
@@ -2902,14 +2970,46 @@ def order_sites(sites: List[dict], stats: Dict[str, dict]) -> List[dict]:
 
 
 def dedupe_sites(sites: Iterable[dict]) -> List[dict]:
-    seen = set()
-    out = []
-    for site in sites:
-        key = (site.get("url_tpl") or "").lower()
-        key = key.replace("{username}", "{u}")
-        if key and key in seen:
+    """Drop duplicate URL templates, keeping the most reliable registry.
+
+    A WMN registry entry can share its public profile URL with another WMN
+    check (Docker Hub user/org, WordPress public/private/deleted). Those are
+    distinct checks, so WMN entries only dedupe by name, while still taking
+    priority over maigret/bundle entries with the same URL.
+    """
+    priority = {"wmn": 3, "bundle": 2, "maigret": 1}
+    items = list(sites)
+    wmn_url_keys = {
+        _site_url_key(site) for site in items
+        if site.get("registry") == "wmn" and _site_url_key(site)
+    }
+    out: List[dict] = []
+    seen_wmn_names = set()
+    index_by_key: Dict[str, int] = {}
+    score_by_key: Dict[str, int] = {}
+    for site in items:
+        key = _site_url_key(site)
+        if site.get("registry") == "wmn":
+            name_key = _site_name_key(site)
+            if name_key:
+                if name_key in seen_wmn_names:
+                    continue
+                seen_wmn_names.add(name_key)
+            out.append(site)
             continue
-        seen.add(key)
+        if not key:
+            out.append(site)
+            continue
+        if key in wmn_url_keys:
+            continue
+        score = priority.get(str(site.get("registry") or ""), 0)
+        if key in index_by_key:
+            if score > score_by_key.get(key, -1):
+                out[index_by_key[key]] = site
+                score_by_key[key] = score
+            continue
+        index_by_key[key] = len(out)
+        score_by_key[key] = score
         out.append(site)
     return out
 
@@ -3393,6 +3493,16 @@ def _read_json_cache(path: Path) -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
+def _site_name_key(site: dict) -> str:
+    return str(site.get("name") or "").strip().lower()
+
+
+def _site_url_key(site: dict) -> str:
+    """Dedupe key for a site template, independent of {u}/{username}."""
+    tpl = str(site.get("url_tpl") or site.get("probe_tpl") or "").strip().lower()
+    return tpl.replace("{username}", "{u}").replace("{account}", "{u}")
+
+
 async def fetch_wmn_data(session, stream):
     """Return the WhatsMyName registry, cached for seven days."""
     if WMN_CACHE.exists() and not CFG.refresh:
@@ -3431,12 +3541,49 @@ async def fetch_wmn_data(session, stream):
 
 
 async def load_sites(session, stream, full=False, no_bundle=False):
-    sites = []
-    seen = set()
+    """Load the site registry with the curated WMN contract taking priority.
+
+    The WhatsMyName list is small and maintained. Its checks replace older
+    maigret and simple bundled entries with the same name or URL, so its
+    markers, headers and probe URLs are really used. Without this, dedupe
+    silently threw away most WMN checks.
+    """
+    sites: List[dict] = []
+    by_name: Dict[str, int] = {}
+    by_url: Dict[str, int] = {}
+
+    def forget(index: int) -> None:
+        old = sites[index]
+        name_key = _site_name_key(old)
+        url_key = _site_url_key(old)
+        if name_key and by_name.get(name_key) == index:
+            del by_name[name_key]
+        if url_key and by_url.get(url_key) == index:
+            del by_url[url_key]
+
+    def remember(index: int, site: dict) -> None:
+        name_key = _site_name_key(site)
+        url_key = _site_url_key(site)
+        if name_key:
+            by_name[name_key] = index
+        if url_key:
+            by_url[url_key] = index
+
+    def find_existing(site: dict) -> Optional[int]:
+        name_key = _site_name_key(site)
+        url_key = _site_url_key(site)
+        if name_key and name_key in by_name:
+            return by_name[name_key]
+        if url_key and url_key in by_url:
+            return by_url[url_key]
+        return None
+
     if not no_bundle:
-        for s in BUNDLED:
-            sites.append(s)
-            seen.add(s["name"])
+        for entry in BUNDLED:
+            site = dict(entry)
+            site.setdefault("registry", "bundle")
+            remember(len(sites), site)
+            sites.append(site)
     if full or no_bundle:
         data = await fetch_maigret_data(session, stream)
         if data:
@@ -3445,7 +3592,7 @@ async def load_sites(session, stream, full=False, no_bundle=False):
             if isinstance(ms, dict):
                 added = 0
                 for name, info in ms.items():
-                    if name in seen or not isinstance(info, dict):
+                    if not isinstance(info, dict):
                         continue
                     if info.get("disabled", False):
                         continue
@@ -3481,13 +3628,17 @@ async def load_sites(session, stream, full=False, no_bundle=False):
                     payload = merged.get("requestPayload", {}) or {}
                     if not isinstance(payload, dict):
                         payload = {}
-                    sites.append({
+                    candidate = {
                         "name": name, "url_tpl": url_tpl, "url_main": url_main,
                         "probe_tpl": probe, "check": ct,
                         "presence": presence, "absence": absence, "category": cat,
                         "method": method, "headers": site_headers, "payload": payload,
-                    })
-                    seen.add(name)
+                        "registry": "maigret",
+                    }
+                    if find_existing(candidate) is not None:
+                        continue
+                    remember(len(sites), candidate)
+                    sites.append(candidate)
                     added += 1
                 if not CFG.quiet:
                     print(f"  {c('32', '✓')} maigret: +{added}",
@@ -3496,14 +3647,32 @@ async def load_sites(session, stream, full=False, no_bundle=False):
         data = await fetch_wmn_data(session, stream)
         if data:
             added = 0
+            replaced = 0
             for site in wmn_sites_from_data(data):
-                if site["name"] in seen:
+                index = find_existing(site)
+                if index is not None:
+                    old = sites[index]
+                    if old.get("registry") == "wmn":
+                        if _site_name_key(old) == _site_name_key(site):
+                            continue
+                        # Same public URL, different WMN contract (user/org
+                        # or public/private/deleted). Keep both checks.
+                        remember(len(sites), site)
+                        sites.append(site)
+                        added += 1
+                        continue
+                    forget(index)
+                    sites[index] = site
+                    remember(index, site)
+                    replaced += 1
                     continue
+                remember(len(sites), site)
                 sites.append(site)
-                seen.add(site["name"])
                 added += 1
             if not CFG.quiet:
-                print(f"  {c('32', '✓')} wmn: +{added}", file=sys.stderr)
+                extra = f" ({replaced} replace)" if replaced else ""
+                print(f"  {c('32', '✓')} wmn: +{added}{extra}",
+                      file=sys.stderr)
     stream.total = len(sites)
     return sites
 
@@ -3610,7 +3779,8 @@ def http_cache_key(method: str, url: str,
 
 def _urlopen_page(method: str, url: str, *, headers=None, data=None,
                   params=None, json_body=None, timeout=None,
-                  max_bytes: Optional[int] = None) -> Page:
+                  max_bytes: Optional[int] = None,
+                  insecure: bool = False) -> Page:
     """Blocking urllib fallback for hosts that stall aiohttp."""
     if params:
         url = f"{url}{'&' if '?' in url else '?'}{urlencode(params)}"
@@ -3623,11 +3793,24 @@ def _urlopen_page(method: str, url: str, *, headers=None, data=None,
         else MAX_BODY
     req = urllib.request.Request(url, data=payload, headers=hdrs,
                                  method=method)
+    context = None
+    if insecure:
+        # Some public profile sites have broken chains. fetch_page only
+        # enables this for GET requests with no secret headers.
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
     try:
         if CFG.proxy:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler(
-                {"http": CFG.proxy, "https": CFG.proxy}))
+            handlers: List[Any] = [urllib.request.ProxyHandler(
+                {"http": CFG.proxy, "https": CFG.proxy})]
+            if context is not None:
+                handlers.append(urllib.request.HTTPSHandler(context=context))
+            opener = urllib.request.build_opener(*handlers)
             response = opener.open(req, timeout=timeout or CFG.timeout)
+        elif context is not None:
+            response = urllib.request.urlopen(
+                req, timeout=timeout or CFG.timeout, context=context)
         else:
             response = urllib.request.urlopen(req,
                                               timeout=timeout or CFG.timeout)
@@ -3697,6 +3880,7 @@ async def fetch_page(session, method: str, url: str, *,
     started = time.monotonic()
     attempt = 0
     last_error = ""
+    verify_ssl = True
 
     while attempt <= retries:
         retry_after = ""
@@ -3705,12 +3889,15 @@ async def fetch_page(session, method: str, url: str, *,
             async with slot:
                 if limiter is not None:
                     await limiter.wait(url)
-                async with session.request(
-                        method, url,
-                        headers=headers or HEADERS, data=data, params=params,
-                        json=json_body, timeout=timeout_cfg,
-                        allow_redirects=True, max_redirects=5,
-                        proxy=CFG.proxy) as r:
+                request_kwargs: Dict[str, Any] = {
+                    "headers": headers or HEADERS, "data": data,
+                    "params": params, "json": json_body,
+                    "timeout": timeout_cfg, "allow_redirects": True,
+                    "max_redirects": 5, "proxy": CFG.proxy,
+                }
+                if not verify_ssl:
+                    request_kwargs["ssl"] = False
+                async with session.request(method, url, **request_kwargs) as r:
                     status = r.status
                     final_url = str(r.url)
                     ctype = (r.headers.get("Content-Type") or "").lower()
@@ -3735,14 +3922,22 @@ async def fetch_page(session, method: str, url: str, *,
         except asyncio.CancelledError:
             raise
         except NET_ERRORS as exc:
+            if method == "GET" and verify_ssl and _is_cert_error(exc) \
+                    and _allows_insecure_retry(headers):
+                # Retry the same anonymous GET without certificate checks.
+                # Many old profile sites have expired or incomplete chains.
+                verify_ssl = False
+                continue
             last_error = type(exc).__name__
             if attempt >= retries:
-                fallback_args = {
+                fallback_args: Dict[str, Any] = {
                     "headers": headers, "data": data, "params": params,
                     "json_body": json_body, "timeout": timeout_secs,
                 }
                 if limit != MAX_BODY:
                     fallback_args["max_bytes"] = limit
+                if not verify_ssl:
+                    fallback_args["insecure"] = True
                 fallback = await asyncio.to_thread(
                     _urlopen_page, method, url, **fallback_args)
                 if not fallback.error:
@@ -4005,7 +4200,12 @@ def _page_verdict(page: Page, site: dict, probe_user: str,
     if page.error:
         return False, page.error, 0
     if site.get("check") == "wmn":
-        return wmn_verdict(page, site, probe_user)
+        found, reason, confidence = wmn_verdict(page, site, probe_user)
+        if not found and reason == "wmn-inconclusive" \
+                and 200 <= page.status < 300 \
+                and _wmn_handle_proof(page.body or "", probe_user):
+            return True, "wmn-signal", 58
+        return found, reason, confidence
     if page.status in (404, 410):
         return False, "not-found", 0
     if page.status in (401, 403):
@@ -4017,6 +4217,15 @@ def _page_verdict(page: Page, site: dict, probe_user: str,
         return False, "redirect", 0
     check = site.get("check") or "status"
     if check == "message":
+        if page.final_url:
+            target_parsed = urlparse(target_url)
+            final_parsed = urlparse(page.final_url)
+            if target_parsed.netloc and final_parsed.netloc \
+                    and _host_key(target_parsed.netloc) \
+                    != _host_key(final_parsed.netloc):
+                return False, "redirect-domain", 0
+            if _is_home_redirect(target_parsed, final_parsed):
+                return False, "redirect-home", 0
         body_low = page.body.lower()
         presence = [p for p in (site.get("presence") or []) if p]
         absence = [a for a in (site.get("absence") or []) if a]
@@ -4103,7 +4312,7 @@ async def check_site(session, site: dict, username: str, sem,
         probe_user = username.translate(
             {ord(ch): None for ch in str(strip_chars)})
 
-    if name == "tryhackme":
+    if name.lower() == "tryhackme":
         async with sem:
             hit = await tryhackme_check(session, username, limiter)
         await stream.site_done(name, "ok" if hit else "miss")
@@ -4111,7 +4320,7 @@ async def check_site(session, site: dict, username: str, sem,
             await stream.emit(hit)
         return hit
 
-    if name == "tiktok":
+    if name.lower() == "tiktok":
         async with sem:
             hit = await tiktok_check(session, username, limiter)
         await stream.site_done(name, "ok" if hit else "miss")
@@ -4157,6 +4366,20 @@ async def check_site(session, site: dict, username: str, sem,
         return None
     if site.get("check") == "wmn":
         found, reason, confidence = wmn_verdict(page, site, probe_user)
+        home_redirect = bool(
+            page.final_url
+            and _is_home_redirect(urlparse(request_url),
+                                  urlparse(page.final_url)))
+        if home_redirect:
+            await stream.site_done(name, "redirect-home")
+            return None
+        if not found and reason == "wmn-inconclusive" \
+                and 200 <= page.status < 300 \
+                and _wmn_handle_proof(page.body, probe_user):
+            # The published marker can change while the profile still has
+            # the handle in its title, canonical URL or JSON value. Accept
+            # that strong signal and let the catch-all probes guard it.
+            found, reason, confidence = True, "wmn-signal", 58
         if not found:
             await stream.site_done(name, reason)
             return None
@@ -4166,12 +4389,21 @@ async def check_site(session, site: dict, username: str, sem,
             return None
         signals = parse_signals(page.body)
         bio = bio_from_signals(signals)
+        search_only = _is_search_or_api_url(target_url)
+        extra = {"bio": bio, "verify": reason, "registry": "wmn",
+                 "evidence": evidence_of(page, reason)}
+        if search_only:
+            kind = "presence"
+            detail = ("presence check via search or API endpoint "
+                      "(not a profile page)")
+            confidence = min(int(confidence or 0), 45)
+            extra.update({"search_only": True, "weak_link": True})
+        else:
+            kind = f"profile:{site.get('category', 'other')}"
+            detail = bio or "profile exists"
         await stream.site_done(name, "ok")
-        hit = Hit(name, f"profile:{site.get('category', 'other')}",
-                  username, detail=bio or "profile exists",
-                  url=target_url, confidence=confidence,
-                  extra={"bio": bio, "verify": reason, "registry": "wmn",
-                         "evidence": evidence_of(page, reason)})
+        hit = Hit(name, kind, username, detail=detail,
+                  url=target_url, confidence=confidence, extra=extra)
         await stream.emit(hit)
         return hit
 
@@ -4191,6 +4423,17 @@ async def check_site(session, site: dict, username: str, sem,
         return None
 
     if check == "message":
+        if page.final_url:
+            target_parsed = urlparse(request_url)
+            final_parsed = urlparse(page.final_url)
+            if target_parsed.netloc and final_parsed.netloc \
+                    and _host_key(target_parsed.netloc) \
+                    != _host_key(final_parsed.netloc):
+                await stream.site_done(name, "redirect-domain")
+                return None
+            if _is_home_redirect(target_parsed, final_parsed):
+                await stream.site_done(name, "redirect-home")
+                return None
         body_low = page.body.lower()
         presence = [p for p in (site.get("presence") or []) if p]
         absence = [a for a in (site.get("absence") or []) if a]
@@ -6499,6 +6742,71 @@ def parse_facebook_scrapier(data: Any, username: str = "") -> dict:
     }
 
 
+def parse_facebook_oembed(data: Any, username: str = "") -> dict:
+    """Official Facebook oEmbed page card: confirms the page and its name."""
+    if not isinstance(data, dict):
+        return {}
+    if str(data.get("provider_name") or "").strip().lower() != "facebook" \
+            and "facebook.com" not in str(data.get("provider_url") or ""):
+        return {}
+    raw = html.unescape(str(data.get("html") or ""))
+    match = re.search(
+        r'<a[^>]+href="(https?://(?:www\.|m\.)?facebook\.com/[^"]+)"'
+        r'[^>]*>(.*?)</a>', raw, re.I | re.S)
+    if match:
+        link = html.unescape(match.group(1)).strip()
+        name = strip_tags(match.group(2))
+    else:
+        link_match = re.search(
+            r'(?:data-href|cite)="(https?://(?:www\.|m\.)?'
+            r'facebook\.com/[^"]+)"', raw, re.I)
+        if not link_match:
+            return {}
+        link = html.unescape(link_match.group(1)).strip()
+        name = ""
+    wanted = str(username or "").strip().lstrip("@")
+    parsed = urlparse(link)
+    if _platform_base_host(parsed.hostname or "") != "facebook.com":
+        return {}
+    parts = [part for part in parsed.path.split("/") if part]
+    uname = ""
+    pid = ""
+    if parts and parts[0].lower() == "profile.php":
+        found = re.search(r"(?:^|&)id=(\d{5,})", parsed.query)
+        if found:
+            pid = found.group(1)
+    elif parts and parts[0].lower() not in (
+            "people", "pages", "groups", "login.php", "sharer",
+            "plugins"):
+        uname = parts[0]
+    elif parts and parts[0].lower() == "people" and len(parts) >= 3 \
+            and parts[2].isdigit():
+        pid = parts[2]
+    if not _facebook_canonical_matches(wanted, uname, pid, link):
+        return {}
+    low_name = name.lower()
+    if not name or low_name in ("facebook", "log in", "login", "sign up",
+                                "redirecting...") \
+            or "log in" in low_name or "log into" in low_name \
+            or "sign up" in low_name:
+        return {}
+    handle = uname or pid or wanted
+    if not handle:
+        return {}
+    return {
+        "username": handle,
+        "name": name[:120],
+        "bio": "",
+        "location": "",
+        "followers": "",
+        "links": [],
+        "emails": [],
+        "avatar": "",
+        "id": pid,
+        "category": "",
+    }
+
+
 async def facebook_lookup(session, username, stream, limiter=None):
     """Read a public Facebook page from the site or the mobile mirror."""
     handle = facebook_username(username)
@@ -6558,6 +6866,18 @@ async def facebook_lookup(session, username, stream, limiter=None):
                     break
             except Exception as exc:
                 debug_log(f"facebook {resolver} fallback", exc)
+    if not info:
+        try:
+            payload = await _json_page(
+                session, "https://graph.facebook.com/v20.0/oembed_page",
+                headers=HEADERS, limiter=limiter, timeout=15,
+                params={"url": _facebook_profile_url(handle)})
+            info = parse_facebook_oembed(payload, handle)
+            if info:
+                confidence = 78
+                used_fallback = "oembed"
+        except Exception as exc:
+            debug_log("facebook oembed fallback", exc)
     if not info:
         return []
     uname = info.get("username") or handle
@@ -9966,6 +10286,69 @@ async def gravatar_check(session, email, stream, limiter=None):
     return [hit]
 
 
+def mail_provider_from_mx(mx: Iterable[str], domain: str = "") -> str:
+    """Recognise the mailbox provider from the domain and MX records."""
+    domain = str(domain or "").strip().lower()
+    text = " ".join(str(row).lower() for row in (mx or []))
+    checks = (
+        ("google", ("gmail.com", "googlemail.com"),
+         ("google.com", "googlemail.com", "gmail-smtp-in")),
+        ("microsoft", ("outlook.com", "hotmail.com", "live.com", "msn.com"),
+         ("protection.outlook.com", "outlook.com")),
+        ("proton", ("proton.me", "protonmail.com", "pm.me"),
+         ("protonmail.ch", "proton.me", "protonmail.com")),
+        ("yahoo", ("yahoo.com", "ymail.com", "rocketmail.com"),
+         ("yahoodns.net",)),
+        ("icloud", ("icloud.com", "me.com", "mac.com"),
+         ("icloud.com", "apple.com")),
+        ("gmx", ("gmx.com", "gmx.net", "gmx.de"), ("gmx.net", "gmx.com")),
+        ("web.de", ("web.de",), ("web.de",)),
+        ("mail.ru", ("mail.ru", "inbox.ru", "list.ru", "bk.ru"),
+         ("mail.ru",)),
+        ("yandex", ("yandex.com", "yandex.ru", "ya.ru"),
+         ("yandex.net", "yandex.ru")),
+        ("fastmail", ("fastmail.com", "fastmail.fm"),
+         ("messagingengine.com", "fastmail.com")),
+        ("zoho", ("zoho.com", "zoho.eu", "zoho.in", "zoho.co.uk"),
+         ("zoho.com", "zoho.eu")),
+        ("tuta", ("tutanota.com", "tutanota.de", "tuta.com", "tuta.io"),
+         ("tutanota.de", "tutanota.com", "tuta.io")),
+        ("hey", ("hey.com",), ("hey.com",)),
+        ("qq", ("qq.com",), ("qq.com",)),
+        ("netease", ("163.com", "126.com", "yeah.net"),
+         ("163.com", "126.com")),
+        ("posteo", ("posteo.de", "posteo.net"), ("posteo.net",)),
+        ("mailbox.org", ("mailbox.org",), ("mailbox.org",)),
+        ("disroot", ("disroot.org",), ("disroot.org",)),
+    )
+    for name, domains, mx_parts in checks:
+        if domain in domains or any(part in text for part in mx_parts):
+            return name
+    return ""
+
+
+MAIL_PROVIDER_LABELS = {
+    "google": "Google Gmail",
+    "microsoft": "Microsoft Outlook",
+    "proton": "Proton Mail",
+    "yahoo": "Yahoo Mail",
+    "icloud": "Apple iCloud Mail",
+    "gmx": "GMX",
+    "web.de": "Web.de",
+    "mail.ru": "Mail.ru",
+    "yandex": "Yandex Mail",
+    "fastmail": "Fastmail",
+    "zoho": "Zoho Mail",
+    "tuta": "Tuta Mail",
+    "hey": "HEY",
+    "qq": "QQ Mail",
+    "netease": "NetEase Mail",
+    "posteo": "Posteo",
+    "mailbox.org": "mailbox.org",
+    "disroot": "Disroot",
+}
+
+
 async def email_full(session, email, stream, limiter=None):
     """Mail host, policy, Gravatar, PGP names, ORCID and the domain owner."""
     email = str(email or "").strip().lower()
@@ -9979,6 +10362,29 @@ async def email_full(session, email, stream, limiter=None):
                   confidence=85, extra={"mx": mx, "email": email})
         await stream.emit(hit)
         hits.append(hit)
+    provider_key = mail_provider_from_mx(mx, domain)
+    if provider_key:
+        free = domain in TRACE_FREE_MAIL
+        label = MAIL_PROVIDER_LABELS.get(provider_key, provider_key)
+        if not free and provider_key == "google":
+            label = "Google Workspace"
+        elif not free and provider_key == "microsoft":
+            label = "Microsoft 365"
+        if free:
+            note = ("free mailbox · provider servers, not the person · "
+                    "address alone gives no IP or location")
+        else:
+            note = ("mail provider · mail servers are the provider's, "
+                    "not the person's device")
+        provider_hit = Hit(
+            "mail-provider", "provider", label, detail=note,
+            confidence=90,
+            extra={"provider": label, "domain": domain,
+                   "free_mail": free, "infra": True,
+                   "mx": mx[:3] if mx else [],
+                   "note": "mail infrastructure, not the person"})
+        await stream.emit(provider_hit)
+        hits.append(provider_hit)
     jobs = [
         gravatar_check(session, email, stream, limiter),
         keyserver_email(session, email, stream, limiter),
@@ -16818,6 +17224,9 @@ TOOLKIT: Dict[str, dict] = {
              "func": lambda s, t, st, l: pypi_full(s, t, st, l)},
     "telegram": {"kinds": ("username",), "help": "public Telegram profile",
                  "func": lambda s, t, st, l: telegram_full(s, t, st, l)},
+    "twitter": {"kinds": ("username",),
+                "help": "X profile: name, bio, followers, links",
+                "func": lambda s, t, st, l: twitter_lookup(s, t, st, l)},
     "tsearch": {"kinds": ("username", "email", "phone"),
                 "help": "public Telegram channels that name this value",
                 "func": lambda s, t, st, l: telegram_search(s, t, st, l)},
@@ -16952,6 +17361,16 @@ TOOLKIT: Dict[str, dict] = {
 }
 
 
+TOOL_ALIASES = {"x": "twitter", "fb": "facebook", "ig": "instagram",
+                "insta": "instagram", "snap": "snapchat",
+                "tg": "telegram", "mail": "email"}
+
+
+def _tool_key(name: str) -> str:
+    key = str(name or "").strip().lower()
+    return TOOL_ALIASES.get(key, key)
+
+
 def list_tools_command() -> int:
     if CFG.json_out is not None:
         payload = [{"name": name, "kinds": list(spec["kinds"]),
@@ -16971,7 +17390,8 @@ def list_tools_command() -> int:
 
 
 def run_tool(name: str, target: str, target_type: str) -> int:
-    spec = TOOLKIT.get(name.lower())
+    key = _tool_key(name)
+    spec = TOOLKIT.get(key)
     if spec is None:
         sys.stderr.write(f"  unknown tool: {name}\n"
                          f"  run 'tdox --list-tools'\n")
@@ -16983,7 +17403,7 @@ def run_tool(name: str, target: str, target_type: str) -> int:
     if CFG.offline:
         sys.stderr.write("  --tool needs network access; drop --offline\n")
         return 2
-    if name.lower() == "trace":
+    if key == "trace":
         return trace_command(target, target_type, CFG.depth)
 
     async def probe():
@@ -17099,6 +17519,10 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                         npm_full(session, target, stream, limiter),
                         pypi_full(session, target, stream, limiter),
                         telegram_full(session, target, stream, limiter),
+                        telegram_search(session, target, stream, limiter),
+                        instagram_lookup(session, target, stream, limiter),
+                        twitter_lookup(session, target, stream, limiter),
+                        facebook_lookup(session, target, stream, limiter),
                         bio_hub_check(session, target, stream, limiter),
                         steam_vanity(session, target, stream, limiter),
                         roblox_username(session, target, stream, limiter),
@@ -17332,13 +17756,26 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
 
 
 def dedupe_hits(hits: Iterable[Hit]) -> List[Hit]:
-    seen = set()
+    """Drop duplicate hits and keep the strongest copy of the same URL."""
+    index_by_key: Dict[Any, int] = {}
     out: List[Hit] = []
     for hit in hits:
-        key = (hit.source, hit.kind, hit.title, hit.url)
-        if key in seen:
+        source = str(hit.source or "").strip().lower()
+        kind = str(hit.kind or "").strip().lower()
+        title = str(hit.title or "").strip().lower()
+        url = str(hit.url or "").strip().rstrip("/").lower()
+        if url and kind.startswith("profile"):
+            # The same profile can arrive from a grid check and a direct
+            # platform lookup. One card entry is enough.
+            key: Any = ("profile-url", url)
+        else:
+            key = (source, kind, title, url)
+        if key in index_by_key:
+            index = index_by_key[key]
+            if int(hit.confidence or 0) > int(out[index].confidence or 0):
+                out[index] = hit
             continue
-        seen.add(key)
+        index_by_key[key] = len(out)
         out.append(hit)
     return out
 
@@ -17426,7 +17863,10 @@ def build_clusters(case: Case) -> List[dict]:
     """Group hits that share a name, bio, email or avatar hash."""
     rows = []
     for hit in case.hits:
-        if not (hit.kind.startswith("profile") or (hit.extra or {})):
+        extra = hit.extra or {}
+        if hit.kind == "presence" or extra.get("search_only"):
+            continue
+        if not (hit.kind.startswith("profile") or extra):
             continue
         name = _hit_display_name(hit)
         if name.lower() == (case.target or "").lower():
@@ -18574,16 +19014,47 @@ def _menu_social_handle(platform: str, value: str) -> str:
     return ""
 
 
+def _menu_direct_handle(platform: str, value: str) -> str:
+    """Handle or profile URL for any direct platform lookup."""
+    if platform in ("facebook", "instagram", "snapchat"):
+        return _menu_social_handle(platform, value)
+    if platform in ("twitter", "x"):
+        return twitter_username(value)
+    if platform == "telegram":
+        raw = str(value or "").strip()
+        low = raw.lower()
+        if "t.me/" in low or "telegram.me/" in low:
+            text = raw if "://" in raw else "https://" + raw
+            parsed = urlparse(text)
+            host = _platform_base_host(parsed.hostname or "")
+            if host not in ("t.me", "telegram.me"):
+                return ""
+            parts = [part for part in parsed.path.split("/") if part]
+            if not parts or parts[0].lower() in (
+                    "s", "joinchat", "addstickers", "proxy", "socks",
+                    "share", "iv"):
+                return ""
+            raw = parts[0]
+        handle = raw.strip().strip("/").lstrip("@")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,31}", handle):
+            return ""
+        return handle
+    return ""
+
+
 def _direct_social(conn, platform: str) -> None:
     platform = str(platform or "").strip().lower()
-    if platform not in ("facebook", "instagram", "snapchat"):
+    if platform == "x":
+        platform = "twitter"
+    if platform not in ("facebook", "instagram", "snapchat",
+                        "twitter", "telegram"):
         return
     _screen(f"{platform} · direct lookup")
     print("  public profile only · enter b to go back")
     raw = _ask(f"  {platform} handle or profile URL › ")
     if raw is None or raw.strip().lower() in ("", "b", "back", "q"):
         return
-    handle = _menu_social_handle(platform, raw)
+    handle = _menu_direct_handle(platform, raw)
     if not handle:
         print(f"\n  error: invalid {platform} handle or profile URL")
         _pause()
@@ -18601,6 +19072,10 @@ def _direct_social(conn, platform: str) -> None:
                 hits = await facebook_lookup(session, handle, stream, limiter)
             elif platform == "instagram":
                 hits = await instagram_lookup(session, handle, stream, limiter)
+            elif platform == "twitter":
+                hits = await twitter_lookup(session, handle, stream, limiter)
+            elif platform == "telegram":
+                hits = await telegram_full(session, handle, stream, limiter)
             else:
                 hits = await snapchat_full(session, handle, stream, limiter)
         return hits, stream
@@ -18628,6 +19103,57 @@ def _direct_social(conn, platform: str) -> None:
               "(missing, private or blocked)")
     _pause()
     _case_actions(conn, case)
+
+
+def _direct_email(conn) -> None:
+    """Search one email address with every email source, without a grid."""
+    _screen("email · direct lookup")
+    print("  Gmail, Outlook, company mail · enter b to go back")
+    raw = _ask("  email address › ")
+    if raw is None or raw.strip().lower() in ("", "b", "back", "q"):
+        return
+    try:
+        target = validate_target(raw.strip().lower(), "email")
+    except ValueError as exc:
+        print(f"\n  error: {exc}")
+        _pause()
+        return
+    print(f"\n  target   {target}")
+    print("  source   email direct\n")
+
+    async def probe():
+        stream = Stream()
+        limiter = HostLimiter(CFG.per_host, CFG.rate)
+        timeout = aiohttp.ClientTimeout(total=max(30.0, CFG.timeout * 3))
+        async with aiohttp.ClientSession(
+                headers=HEADERS, timeout=timeout) as session:
+            hits = await identity_pass_email(session, target, stream, limiter)
+        return hits, stream
+
+    try:
+        hits, stream = asyncio.run(probe())
+    except KeyboardInterrupt:
+        return
+    except Exception as exc:
+        print(f"\n  error: {exc}")
+        _pause()
+        return
+    case = Case(case_id=secrets.token_hex(5), target=target,
+                target_type="email",
+                created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    case.hits = sort_hits(dedupe_hits(
+        hit for hit in hits if isinstance(hit, Hit)))
+    build_graph(case)
+    case.dossier = build_identity(case)
+    case.exposure = exposure_summary(case)
+    persist_case(conn, case, stream)
+    render_board(case)
+    if not case.hits:
+        print("  no public records found for this email "
+              "(mail servers alone do not reveal the person)")
+    _pause()
+    _case_actions(conn, case)
+
 
 def _new_investigation(conn) -> None:
     _screen("new investigation")
@@ -18893,7 +19419,7 @@ def _toolbox() -> None:
         name = _ask("\n  tool name (enter=back) › ")
         if not name:
             return
-        spec = TOOLKIT.get(name.lower())
+        spec = TOOLKIT.get(_tool_key(name))
         if spec is None:
             print("  unknown tool")
             _pause()
@@ -19044,7 +19570,8 @@ def _help_screen() -> None:
     print("    tdox alice --loose (skip catch-all probes)")
     print("\n  Menu keys")
     print("    1 scan · 2 batch · 3 monitor · 4 cases · 5 search")
-    print("    f facebook · i instagram · s snapchat (direct lookups)")
+    print("    f facebook · i instagram · s snapchat · x x/twitter")
+    print("    tg telegram · e email/gmail (direct lookups)")
     print("    6 site health · 7 registry · 8 canary audit")
     print("    9 settings · t toolbox · h help · a about")
     print("    every case has t) trace for the full chain")
@@ -19109,9 +19636,9 @@ def menu(conn) -> None:
             print("  f  facebook                 6  site health")
             print("  i  instagram                7  browse registry")
             print("  s  snapchat                 8  canary audit")
-            print("                             SYSTEM")
-            print("                             9  settings")
-            print("                             t  toolbox")
+            print("  x  x / twitter              SYSTEM")
+            print("  tg telegram                 9  settings")
+            print("  e  email / gmail            t  toolbox")
             print("                             d  discord token")
             print("                             h  help · a  about · q quit")
             choice = _ask("\n  select › ")
@@ -19143,6 +19670,12 @@ def menu(conn) -> None:
                 _direct_social(conn, "instagram")
             elif choice in ("s", "snapchat", "snap"):
                 _direct_social(conn, "snapchat")
+            elif choice in ("x", "twitter", "tw"):
+                _direct_social(conn, "twitter")
+            elif choice in ("tg", "telegram"):
+                _direct_social(conn, "telegram")
+            elif choice in ("e", "email", "gmail"):
+                _direct_email(conn)
             elif choice in ("d", "discord", "token"):
                 _token_screen()
             elif choice in ("t", "tool", "tools", "toolbox"):
