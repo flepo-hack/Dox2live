@@ -174,10 +174,13 @@ class WiringTests(unittest.TestCase):
                      "keyserver_email", "orcid_email", "email_policy"):
             self.assertIn(name, source)
 
-    def test_github_email_no_longer_uses_commit_search(self):
+    def test_github_email_uses_exact_commit_search_then_user_index(self):
         source = inspect.getsource(Tdox.github_email_search)
-        self.assertNotIn("search/commits", source)
+        self.assertIn("github_email_commits", source)
         self.assertIn("search/users", source)
+        commit_source = inspect.getsource(Tdox.github_email_commits)
+        self.assertIn("search/commits", commit_source)
+        self.assertIn("parse_github_email_commits", commit_source)
 
     def test_plain_username_scan_uses_the_new_sources(self):
         source = inspect.getsource(Tdox.run_case)

@@ -191,7 +191,7 @@ python3 Tdox.py --list-tools
 | discord_id | 17-20 digits | profile, connections, risk score, leaks, same name on other sites |
 | steam | 17-digit id64 or vanity | profile, real name, old names, groups, commenters, friends and public emails |
 | roblox | user id or username | profile, display name, bio, account age |
-| phone | `+14155550100` | validity, country, carrier, line type, timezones, LeakCheck records |
+| phone | `+14155550100` | validity, country, carrier, line type, timezones and public Telegram channel mentions |
 | ip | `8.8.8.8` | geo consensus (5 providers), ISP, ASN, proxy flags, ports, vulns, PTR plus the PTR domain DNS, Spamhaus and SpamCop; CDN edge addresses are labelled `cdn` and never shown as a user location |
 | domain | `example.com` | DNS, RDAP, certificates, security.txt, urlscan, first archive snapshot; when the site is behind a CDN, public non-CDN subdomain hosts are checked and labelled as direct hosts or third-party services, never guessed as the origin |
 | wallet | BTC or ETH address | balance, transaction count, contracts, ENS, counterpart addresses |
@@ -228,9 +228,12 @@ never gets a location on the identity card.
 Phone parsing is offline. With `phonenumbers` installed you get carrier,
 line type and timezone. Without it you still get the E.164 form, a validity
 check and the country for common dialling codes. Use `--phone-region XX` for
-a local number. The digits then go to the free LeakCheck public API, so a
-number that appears in a public breach source shows the record count and the
-source names. Those hits say `same number, not proof`.
+a local number. Phone digits are not sent to LeakCheck: its public API only
+accepts an email, an email hash or a username, so digits come back as
+username-prefix noise instead of records for the number. A full phone scan
+and the direct phone menu key (`p`) also search public Telegram channels
+that name the exact number. They never return an owner, address or
+password: carrier, CNAM and phone-owner data are not public.
 
 Wallet checks read public chain data from mempool.space, Blockscout and
 Ethplorer. They report the balance, the volume and the newest counterpart
@@ -380,9 +383,9 @@ Modules: `identity`, `email`, `domain`, `leaks`, `hibp`, `github`,
 `twitch`, `duolingo`, `threads`, `soundcloud`, `snapchat`, `facebook`,
 `instagram`, `twitter` (`x` is an alias), `openpgp`.
 The menu has the same list under `t`. Direct menu keys are `f` Facebook,
-`i` Instagram, `s` Snapchat, `x` X/Twitter, `tg` Telegram and `e`
-Email/Gmail; each takes a handle, profile URL or address and saves the
-result as a case.
+`i` Instagram, `s` Snapchat, `x` X/Twitter, `tg` Telegram, `e`
+Email/Gmail, `p` Phone and `l` IP/location; each takes a handle, profile
+URL, address, number or IP and saves the result as a case.
 
 ## Trace: one clue into the next
 
@@ -526,7 +529,9 @@ Every run shows a short exposure block when it finds leaks:
 Sources and what they give:
 
 - **LeakCheck public**: record count, breach names and dates, and the data
-  classes in the leak (name, phone, address, IP, password).
+  classes in the leak (name, phone, address, IP, password). LeakCheck only
+  accepts an email, an email hash or a username; phone digits are not sent
+  to it because its public API treats them as a username prefix.
 - **XposedOrNot**: breach list, paste count and the API risk label.
 - **Hudson Rock**: infostealer records. Computer name, malware family,
   operating system, the Windows user in the malware path, masked IP,
@@ -671,9 +676,14 @@ profile name is still a claim that the owner typed, not proof of a person.
   channels whose own text holds the exact email, phone or handle. In
   `--deep`, an older archived snapshot that shows a different display
   name or bio becomes a `telegram-history` hit with its date.
-- **GitHub email search.** The public user index resolves an email to a
-  GitHub login, name, company and location. The old commit search was
-  removed: without a token it could credit a commit to the wrong person.
+- **GitHub email search.** First it checks GitHub public commit search for
+  the exact `author-email` and keeps only a real login whose commit author
+  email matches exactly (skipping `web-flow`, `invalid-email-address` and
+  bots). The hit says the email can be forged and is not proof. If no exact
+  commit exists, the public user index resolves the email to a login; that
+  fallback is marked `user-index match` and not proof. An organization
+  account is saved as a `contact`, never as a person's name on the identity
+  card.
 - **HTTP header scan.** `--tool headers` reports server, redirects,
   cookie flags and missing security headers.
 - **Extra sources.** Keyless profiles from CodeWars, Gitea/Forgejo, Mixcloud
@@ -777,20 +787,26 @@ The card reads these fields from the sources that publish them:
   bio is followed too.
 - **Instagram, X, Facebook, Discord and Spotify profiles.** Instagram
   reads the public web-profile JSON endpoint with a page-meta fallback
-  (name, bio, links, public email, followers, posts and avatar). X reads
+  (name, bio, links, public email, followers, posts and avatar). When the
+  direct API and page both fail (login wall or 429), it fetches
+  `https://r.jina.ai/https://picmany.com/<handle>` and parses the rendered
+  public profile: JSON-LD Person (or Markdown), the h1 handle, exact counts
+  from the stats titles, bio links and the verified badge. Error pages
+  (`Profile not found`, `temporarily unavailable`) and a wrong handle are
+  rejected. A PicMany hit carries `resolver` `picmany` and conf 82. X reads
   FxTwitter JSON and falls back to the page meta (name, bio, location,
   counts, links, join date). Facebook reads public page meta from the
   site or the mobile mirror and rejects login/checkpoint pages and a
   canonical URL that belongs to another account; legacy 4-character Page
   names such as `nasa` are accepted. When the direct Instagram or Facebook
-  routes return nothing (login wall, 429 or 400), a no-key public free-tool
+  routes and the PicMany fallback return nothing, a no-key public free-tool
   fallback tries TrueScrape's `/api/tools/run` first and Scrapier's public
   tool route second. Those free tools can answer 429 after a few lookups, so
   Facebook then asks the official public oEmbed page card
   (`graph.facebook.com/oembed_page`), which confirms the page URL and its
   display name (resolver `oembed`, conf 78). The returned handle or page id
   must match the request, and a fallback hit carries `resolver`
-  (`truescrape`, `scrapier` or `oembed`) in its extra data. A login wall or
+  (`picmany`, `truescrape`, `scrapier` or `oembed`) in its extra data. A login wall or
   rate limit from a datacenter IP gives no hit, never a guess. Threads reads the page meta from `threads.net` or
   `threads.com`; when Meta returns 429 or an empty page, a no-key fallback
   tries TrueScrape's `threads.profile` tool first and Jina Reader HTML
@@ -1152,7 +1168,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1140 tests cover source paths, tiers, similar-handle scoring, stricter
+1154 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1168,7 +1184,7 @@ the Telegram page parser, trace candidates, lead marks, chain paths, the
 trace depth flags, the security.txt parser, urlscan parsing, Keybase
 proofs, hub page links, the Telegram site follow, the Kick and Minecraft
 parsers, the Discord name pivot, the connection URLs, the PTR record, the
-email local-part pivot, the phone leak lookup, the wallet counterparts, the
+email local-part pivot, the phone metadata lookup, the wallet counterparts, the
 automatic pivot rounds, the Telegram bio row, the Telegram account types
 and name hint, the exact-text Telegram channel search, the next-step
 hints, the new CodeWars/Gitea/Mixcloud/Liberapay parsers, HTTPS-only IP
@@ -1219,4 +1235,10 @@ fallback, canonical-only proof rejection and catch-all parity, presence-only
 cluster skipping, TLS certificate and SSL handshake retry safety,
 direct social tasks in username scans, `--tool x`, the `x`/`tg`/`e` menu
 entries, Facebook oEmbed parsing and fallback, profile-URL hit dedupe, and
-the Gmail/mail-provider note.
+the Gmail/mail-provider note. v77 covers the Jina Reader -> PicMany
+Instagram fallback (HTML JSON-LD Person, h1 handle, exact stats titles, bio
+links and Markdown), wrong-handle and error-page rejection, exact GitHub
+commit author-email matching, the marked unverified user-index fallback,
+organization accounts kept as contacts instead of person names, removing
+phone digits from LeakCheck and its tool kinds, public Telegram search in
+phone scans, and direct phone/IP menu keys.

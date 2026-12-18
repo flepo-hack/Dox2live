@@ -5752,6 +5752,7 @@ FACEBOOK_HEADERS = dict(HEADERS, **{
 })
 SCRAPIER_IG_TOOL_URL = "https://scrapier.io/api/tools/instagram-profile/"
 SCRAPIER_FB_TOOL_URL = "https://scrapier.io/api/tools/facebook-page/"
+PICMANY_PROFILE_URL = "https://picmany.com/"
 SCRAPIER_HEADERS = dict(HEADERS, **{
     "Accept": "application/json",
     "Content-Type": "application/json",
@@ -6023,6 +6024,217 @@ def parse_instagram_page(body: str, username: str = "") -> dict:
     }
 
 
+def _picmany_count(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if re.fullmatch(r"[\d,]+", text):
+        return text.replace(",", "")
+    return text[:24]
+
+
+def _picmany_before_sections(body: str) -> str:
+    text = str(body or "")
+    cut = re.search(r"Story highlights|Latest Instagram posts|##\s+About\b",
+                    text, re.I)
+    return text[:cut.start()] if cut else text
+
+
+def _picmany_bio_links(body: str) -> List[str]:
+    head = _picmany_before_sections(body)
+    raw = re.findall(
+        r'<a\b[^>]*href=["\']([^"\']+)["\']', head, re.I)
+    return _social_links(
+        raw, skip_hosts=("instagram.com", "instagr.am", "facebook.com",
+                         "fb.com", "picmany.com", "threads.com",
+                         "threads.net"))
+
+
+def _parse_picmany_markdown(body: str, wanted: str) -> dict:
+    title = ""
+    for line in str(body or "").splitlines():
+        if line.startswith("Title:"):
+            title = line.split(":", 1)[1].strip()
+            break
+    match = re.match(r"^(.+?)\s*\(@([A-Za-z0-9._]+)\)", title)
+    if not match:
+        match = re.search(r"^#\s*(.+?)@([A-Za-z0-9._]+)\s*$",
+                          str(body or ""), re.M)
+    if not match:
+        return {}
+    name, handle = match.group(1).strip(), match.group(2)
+    if not name or not handle or not INSTAGRAM_HANDLE_RE.fullmatch(handle):
+        return {}
+    if wanted and handle.lower() != wanted.lower():
+        return {}
+    stats = {"posts": "", "followers": "", "following": ""}
+    for value, label in re.findall(
+            r"\*\*([\d.,]+[KMB]?)\*\*\s*(Posts|Followers|Following)",
+            str(body or "")):
+        stats[label.lower()] = _picmany_count(value)
+    about = re.search(
+        r"has\s+([\d,]+)\s+followers on Instagram,\s*follows\s+"
+        r"([\d,]+)\s+accounts?\s+and\s+has\s+(?:about\s+)?"
+        r"([\d.,]+[KMB]?)\s+posts", str(body or ""), re.I)
+    if about:
+        stats["followers"] = _picmany_count(about.group(1))
+        stats["following"] = _picmany_count(about.group(2))
+        stats["posts"] = _picmany_count(about.group(3))
+    bio = ""
+    lines = str(body or "").splitlines()
+    for index, line in enumerate(lines):
+        if re.fullmatch(r"\*\*[\d.,]+[KMB]?\*\*\s*Following", line.strip()):
+            chunk: List[str] = []
+            for nxt in lines[index + 1:index + 12]:
+                text = nxt.strip()
+                if not text:
+                    if chunk:
+                        break
+                    continue
+                if text.startswith(("[", "##", "!", "**")):
+                    break
+                chunk.append(text)
+            bio = " ".join(chunk).strip()
+            break
+    links = _social_links(
+        re.findall(r"\[[^\]]*\]\((https?://[^)\s]+)\)",
+                 _picmany_before_sections(body)),
+        skip_hosts=("instagram.com", "instagr.am", "facebook.com",
+                    "fb.com", "picmany.com", "threads.com", "threads.net"))
+    emails = _social_emails(bio)
+    verified = "Instagram shows the account as verified" in str(body or "")
+    private = bool(re.search(r"\bprivate account\b|\baccount is private\b",
+                             str(body or ""), re.I))
+    if not any((name, bio, stats["followers"], stats["posts"], links, emails)):
+        return {}
+    return {
+        "username": handle,
+        "name": name or handle,
+        "full_name": name,
+        "bio": bio[:300],
+        "links": links[:6],
+        "emails": emails,
+        "followers": stats["followers"],
+        "following": stats["following"],
+        "posts": stats["posts"],
+        "verified": verified,
+        "private": private,
+        "category": "",
+        "avatar": "",
+        "id": "",
+    }
+
+
+def parse_picmany_profile(body: str, username: str = "") -> dict:
+    """Public Instagram profile from PicMany, as HTML or Markdown."""
+    body = str(body or "")
+    if not body:
+        return {}
+    wanted = str(username or "").strip().lstrip("@")
+    low = body[:4000].lower()
+    if any(marker in low for marker in (
+            "temporarily unavailable", "profile not found",
+            "couldn't find @", "could not be loaded",
+            "instagram did not answer", "service unavailable", "page not found")):
+        return {}
+    if "<html" not in low and "<h1" not in low and "<body" not in low:
+        return _parse_picmany_markdown(body, wanted)
+    node: dict = {}
+    for item in _jsonld_objects(body):
+        graph = item.get("@graph") if isinstance(item.get("@graph"), list) \
+            else [item]
+        for row in graph:
+            if not isinstance(row, dict):
+                continue
+            kind = row.get("@type")
+            kinds = kind if isinstance(kind, list) else [kind]
+            if "Person" in kinds:
+                node = row
+                break
+        if node:
+            break
+    signals = parse_signals(body)
+    name = str(node.get("name") or "").strip()
+    handle = str(node.get("alternateName") or "").strip().lstrip("@")
+    if not handle or not name:
+        fragment = re.search(
+            r'<h1[^>]*>.*?<span[^>]*dir=["\']auto["\'][^>]*>(.*?)</span>'
+            r'\s*<span[^>]*h1-handle[^>]*>@([A-Za-z0-9._]+)', body, re.S)
+        if fragment:
+            name = name or strip_tags(fragment.group(1))
+            handle = handle or fragment.group(2)
+    if not handle:
+        title = (signals.meta.get("og:title") or signals.title or "").strip()
+        match = re.match(r"^(.+?)\s*\(@([A-Za-z0-9._]+)\)", title)
+        if match:
+            name = name or match.group(1).strip()
+            handle = match.group(2)
+    if not handle or not INSTAGRAM_HANDLE_RE.fullmatch(handle):
+        return {}
+    if wanted and handle.lower() != wanted.lower():
+        return {}
+    bio = str(node.get("description") or "").strip()
+    ident = node.get("identifier")
+    user_id = str(ident.get("value") or "").strip() \
+        if isinstance(ident, dict) else ""
+    avatar = str(node.get("image") or "").strip()
+    links = _picmany_bio_links(body)
+    if not links:
+        were = node.get("sameAs")
+        links = _social_links(
+            were if isinstance(were, list) else [],
+            skip_hosts=("instagram.com", "instagr.am", "facebook.com",
+                        "fb.com", "picmany.com", "threads.com",
+                        "threads.net"))
+    stats = {"posts": "", "followers": "", "following": ""}
+    for value, label in re.findall(
+            r'<b[^>]*title="([^"]+)"[^>]*>[^<]*</b>\s*<span>\s*'
+            r'(Posts|Followers|Following)\s*</span>', body, re.I):
+        stats[label.lower()] = _picmany_count(html.unescape(value))
+    desc_meta = (signals.meta.get("og:description")
+                 or signals.meta.get("description") or "")
+    if not stats["followers"]:
+        found = re.search(r"([\d.,]+[KMB]?)\s+followers", desc_meta, re.I)
+        if found:
+            stats["followers"] = _picmany_count(found.group(1))
+    if not stats["posts"]:
+        found = re.search(r"([\d.,]+[KMB]?)\s+posts", desc_meta, re.I)
+        if found:
+            stats["posts"] = _picmany_count(found.group(1))
+    if not bio and desc_meta:
+        found = re.match(r"^.+?\(@[^)]+\)\s+on Instagram:\s*(.*)$",
+                         desc_meta, re.S)
+        if found:
+            bio = re.split(r"\s+·\s+(?:[\d.,]+[KMB]?\s+followers|posts)",
+                           found.group(1), maxsplit=1)[0].strip()
+    if not name:
+        name = handle
+    emails = _social_emails(bio)
+    verified = ('aria-label="Verified"' in body
+                or "Instagram shows the account as verified" in body)
+    private = bool(re.search(
+        r"\bprivate account\b|\baccount is private\b",
+        signals.visible or "", re.I))
+    if not any((name, bio, stats["followers"], stats["posts"], links, emails)):
+        return {}
+    return {
+        "username": handle,
+        "name": name or handle,
+        "full_name": name,
+        "bio": bio[:300],
+        "links": links[:6],
+        "emails": emails,
+        "followers": stats["followers"],
+        "following": stats["following"],
+        "posts": stats["posts"],
+        "verified": verified,
+        "private": private,
+        "category": "",
+        "avatar": avatar,
+        "id": user_id,
+    }
+
+
 def _truescrape_social_payload(data: Any, platform: str) -> dict:
     """The profile object inside a TrueScrape free-tool response."""
     if not isinstance(data, dict) or data.get("success") is False:
@@ -6175,6 +6387,20 @@ async def instagram_lookup(session, username, stream, limiter=None):
             info = parse_instagram_page(page.body or "", handle)
             if info:
                 confidence = 86
+    if not info:
+        try:
+            picmany_url = PICMANY_PROFILE_URL + quote(handle, safe="")
+            jina = await fetch_page(
+                session, "GET", JINA_READER_URL + picmany_url,
+                headers=dict(HEADERS, **{"X-Return-Format": "html"}),
+                limiter=limiter, timeout=35)
+            if not jina.error and jina.status == 200:
+                info = parse_picmany_profile(jina.body or "", handle)
+                if info:
+                    confidence = 82
+                    used_fallback = "picmany"
+        except Exception as exc:
+            debug_log("instagram picmany fallback", exc)
     if not info:
         fallbacks = (
             ("truescrape", TRUESCRAPE_TOOL_URL, TRUESCRAPE_HEADERS,
@@ -10653,75 +10879,182 @@ async def hn_mentions(session, value, stream, limiter=None):
     return [hit]
 
 
-async def github_email_search(session, email, stream, limiter=None):
-    """Public commits authored with this email often carry the GitHub login."""
+def parse_github_email_commits(data: Any, email: str) -> dict:
+    """The GitHub login whose public commits use this exact author email."""
+    out = {"login": "", "name": "", "count": 0, "total": 0, "url": ""}
+    want = str(email or "").strip().lower()
+    items = data.get("items") if isinstance(data, dict) else None
+    if not want or not isinstance(items, list):
+        return out
+    counts: Dict[str, int] = {}
+    names: Dict[str, str] = {}
+    urls: Dict[str, str] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        commit = item.get("commit") if isinstance(item.get("commit"), dict) else {}
+        author = commit.get("author") if isinstance(commit.get("author"), dict) else {}
+        if str(author.get("email") or "").strip().lower() != want:
+            continue
+        account = item.get("author") if isinstance(item.get("author"), dict) else {}
+        login = str(account.get("login") or "").strip()
+        if not login or login.lower() in ("web-flow", "invalid-email-address"):
+            continue
+        name = str(author.get("name") or "").strip()
+        if "[bot]" in name.lower() or login.lower().endswith("[bot]"):
+            continue
+        counts[login] = counts.get(login, 0) + 1
+        if name and login not in names:
+            names[login] = name
+        url = str(item.get("html_url") or "").strip()
+        if url.startswith("https://github.com/") and login not in urls:
+            urls[login] = url
+    if not counts:
+        return out
+    best = sorted(counts.items(), key=lambda row: (-row[1], row[0].lower()))[0][0]
+    out.update({"login": best, "name": names.get(best, ""),
+                "count": counts[best], "total": sum(counts.values()),
+                "url": urls.get(best, "")})
+    return out
+
+
+async def github_email_commits(session, email, limiter=None) -> dict:
+    """Exact author-email matches from GitHub's public commit search."""
     headers = {**HEADERS,
                "Accept": "application/vnd.github.cloak-preview+json"}
     token = os.environ.get("GITHUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    # GitHub no longer matches author-email reliably without a token, and a
-    # loose match can credit a commit to the wrong person. The public user
-    # search index is exact enough and needs no key.
-    logins: List[str] = []
-    names: List[str] = []
-    repos: List[str] = []
+    data = await _json_page(
+        session, "https://api.github.com/search/commits",
+        params={"q": f"author-email:{email}", "per_page": 10},
+        headers=headers, limiter=limiter)
+    return parse_github_email_commits(data, email)
+
+
+async def github_email_search(session, email, stream, limiter=None):
+    """Resolve an email through exact public commits, then the user index."""
+    headers = {**HEADERS, "Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    async def profile_for(login: str) -> dict:
+        if not login:
+            return {}
+        data = await _json_page(
+            session,
+            "https://api.github.com/users/" + quote(login, safe=""),
+            headers=headers, limiter=limiter)
+        return data if isinstance(data, dict) else {}
+
+    def profile_fields(profile: dict) -> Tuple[str, str, str, List[str]]:
+        name = str(profile.get("name") or "").strip()
+        company = str(profile.get("company") or "").strip().lstrip("@")[:40]
+        location = str(profile.get("location") or "").strip()[:40]
+        links: List[str] = []
+        blog = str(profile.get("blog") or "").strip()
+        if blog:
+            if "://" not in blog:
+                blog = "https://" + blog.lstrip("/")
+            if blog.startswith("http") and blog not in links:
+                links.append(blog)
+        twitter = str(profile.get("twitter_username") or "").strip().lstrip("@")
+        if twitter:
+            links.append("https://x.com/" + twitter)
+        return name, company, location, links
+
+    # An exact commit author email is tied to the login GitHub shows, but
+    # anyone can set an author email in a commit, so the hit says so.
+    match = await github_email_commits(session, email, limiter)
+    login = str(match.get("login") or "").strip()
+    if login:
+        profile = await profile_for(login)
+        name, company, location, links = profile_fields(profile)
+        name = name or str(match.get("name") or "").strip() or login
+        parts = ["commit author email (can be forged, not proof)",
+                 f"github={login}", "name=" + name[:40]]
+        if company:
+            parts.append("company=" + company)
+        if location:
+            parts.append("location=" + location)
+        hit = Hit("github-email", "identity", email, detail="  ".join(parts),
+                  url=f"https://github.com/{login}",
+                  confidence=84 if profile else 78,
+                  extra={"email": email, "usernames": [login],
+                         "usernames_all": [login], "name": name,
+                         "repos": [], "links": links[:5],
+                         "company": company, "location": location,
+                         "match": "commit",
+                         "commit_count": match.get("count", 0),
+                         "commit_url": match.get("url") or "",
+                         "unverified_email": True})
+        await stream.emit(hit)
+        return [hit]
+
     found = await _json_page(
         session, "https://api.github.com/search/users",
         params={"q": f"{email} in:email", "per_page": 5},
         headers=headers, limiter=limiter)
     found_items = found.get("items") if isinstance(found, dict) else None
+    logins: List[str] = []
     for item in found_items if isinstance(found_items, list) else []:
         login = str((item or {}).get("login") or "").strip()
         if login and login not in logins:
             logins.append(login)
-    links: List[str] = []
-    company = ""
-    location = ""
-    if logins:
-        profile = await _json_page(
-            session,
-            "https://api.github.com/users/" + quote(logins[0], safe=""),
-            headers={**HEADERS, "Accept": "application/vnd.github+json"},
-            limiter=limiter)
-        if isinstance(profile, dict):
-            name = str(profile.get("name") or "").strip()
-            if name and name not in names:
-                names.insert(0, name)
-            company = str(profile.get("company") or "").strip().lstrip("@")[:40]
-            location = str(profile.get("location") or "").strip()[:40]
-            blog = str(profile.get("blog") or "").strip()
-            if blog:
-                if "://" not in blog:
-                    blog = "https://" + blog
-                if blog.startswith("http") and blog not in links:
-                    links.append(blog)
-            twitter = str(profile.get("twitter_username") or "").strip()
-            if twitter:
-                links.append("https://x.com/" + twitter.lstrip("@"))
-    if not logins and not names:
+    if not logins:
         return []
-    parts = []
-    if logins:
-        parts.append("github=" + ", ".join(logins[:4]))
-    if names:
-        parts.append("name=" + names[0][:40])
-    if repos:
-        parts.append("repo=" + repos[0][:50])
-    if company:
-        parts.append("company=" + company)
-    if location:
-        parts.append("location=" + location)
-    hit = Hit("github-email", "identity", email, detail="  ".join(parts),
-              url=(f"https://github.com/{logins[0]}" if logins else
-                   "https://github.com/search"),
-              confidence=90,
-              extra={"email": email, "usernames": logins,
-                     "usernames_all": logins, "name": names[0] if names else "",
-                     "repos": repos, "links": links[:5],
-                     "company": company, "location": location})
-    await stream.emit(hit)
-    return [hit]
+    org_hit: Optional[Hit] = None
+    for candidate in logins[:4]:
+        profile = await profile_for(candidate)
+        if not profile:
+            continue
+        kind = str(profile.get("type") or "").strip().lower()
+        listed = str(profile.get("email") or "").strip().lower()
+        listed_match = bool(listed and listed == email.strip().lower())
+        if kind == "organization":
+            if listed_match and org_hit is None:
+                oname = str(profile.get("name") or candidate).strip()
+                # An organization is a contact, not a person: never put its
+                # display name into the identity-name fields.
+                org_hit = Hit(
+                    "github-email", "contact",
+                    f"{oname} (GitHub organization)",
+                    detail=(f"github={candidate} organization lists email="
+                            f"{email} (self-reported, not proof)"),
+                    url=f"https://github.com/{candidate}", confidence=65,
+                    extra={"email": email, "login": candidate,
+                           "organization": oname, "unverified": True})
+            continue
+        name, company, location, links = profile_fields(profile)
+        name = name or candidate
+        note = ("email listed on GitHub profile (not proof)"
+                if listed_match else
+                "GitHub user-index match (email not shown publicly, not proof)")
+        parts = [note, f"github={candidate}", "name=" + name[:40]]
+        if company:
+            parts.append("company=" + company)
+        if location:
+            parts.append("location=" + location)
+        hit = Hit("github-email", "identity", email, detail="  ".join(parts),
+                  url=f"https://github.com/{candidate}",
+                  confidence=80 if listed_match else 74,
+                  extra={"email": email, "usernames": [candidate],
+                         "usernames_all": [candidate], "name": name,
+                         "repos": [], "links": links[:5],
+                         "company": company, "location": location,
+                         "match": "profile" if listed_match else "index",
+                         "unverified_email": True})
+        emitted = [hit]
+        if org_hit is not None:
+            emitted.insert(0, org_hit)
+        for item in emitted:
+            await stream.emit(item)
+        return emitted
+    if org_hit is not None:
+        await stream.emit(org_hit)
+        return [org_hit]
+    return []
 
 
 async def http_headers(session, url, stream, limiter=None):
@@ -13236,16 +13569,9 @@ async def phone_full(session, phone, stream, limiter=None):
                                         else "builtin")})
     await stream.emit(hit)
     hits = [hit]
-    digits = re.sub(r"\D", "", info["e164"] or phone)
-    if digits and not CFG.offline:
-        for leak in await leakcheck(session, digits, stream):
-            leak.confidence = min(leak.confidence, 65)
-            leak.extra["same_number"] = True
-            leak.extra["term"] = digits
-            if "same number, not proof" not in leak.detail:
-                leak.detail = (leak.detail +
-                               "  same number, not proof").strip()
-            hits.append(leak)
+    # LeakCheck Public accepts email addresses, email hashes and usernames
+    # only. Sending phone digits there returns username-prefix matches, not
+    # records for this number, so phone stays on real libphonenumber fields.
     return hits
 
 
@@ -17314,7 +17640,7 @@ TOOLKIT: Dict[str, dict] = {
                  "func": lambda s, t, st, l: emailrep_check(s, t, st, l)},
     "xposedornot": {"kinds": ("email",), "help": "Breach analytics",
                     "func": lambda s, t, st, l: xposedornot(s, t, st)},
-    "leakcheck": {"kinds": ("email", "username", "phone"),
+    "leakcheck": {"kinds": ("email", "username"),
                   "help": "Leakcheck public sources",
                   "func": lambda s, t, st, l: leakcheck(s, t, st)},
     "hudsonrock": {"kinds": ("email", "username"),
@@ -17342,7 +17668,8 @@ TOOLKIT: Dict[str, dict] = {
               "func": lambda s, t, st, l: dnsbl_check(s, t, st, l)},
     "ptr": {"kinds": ("ip",), "help": "Reverse DNS name",
             "func": lambda s, t, st, l: reverse_dns(s, t, st, l)},
-    "phone": {"kinds": ("phone",), "help": "Offline number analysis",
+    "phone": {"kinds": ("phone",),
+              "help": "Country, line type, carrier and timezone",
               "func": lambda s, t, st, l: phone_full(s, t, st, l)},
     "wallet": {"kinds": ("wallet",), "help": "BTC or ETH balance and volume",
                "func": lambda s, t, st, l: wallet_full(s, t, st, l)},
@@ -17690,6 +18017,9 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                 stream.phase = "phone"
                 hits.extend(await phone_full(
                     session, target, stream, limiter))
+                if not CFG.offline:
+                    hits.extend(await telegram_search(
+                        session, target, stream, limiter))
 
             elif target_type == "wallet":
                 if not CFG.offline:
@@ -19155,6 +19485,104 @@ def _direct_email(conn) -> None:
     _case_actions(conn, case)
 
 
+def _finish_direct_case(conn, target, target_type, hits, stream,
+                        empty_message):
+    case = Case(case_id=secrets.token_hex(5), target=target,
+                target_type=target_type,
+                created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    case.hits = sort_hits(dedupe_hits(
+        hit for hit in hits if isinstance(hit, Hit)))
+    build_graph(case)
+    case.dossier = build_identity(case)
+    case.exposure = exposure_summary(case)
+    persist_case(conn, case, stream)
+    render_board(case)
+    if not case.hits:
+        print(empty_message)
+    _pause()
+    _case_actions(conn, case)
+
+
+def _direct_phone(conn) -> None:
+    """Analyse one phone number and search public Telegram channels."""
+    _screen("phone · direct lookup")
+    print("  country, line type, carrier and timezone · enter b to go back")
+    raw = _ask("  phone number › ")
+    if raw is None or raw.strip().lower() in ("", "b", "back", "q"):
+        return
+    try:
+        target = validate_target(raw.strip(), "phone")
+    except ValueError as exc:
+        print(f"\n  error: {exc}")
+        _pause()
+        return
+    print(f"\n  target   {target}")
+    print("  source   phone direct\n")
+
+    async def probe():
+        stream = Stream()
+        limiter = HostLimiter(CFG.per_host, CFG.rate)
+        timeout = aiohttp.ClientTimeout(total=max(30.0, CFG.timeout * 3))
+        async with aiohttp.ClientSession(
+                headers=HEADERS, timeout=timeout) as session:
+            hits = await phone_full(session, target, stream, limiter)
+            if not CFG.offline:
+                hits.extend(await telegram_search(
+                    session, target, stream, limiter))
+        return hits, stream
+
+    try:
+        hits, stream = asyncio.run(probe())
+    except KeyboardInterrupt:
+        return
+    except Exception as exc:
+        print(f"\n  error: {exc}")
+        _pause()
+        return
+    _finish_direct_case(
+        conn, target, "phone", hits, stream,
+        "  no public records found for this phone "
+        "(owner and carrier data are not public)")
+
+
+def _direct_ip(conn) -> None:
+    """Geo consensus, network, ASN, ports and co-hosts for one IP."""
+    _screen("ip · direct lookup")
+    print("  location, network, ASN, ports and co-hosts · enter b to go back")
+    raw = _ask("  IP address › ")
+    if raw is None or raw.strip().lower() in ("", "b", "back", "q"):
+        return
+    try:
+        target = validate_target(raw.strip(), "ip")
+    except ValueError as exc:
+        print(f"\n  error: {exc}")
+        _pause()
+        return
+    print(f"\n  target   {target}")
+    print("  source   ip direct\n")
+
+    async def probe():
+        stream = Stream()
+        limiter = HostLimiter(CFG.per_host, CFG.rate)
+        timeout = aiohttp.ClientTimeout(total=max(30.0, CFG.timeout * 3))
+        async with aiohttp.ClientSession(
+                headers=HEADERS, timeout=timeout) as session:
+            hits = await ip_lookup(session, target, stream, limiter)
+        return hits, stream
+
+    try:
+        hits, stream = asyncio.run(probe())
+    except KeyboardInterrupt:
+        return
+    except Exception as exc:
+        print(f"\n  error: {exc}")
+        _pause()
+        return
+    _finish_direct_case(
+        conn, target, "ip", hits, stream,
+        "  no public records found for this IP")
+
+
 def _new_investigation(conn) -> None:
     _screen("new investigation")
     print("  1 username   2 email   3 discord   4 phone")
@@ -19571,7 +19999,8 @@ def _help_screen() -> None:
     print("\n  Menu keys")
     print("    1 scan · 2 batch · 3 monitor · 4 cases · 5 search")
     print("    f facebook · i instagram · s snapchat · x x/twitter")
-    print("    tg telegram · e email/gmail (direct lookups)")
+    print("    tg telegram · e email/gmail · p phone · l ip/location")
+    print("    (direct lookups)")
     print("    6 site health · 7 registry · 8 canary audit")
     print("    9 settings · t toolbox · h help · a about")
     print("    every case has t) trace for the full chain")
@@ -19638,7 +20067,8 @@ def menu(conn) -> None:
             print("  s  snapchat                 8  canary audit")
             print("  x  x / twitter              SYSTEM")
             print("  tg telegram                 9  settings")
-            print("  e  email / gmail            t  toolbox")
+            print("  e  email / gmail            p  phone")
+            print("  l  ip / location            t  toolbox")
             print("                             d  discord token")
             print("                             h  help · a  about · q quit")
             choice = _ask("\n  select › ")
@@ -19676,6 +20106,10 @@ def menu(conn) -> None:
                 _direct_social(conn, "telegram")
             elif choice in ("e", "email", "gmail"):
                 _direct_email(conn)
+            elif choice in ("p", "phone", "ph"):
+                _direct_phone(conn)
+            elif choice in ("l", "ip", "location", "loc"):
+                _direct_ip(conn)
             elif choice in ("d", "discord", "token"):
                 _token_screen()
             elif choice in ("t", "tool", "tools", "toolbox"):

@@ -86,23 +86,17 @@ class PhoneLeakTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         Tdox.CFG = self.old_cfg
 
-    async def test_number_is_searched_in_breach_sources(self):
-        seen = {}
-
+    async def test_phone_is_not_sent_to_leakcheck(self):
         async def fake_leak(session, term, stream):
-            seen["term"] = term
-            return [Tdox.Hit("leakcheck", "exposure", "3 leaked records",
-                             detail="records=3", confidence=70,
-                             extra={"records": 3})]
+            raise AssertionError("LeakCheck must not be called for a phone")
 
         with mock.patch.object(Tdox, "leakcheck", side_effect=fake_leak):
             hits = await Tdox.phone_full(None, "+14155552671",
                                          Tdox.Stream(), None)
-        self.assertEqual(seen["term"], "14155552671")
-        self.assertEqual(len(hits), 2)
-        self.assertEqual(hits[1].confidence, 65)
-        self.assertTrue(hits[1].extra["same_number"])
-        self.assertIn("same number, not proof", hits[1].detail)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].source, "phone")
+        self.assertEqual(hits[0].extra["e164"], "+14155552671")
+        self.assertNotIn("leakcheck", [hit.source for hit in hits])
 
 
 class EthereumPeerTests(unittest.IsolatedAsyncioTestCase):
