@@ -1633,6 +1633,7 @@ SOFT_404_TITLE = (
     "content is no longer available", "this content is not available",
     "couldn't find that user", "could not find that user",
     "we couldn't find that page", "the page you're looking for",
+    "undefined",
 )
 SOFT_404_WEAK = (
     "not available", "unavailable", "no longer available", "nothing here",
@@ -2346,6 +2347,9 @@ def verify_profile_signals(body: str, username: str, target_url: str,
     identity_low = identity.lower()
 
     if _contains_any(identity_low, SOFT_404_TITLE):
+        return False, "soft-404", 0, signals
+    canonical_low = str(signals.meta.get("canonical") or "").lower()
+    if "/undefined" in canonical_low or "/null" in canonical_low:
         return False, "soft-404", 0, signals
     if _contains_any(signals.visible, SOFT_404_VISIBLE):
         return False, "soft-404", 0, signals
@@ -7164,9 +7168,10 @@ async def discord_lookup(session, value, stream, limiter=None):
             debug_log("discord lookup profile", exc)
         hits = [hit for hit in hits
                 if isinstance(hit, Hit) and hit.source != "snowflake"]
+    public_user: dict = {}
     if not any(hit.source in ("discord-profile", "discord-lookup")
                for hit in hits):
-        _user, public_hits = await discord_public_lookup(
+        public_user, public_hits = await discord_public_lookup(
             session, did, stream, scope="")
         hits.extend(public_hits)
     if not any(hit.source == "discord-connection" for hit in hits):
@@ -7200,6 +7205,21 @@ async def discord_lookup(session, value, stream, limiter=None):
             session, did, stream, current=current))
     except Exception as exc:
         debug_log("discord lookup history", exc)
+    guild_user = public_user if discord_primary_guild(public_user) else None
+    if guild_user is None:
+        for hit in hits:
+            if isinstance(hit.extra, dict) and (
+                    isinstance(hit.extra.get("clan"), dict)
+                    or isinstance(hit.extra.get("primary_guild"), dict)):
+                guild_user = {"clan": hit.extra.get("clan")
+                              or hit.extra.get("primary_guild")}
+                break
+    if guild_user:
+        try:
+            hits.extend(await discord_public_guild(
+                session, guild_user, did, stream))
+        except Exception as exc:
+            debug_log("discord lookup guild", exc)
     return dedupe_hits(hit for hit in hits if isinstance(hit, Hit))
 
 
@@ -7873,6 +7893,211 @@ async def discord_username_history(session, user_id, stream,
     return hits
 
 
+DISCORD_INVITE_RE = re.compile(
+    r"discord(?:app)?\.(?:com/invite|gg)/([A-Za-z0-9-]{2,64})", re.I)
+
+
+def discord_primary_guild(user: Any) -> dict:
+    """The guild tag shown on a public Discord profile, if one is set."""
+    if not isinstance(user, dict):
+        return {}
+    clan = user.get("clan")
+    if not isinstance(clan, dict):
+        clan = user.get("primary_guild")
+    if not isinstance(clan, dict):
+        return {}
+    if clan.get("identity_enabled") is False:
+        return {}
+    guild_id = str(clan.get("identity_guild_id")
+                   or clan.get("id") or "").strip()
+    if not SNOWFLAKE_RE.fullmatch(guild_id):
+        return {}
+    tag = str(clan.get("tag") or "").strip()
+    return {"id": guild_id, "tag": tag[:40]}
+
+
+async def discord_public_guild(session, user, user_id, stream):
+    """Resolve the guild badge on a profile with Discord's public widget
+    and invite endpoints. The badge is profile data, not proof of membership."""
+    guild = discord_primary_guild(user)
+    if not guild or CFG.offline:
+        return []
+    guild_id = guild["id"]
+    tag = guild["tag"]
+    headers = {**HEADERS, "Accept": "application/json"}
+    widget = await _json_page(
+        session,
+        f"https://discord.com/api/v10/guilds/{guild_id}/widget.json",
+        headers=headers, timeout=15)
+    name = ""
+    invite = ""
+    presence: Optional[int] = None
+    if isinstance(widget, dict) and str(widget.get("id") or "") == guild_id:
+        name = str(widget.get("name") or "").strip()
+        raw_invite = str(widget.get("instant_invite") or "").strip()
+        if DISCORD_INVITE_RE.search(raw_invite):
+            invite = raw_invite
+        raw_presence = widget.get("presence_count")
+        try:
+            if raw_presence is not None:
+                presence = int(raw_presence)
+        except (TypeError, ValueError):
+            presence = None
+    if not name:
+        if not tag:
+            return []
+        hit = Hit("discord-guild", "community", f"guild {guild_id}",
+                  detail=(f"profile guild tag={tag}  guild_id={guild_id}  "
+                          "server info not public (widget off)"),
+                  url=(f"https://discord.com/users/{user_id}"
+                       if user_id else ""),
+                  confidence=75, scope="target",
+                  extra={"guild_id": guild_id, "clan_tag": tag,
+                         "discord_id": user_id, "guild_widget": False,
+                         "note": "guild tag on the profile; "
+                                 "membership not proven"})
+        await stream.emit(hit)
+        return [hit]
+    code = ""
+    match = DISCORD_INVITE_RE.search(invite)
+    if match:
+        code = match.group(1)
+    description = ""
+    members: Optional[int] = None
+    vanity = ""
+    if code:
+        data = await _json_page(
+            session,
+            "https://discord.com/api/v10/invites/"
+            f"{quote(code, safe='')}?with_counts=true",
+            headers=headers, timeout=15)
+        if isinstance(data, dict):
+            info = (data.get("guild")
+                    if isinstance(data.get("guild"), dict) else {})
+            if str(info.get("id") or "") == guild_id:
+                name = str(info.get("name") or name).strip() or name
+                description = str(info.get("description") or "").strip()[:160]
+                vanity = str(info.get("vanity_url_code") or "").strip()
+                invite = f"https://discord.com/invite/{code}"
+                raw_members = data.get("approximate_member_count")
+                if raw_members is not None:
+                    try:
+                        members = int(raw_members)
+                    except (TypeError, ValueError):
+                        members = None
+                raw_online = data.get("approximate_presence_count")
+                if raw_online is not None:
+                    try:
+                        presence = int(raw_online)
+                    except (TypeError, ValueError):
+                        pass
+    parts = []
+    if tag:
+        parts.append(f"profile guild tag={tag}")
+    parts.append(f"guild={_clip(name, 80)}")
+    parts.append(f"guild_id={guild_id}")
+    if members is not None:
+        parts.append(f"members~{members}")
+    if presence is not None:
+        parts.append(f"online~{presence}")
+    if invite:
+        parts.append("invite=" + invite.replace("https://", ""))
+    if vanity:
+        parts.append(f"vanity=discord.gg/{vanity}")
+    if description:
+        parts.append("desc=" + _clip(description, 90))
+    hit = Hit("discord-guild", "community", name,
+              detail="  ".join(parts),
+              url=invite or (f"https://discord.com/users/{user_id}"
+                             if user_id else ""),
+              confidence=82, scope="target",
+              extra={"guild_id": guild_id, "guild_name": name,
+                     "clan_tag": tag, "guild_invite": invite,
+                     "vanity_url": vanity, "member_count": members,
+                     "presence_count": presence,
+                     "description": description, "discord_id": user_id,
+                     "guild_widget": True,
+                     "note": "public guild tag on this profile; "
+                             "server data from Discord widget/invite, "
+                             "not proof of identity"})
+    await stream.emit(hit)
+    return [hit]
+
+
+async def discord_username_lookup(session, username, stream, limiter=None):
+    """Exact Discord username -> user id from VaultCord's public index."""
+    name = str(username or "").strip().lstrip("@")
+    if not re.fullmatch(r"[A-Za-z0-9_.]{2,32}", name) or CFG.offline:
+        return []
+    data = await _json_page(
+        session,
+        "https://api.vaultcord.com/webhooks/username-lookup/"
+        + quote(name, safe=""),
+        headers={**HEADERS, "Accept": "application/json"},
+        limiter=limiter, timeout=15)
+    if not isinstance(data, dict) or not data.get("success"):
+        return []
+    rows = data.get("matches")
+    hits: List[Hit] = []
+    seen_ids = set()
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        did = str(row.get("id") or "").strip()
+        matched = str(row.get("matched") or "").strip()
+        current = str(row.get("current_username") or "").strip()
+        if not SNOWFLAKE_RE.fullmatch(did) or did in seen_ids:
+            continue
+        if matched.lower() != name.lower():
+            continue
+        is_current = _as_bool(row.get("is_current"))
+        last = str(row.get("last_seen") or "").strip()[:10]
+        display = current or matched or did
+        parts = [f"discord_id={did}", f"matched={matched}"]
+        if current and current.lower() != matched.lower():
+            parts.append(f"current={current}")
+        if not is_current:
+            parts.append("old username match")
+        if last:
+            parts.append(f"last_seen={last}")
+        parts.append("username match, not proof")
+        extra = {"discord_id": did, "discord_user_id": did,
+                 "matched_username": matched,
+                 "current_username": current,
+                 "is_current": is_current,
+                 "last_seen": str(row.get("last_seen") or "")}
+        handle_value = current or matched
+        if re.fullmatch(r"[A-Za-z0-9_.]{2,32}", handle_value):
+            extra["username"] = handle_value
+            extra["usernames"] = [handle_value]
+        hit = Hit("discord-user", "discord", display,
+                  detail="  ".join(parts),
+                  url=f"https://discord.com/users/{did}",
+                  confidence=88 if is_current else 80, scope="handle",
+                  extra=extra)
+        seen_ids.add(did)
+        await stream.emit(hit)
+        hits.append(hit)
+        if len(hits) >= 3:
+            break
+    return hits
+
+
+def _without_self_discord_name(hits, target_id: str) -> List[Hit]:
+    """Drop a Discord username hit that points back to the target id."""
+    target = str(target_id or "").strip()
+    out: List[Hit] = []
+    for hit in hits or []:
+        if hit.source == "discord-user":
+            extra = hit.extra or {}
+            did = str(extra.get("discord_id")
+                      or extra.get("discord_user_id") or "").strip()
+            if did and did == target:
+                continue
+        out.append(hit)
+    return out
+
+
 async def discord_public_connections(session, user_id,
                                       stream) -> Tuple[List[dict], List[Hit]]:
     url = f"https://japi.rest/discord/v1/user/{user_id}/connections"
@@ -8001,6 +8226,11 @@ async def discord_id_full(session, user_id, stream):
         user, public_hits = await discord_public_lookup(session, user_id,
                                                         stream)
         hits.extend(public_hits)
+    try:
+        hits.extend(await discord_public_guild(
+            session, user, user_id, stream))
+    except Exception as exc:
+        debug_log("discord guild", exc)
     follow_connections = False
     if not connections:
         connections, link_hits = await discord_public_connections(
@@ -12877,10 +13107,13 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             seen_id = str(done.extra.get(key) or "").strip().lower()
             if seen_id:
                 seen["roblox"].add(seen_id)
-        for key in ("discord_id", "discord_user_id"):
-            seen_id = str(done.extra.get(key) or "").strip().lower()
-            if seen_id:
-                seen["discord_id"].add(seen_id)
+        # A username-index or history hit only points at the id; the Discord
+        # profile itself has not been read yet.
+        if done.source not in ("discord-user", "discord-history"):
+            for key in ("discord_id", "discord_user_id"):
+                seen_id = str(done.extra.get(key) or "").strip().lower()
+                if seen_id:
+                    seen["discord_id"].add(seen_id)
         ctype = str((done.extra or {}).get("type") or "").lower()
         if done.source == "discord-connection" and ctype in ("steam",
                                                               "roblox"):
@@ -13007,6 +13240,10 @@ async def auto_pivot(session, hits, stream, limiter=None, cap=20, crawl=0,
             stream.note("⟳ pivot name=" + name, "33")
             start = len(batch)
             batch.extend(await identity_pass(session, name, stream, limiter))
+            if target_type == "discord_id":
+                kept = _without_self_discord_name(batch[start:], target)
+                del batch[start:]
+                batch.extend(kept)
             tag(batch, start, f"username {name}", "handle",
                 weak=is_weak("name", name))
         for person in work.get("person", []):
@@ -15865,18 +16102,27 @@ async def telegram_full(session, username, stream, limiter=None):
         hits.append(bio_hit)
     if CFG.offline:
         return hits
+    post_hits: List[Hit] = []
     if info["kind"] == "channel":
-        hits.extend(await telegram_posts(session, handle, stream, limiter))
+        post_hits = await telegram_posts(session, handle, stream, limiter)
+        hits.extend(post_hits)
     elif info["context"]:
         match = re.search(r"t\.me/s/([A-Za-z][A-Za-z0-9_]{3,31})",
                           info["context"])
         if match and match.group(1).lower() != handle.lower():
-            hits.extend(await telegram_posts(
-                session, match.group(1), stream, limiter))
-    if not info["emails"] and info["links"] and not CFG.offline:
+            post_hits = await telegram_posts(
+                session, match.group(1), stream, limiter)
+            hits.extend(post_hits)
+    post_emails = []
+    for post_hit in post_hits:
+        for mail in (post_hit.extra or {}).get("post_emails") or []:
+            if isinstance(mail, str) and mail not in post_emails:
+                post_emails.append(mail)
+    has_email = bool(info["emails"] or post_emails)
+    if not has_email and info["links"] and not CFG.offline:
         hits.extend(await telegram_contact_site(
             session, handle, info["links"], stream, limiter))
-    if not info["emails"] and info["handles"] and CFG.deep:
+    if not has_email and info["handles"] and CFG.deep:
         for other in info["handles"][:2]:
             if other.lower() == handle.lower():
                 continue
@@ -16444,7 +16690,8 @@ IDENTITY_WEIGHTS = {
     "telegram-contact": 2, "telegram-search": 3,
     "hn-mention": 1, "kick": 3, "minecraft": 3,
     "bitcoin-peer": 2, "ethereum-peer": 2, "email-pivot": 2,
-    "discord-pivot": 2, "discord-history": 2,
+    "discord-pivot": 2, "discord-history": 2, "discord-guild": 2,
+    "discord-user": 3,
     "github-commits": 3, "github-email": 3, "github-name": 2, "riot": 2,
     "steam": 3, "steam-pivot": 3, "codeberg": 2,
     "gitlab": 2, "dockerhub": 2, "chesscom": 2, "spotify": 2,
@@ -16471,7 +16718,8 @@ IDENTITY_PRIORITY = {
     "emailrep": 3, "mastodon": 3, "dockerhub": 3, "chesscom": 3,
     "spotify": 2, "spotify-pivot": 2, "tiktok": 2, "youtube": 2,
     "instagram": 2, "twitter": 2, "facebook": 2,
-    "discord": 2, "discord-history": 2, "steam": 1, "steam-pivot": 1,
+    "discord": 2, "discord-history": 2, "discord-guild": 2,
+    "discord-user": 3, "steam": 1, "steam-pivot": 1,
     "roblox": 1,
     "roblox-pivot": 1, "telegram": 2, "telegram-search": 3,
     "reddit": 1, "hackernews": 1,
@@ -16804,6 +17052,7 @@ async def identity_pass(session, username, stream, limiter=None):
         stackexchange_full(session, username, stream, limiter),
         telegram_full(session, username, stream, limiter),
         telegram_search(session, username, stream, limiter),
+        discord_username_lookup(session, username, stream, limiter),
         bio_hub_check(session, username, stream, limiter),
         tiktok_lookup(session, username, stream, limiter),
         kick_profile(session, username, stream, limiter),
@@ -16938,7 +17187,7 @@ def _identity_location(value: Any, handle: str = "") -> str:
 def _identity_emails(hit: Hit) -> List[str]:
     extra = hit.extra or {}
     found: List[str] = []
-    for key in ("email", "emails", "commit_emails"):
+    for key in ("email", "emails", "commit_emails", "post_emails"):
         value = extra.get(key)
         if isinstance(value, str):
             found.append(value)
@@ -18265,6 +18514,8 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                         pypi_full(session, target, stream, limiter),
                         telegram_full(session, target, stream, limiter),
                         telegram_search(session, target, stream, limiter),
+                        discord_username_lookup(session, target, stream,
+                                                limiter),
                         instagram_lookup(session, target, stream, limiter),
                         twitter_lookup(session, target, stream, limiter),
                         facebook_lookup(session, target, stream, limiter),
@@ -18393,6 +18644,8 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                                 no_bundle, top or 60, stats, None)
                             name_hits.extend(await identity_pass(
                                 session, name, stream, limiter))
+                            name_hits = _without_self_discord_name(
+                                name_hits, target)
                             for hit in name_hits:
                                 hit.extra["via"] = f"discord:{name}"
                                 if not hit.via:
@@ -18607,6 +18860,11 @@ def _hit_emails(hit: Hit) -> set:
     email = extra.get("email")
     if isinstance(email, str):
         found.update(extract_emails(email))
+    for key in ("emails", "post_emails", "commit_emails"):
+        values = extra.get(key)
+        for value in values if isinstance(values, list) else []:
+            if isinstance(value, str):
+                found.update(extract_emails(value))
     found.update(extract_emails(_hit_bio(hit)))
     return found
 
@@ -18722,8 +18980,14 @@ def build_graph(case: Case) -> None:
             graph[hkey].append(root)
         text = " ".join((hit.title, hit.detail,
                          str((hit.extra or {}).get("bio", ""))))
-        email = (hit.extra or {}).get("email")
+        extra = hit.extra or {}
+        email = extra.get("email")
         found_emails = [email] if isinstance(email, str) and email else []
+        for key in ("emails", "post_emails", "commit_emails"):
+            values = extra.get(key)
+            for value in values if isinstance(values, list) else []:
+                if isinstance(value, str) and value not in found_emails:
+                    found_emails.append(value)
         found_emails.extend(extract_emails(text))
         for mail in found_emails[:3]:
             ekey = add("email", mail, hit.source)

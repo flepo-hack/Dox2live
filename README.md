@@ -299,7 +299,16 @@ folders on Windows, macOS and Linux. Encrypted values need
 - past usernames and display names from VaultCord's free public history
   (`discord-history`); old usernames join the pivot list, so a renamed
   account can still lead to its Roblox or other profiles;
+- the guild badge on the profile: Discord's public widget and invite
+  endpoints resolve the server name, invite, vanity URL, description and
+  approximate member/online counts (`discord-guild`); the badge is profile
+  data, not proof of membership;
 - one `discord-audit` hit with a 0-100 risk score.
+
+A username scan also asks VaultCord's public username index for a Discord ID
+(`discord-user`). A hit carries `discord_id` and the profile URL, so the
+profile is one click away. It stays a handle lead (not proof) and TDOX does
+not auto-expand it into a linked Discord profile.
 
 Public limits: connected accounts need a saved Discord token. Emails, past
 names or Roblox verification links that exist only in breach, stealer or
@@ -908,6 +917,26 @@ the terminal report.
   `main` is a stub, and never runs `pip --user` inside a venv. The README has
   copy-paste blocks, so no `sh` step is needed.
 
+## What v80 adds
+
+- **Discord guild badge.** The clan/primary guild shown on a Discord
+  profile is resolved with Discord's public widget and invite endpoints:
+  server name, public invite, vanity URL, description and approximate
+  member/online counts (`discord-guild`). A hidden widget keeps the tag and
+  guild ID with an honest "server info not public" note.
+- **Discord username -> ID.** VaultCord's public, exact username index is
+  queried during username scans and pivots (`discord-user`). A hit adds
+  `discord_id` and the current name when an old name matched; it stays a
+  handle lead, not proof, so it is shown but not auto-expanded.
+- **Fewer template false positives.** Pages whose title, meta or
+  canonical URL carry a broken template placeholder (`undefined`, `/null`)
+  are rejected as soft-404 instead of passing as a profile from the path
+  alone.
+- **Telegram post emails everywhere.** Emails found in public Telegram
+  channel posts (`post_emails`) now reach the identity card, clusters and
+  entity graph, not only the raw hit detail. When a post already has an
+  email, TDOX skips the extra bio link-site pass.
+
 ## What v79 adds
 
 - **Clean start menu.** The console starts with `1 new investigation` as
@@ -1191,7 +1220,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1180 tests cover source paths, tiers, similar-handle scoring, stricter
+1198 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1277,4 +1306,7 @@ and `--dossier`, `--tool`, direct menu lookups and normal runs share the
 same bounded `chain_enrich` pivot (30 hints / 8 links, deep 60 / 16). v79
 covers the VaultCord username-history parser, old-name pivots, the clean
 start menu and the direct social choices inside the new-investigation
-screen.
+screen. v80 covers Discord guild-badge resolution through the public
+widget/invite endpoints, VaultCord's public Discord username index, and
+Telegram post emails in the identity card, clusters and entity graph,
+and the soft-404 placeholder filter.
