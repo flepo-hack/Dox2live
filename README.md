@@ -296,7 +296,14 @@ folders on Windows, macOS and Linux. Encrypted values need
   GitHub, Telegram, Kick, Steam, YouTube, TikTok, Minecraft and the rest.
   Each of those hits carries `via: discord:<name>` and one `discord-pivot`
   hit counts them;
+- past usernames and display names from VaultCord's free public history
+  (`discord-history`); old usernames join the pivot list, so a renamed
+  account can still lead to its Roblox or other profiles;
 - one `discord-audit` hit with a 0-100 risk score.
+
+Public limits: connected accounts need a saved Discord token. Emails, past
+names or Roblox verification links that exist only in breach, stealer or
+verification-bot databases are not public sources and are not shown.
 
 A linked handle is a real profile, so the `discord-connection` hit carries
 its URL and `links`. A shared name is still a lead: the other sites are
@@ -382,10 +389,12 @@ Modules: `identity`, `email`, `domain`, `leaks`, `hibp`, `github`,
 `minecraft`, `devto`, `codeforces`, `leetcode`, `huggingface`, `crates`,
 `twitch`, `duolingo`, `threads`, `soundcloud`, `snapchat`, `facebook`,
 `instagram`, `twitter` (`x` is an alias), `openpgp`.
-The menu has the same list under `t`. Direct menu keys are `f` Facebook,
-`i` Instagram, `s` Snapchat, `x` X/Twitter, `tg` Telegram, `e`
-Email/Gmail, `p` Phone and `l` IP/location; each takes a handle, profile
-URL, address, number or IP and saves the result as a case.
+The menu has the same list under `t`. The start menu keeps the primary
+actions only: `1 new investigation` is the first item, and it also offers
+Facebook (`11`), Instagram (`12`), Snapchat (`13`), X/Twitter (`14`) and
+Telegram (`15`) direct lookups. The letter shortcuts `f`, `i`, `s`, `x`,
+`tg`, `e`, `p` and `l` still work at the menu prompt. Each takes a handle,
+profile URL, address, number or IP and saves the result as a case.
 
 ## Trace: one clue into the next
 
@@ -899,6 +908,19 @@ the terminal report.
   `main` is a stub, and never runs `pip --user` inside a venv. The README has
   copy-paste blocks, so no `sh` step is needed.
 
+## What v79 adds
+
+- **Clean start menu.** The console starts with `1 new investigation` as
+  the first item. The Facebook, Instagram, Snapchat, X, Telegram, email,
+  phone and IP shortcuts moved into the new-investigation screen (`11`-`15`
+  for the socials) and stay available as hidden menu keys.
+- **Discord username history.** A Discord id lookup reads VaultCord's free
+  public username and display-name history. Old usernames are marked
+  `discord-history`, added to the pivot list, and searched on the other
+  sites (normal runs use up to two names, `--deep` up to four).
+- **No invented links.** A history entry belongs to the Discord id itself;
+  names found on other sites stay `handle` leads.
+
 ## What v76 adds
 
 - **Social lookups in every username scan.** Telegram, Instagram, X/Twitter,
@@ -1169,7 +1191,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1171 tests cover source paths, tiers, similar-handle scoring, stricter
+1180 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1252,4 +1274,7 @@ names from strong hits are matched against exact GitHub profile names
 extract visible, JSON-LD and `tel:` phone numbers, phone lookups include
 Telegram search, platform footer accounts are not attributed to a person,
 and `--dossier`, `--tool`, direct menu lookups and normal runs share the
-same bounded `chain_enrich` pivot (30 hints / 8 links, deep 60 / 16).
+same bounded `chain_enrich` pivot (30 hints / 8 links, deep 60 / 16). v79
+covers the VaultCord username-history parser, old-name pivots, the clean
+start menu and the direct social choices inside the new-investigation
+screen.

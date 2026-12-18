@@ -262,8 +262,9 @@ class MenuSocialTests(unittest.TestCase):
                                return_value=""), \
                 mock.patch.object(Tdox, "_ask", return_value="q"):
             _, out, _ = self._capture(Tdox.menu, self.conn)
+        self.assertIn("1  new investigation", out)
         for text in ("f  facebook", "i  instagram", "s  snapchat"):
-            self.assertIn(text, out)
+            self.assertNotIn(text, out)
         table = {
             "f": "facebook", "fb": "facebook", "facebook": "facebook",
             "i": "instagram", "ig": "instagram", "insta": "instagram",

@@ -739,8 +739,9 @@ class DirectMenuTests(unittest.TestCase):
                                return_value=""), \
                 mock.patch.object(Tdox, "_ask", return_value="q"):
             _, out, _ = self._capture(Tdox.menu, self.conn)
+        self.assertIn("1  new investigation", out)
         for text in ("x  x / twitter", "tg telegram", "e  email / gmail"):
-            self.assertIn(text, out)
+            self.assertNotIn(text, out)
         for key, expected in (("x", "twitter"),
                               ("tg", "telegram"),
                               ("e", None)):

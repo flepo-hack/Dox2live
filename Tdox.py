@@ -7190,6 +7190,16 @@ async def discord_lookup(session, value, stream, limiter=None):
             hits.extend(_tag_connection_results(
                 found, conn.get("type"), conn.get("name"),
                 _as_bool(conn.get("verified"))))
+    current = ""
+    for hit in hits:
+        if hit.source in ("discord-profile", "discord-lookup"):
+            current = str((hit.extra or {}).get("username") or "")
+            break
+    try:
+        hits.extend(await discord_username_history(
+            session, did, stream, current=current))
+    except Exception as exc:
+        debug_log("discord lookup history", exc)
     return dedupe_hits(hit for hit in hits if isinstance(hit, Hit))
 
 
@@ -7505,6 +7515,11 @@ def discord_handles(hits: Iterable[Hit]) -> List[str]:
             value = str(extra.get("username") or hit.title or "").strip()
             if value and USERNAME_RE.fullmatch(value) and value not in out:
                 out.append(value)
+        if hit.source == "discord-history" \
+                and extra.get("history_type") == "username":
+            value = str(extra.get("username") or hit.title or "").strip()
+            if value and USERNAME_RE.fullmatch(value) and value not in out:
+                out.append(value)
         if hit.source != "discord-connection":
             continue
         kind = str(extra.get("type") or "").strip().lower()
@@ -7512,7 +7527,7 @@ def discord_handles(hits: Iterable[Hit]) -> List[str]:
         if kind in DISCORD_SEARCH_TYPES and name \
                 and USERNAME_RE.fullmatch(name) and name not in out:
             out.append(name)
-    return out[:4]
+    return out[:6]
 
 
 def _tag_connection_results(hits, ctype, name, verified: bool) -> List[Hit]:
@@ -7799,6 +7814,65 @@ async def discord_public_lookup(session, user_id, stream,
     return user, [hit]
 
 
+async def discord_username_history(session, user_id, stream,
+                                   current: str = ""):
+    """Past Discord usernames and display names from VaultCord's history."""
+    did = str(user_id or "").strip()
+    if not SNOWFLAKE_RE.fullmatch(did) or CFG.offline:
+        return []
+    data = await _json_page(
+        session,
+        f"https://api.vaultcord.com/webhooks/username-history/{did}",
+        headers={**HEADERS, "Accept": "application/json"}, timeout=15)
+    if not isinstance(data, dict) or not data.get("success"):
+        return []
+    seen = {str(current or "").strip().lower()}
+    hits: List[Hit] = []
+
+    def history_hit(row: Any, kind: str) -> Optional[Hit]:
+        if not isinstance(row, dict) or _as_bool(row.get("current")):
+            return None
+        name = str(row.get("username") or "").strip()
+        if not name or len(name) > 64 or name.lower() in seen:
+            return None
+        if kind == "username" and not USERNAME_RE.fullmatch(name):
+            return None
+        seen.add(name.lower())
+        changed = str(row.get("changed_at") or "").strip()[:10]
+        last = str(row.get("last_seen") or "").strip()[:10]
+        label = "username" if kind == "username" else "display name"
+        parts = [f"previous discord {label}"]
+        if changed:
+            parts.append(f"changed={changed}")
+        if last:
+            parts.append(f"last_seen={last}")
+        extra = {"discord_id": did, "history_type": kind,
+                 "changed_at": str(row.get("changed_at") or ""),
+                 "last_seen": str(row.get("last_seen") or ""),
+                 "platform": "discord", "history_source": "vaultcord"}
+        if kind == "username":
+            extra["username"] = name
+            extra["usernames"] = [name]
+        else:
+            extra["display_name"] = name
+        return Hit("discord-history", "identity", name,
+                   detail="  ".join(parts),
+                   url=f"https://discord.com/users/{did}",
+                   confidence=88 if kind == "username" else 82,
+                   scope="target", extra=extra)
+
+    for key, kind in (("history", "username"),
+                      ("display_name_history", "display_name")):
+        rows = data.get(key)
+        for row in rows if isinstance(rows, list) else []:
+            found = history_hit(row, kind)
+            if found is not None:
+                hits.append(found)
+    for hit in hits:
+        await stream.emit(hit)
+    return hits
+
+
 async def discord_public_connections(session, user_id,
                                       stream) -> Tuple[List[dict], List[Hit]]:
     url = f"https://japi.rest/discord/v1/user/{user_id}/connections"
@@ -7934,7 +8008,16 @@ async def discord_id_full(session, user_id, stream):
         hits.extend(link_hits)
         follow_connections = bool(connections)
 
-    if not user and not connections:
+    try:
+        history_hits = await discord_username_history(
+            session, user_id, stream,
+            current=str((user or {}).get("username") or ""))
+    except Exception as exc:
+        debug_log("discord history", exc)
+        history_hits = []
+    hits.extend(history_hits)
+
+    if not user and not connections and not history_hits:
         sys.stderr.write(
             "  discord: no public profile visible. add a token: "
             "tdox --save-token\n")
@@ -16361,7 +16444,7 @@ IDENTITY_WEIGHTS = {
     "telegram-contact": 2, "telegram-search": 3,
     "hn-mention": 1, "kick": 3, "minecraft": 3,
     "bitcoin-peer": 2, "ethereum-peer": 2, "email-pivot": 2,
-    "discord-pivot": 2,
+    "discord-pivot": 2, "discord-history": 2,
     "github-commits": 3, "github-email": 3, "github-name": 2, "riot": 2,
     "steam": 3, "steam-pivot": 3, "codeberg": 2,
     "gitlab": 2, "dockerhub": 2, "chesscom": 2, "spotify": 2,
@@ -16388,7 +16471,8 @@ IDENTITY_PRIORITY = {
     "emailrep": 3, "mastodon": 3, "dockerhub": 3, "chesscom": 3,
     "spotify": 2, "spotify-pivot": 2, "tiktok": 2, "youtube": 2,
     "instagram": 2, "twitter": 2, "facebook": 2,
-    "discord": 2, "steam": 1, "steam-pivot": 1, "roblox": 1,
+    "discord": 2, "discord-history": 2, "steam": 1, "steam-pivot": 1,
+    "roblox": 1,
     "roblox-pivot": 1, "telegram": 2, "telegram-search": 3,
     "reddit": 1, "hackernews": 1,
     "stackoverflow": 1, "lichess": 1, "npm": 1, "pypi": 1, "bluesky": 1,
@@ -18298,7 +18382,7 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                     hits.extend(discord_hits)
                     names = discord_handles(discord_hits)
                     if names and not CFG.fast:
-                        for name in names[:2 if CFG.deep else 1]:
+                        for name in names[:4 if CFG.deep else 2]:
                             stream.phase = f"discord-name:{name}"
                             if not CFG.quiet:
                                 print(f"\n  {c('36', 'discord name')} {name}"
@@ -19943,7 +20027,18 @@ def _new_investigation(conn) -> None:
     print("  1 username   2 email   3 discord   4 phone")
     print("  5 ip         6 domain  7 wallet    8 url")
     print("  9 steam      10 roblox")
-    choice = _ask("  type [enter=auto] › ") or ""
+    print("  11 facebook  12 instagram  13 snapchat  14 x  15 telegram")
+    choice = (_ask("  type [enter=auto] › ") or "").strip().lower()
+    direct_platform = {
+        "11": "facebook", "facebook": "facebook",
+        "12": "instagram", "instagram": "instagram",
+        "13": "snapchat", "snapchat": "snapchat",
+        "14": "twitter", "x": "twitter", "twitter": "twitter",
+        "15": "telegram", "telegram": "telegram",
+    }.get(choice)
+    if direct_platform:
+        _direct_social(conn, direct_platform)
+        return
     target = _ask("  target › ")
     if not target:
         return
@@ -20416,16 +20511,11 @@ def menu(conn) -> None:
             print("  1  new investigation        4  open case")
             print("  2  batch from file          5  search cases")
             print("  3  monitor a target")
-            print("  DIRECT                     REGISTRY")
-            print("  f  facebook                 6  site health")
-            print("  i  instagram                7  browse registry")
-            print("  s  snapchat                 8  canary audit")
-            print("  x  x / twitter              SYSTEM")
-            print("  tg telegram                 9  settings")
-            print("  e  email / gmail            p  phone")
-            print("  l  ip / location            t  toolbox")
-            print("                             d  discord token")
-            print("                             h  help · a  about · q quit")
+            print("  REGISTRY                   SYSTEM")
+            print("  6  site health              9  settings")
+            print("  7  browse registry          t  toolbox")
+            print("  8  canary audit             d  discord token")
+            print("                              h  help · a  about · q quit")
             choice = _ask("\n  select › ")
             if choice is None or choice.lower() in ("q", "quit", "0", "exit"):
                 return

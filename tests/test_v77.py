@@ -433,8 +433,9 @@ class DirectPhoneIpTests(unittest.TestCase):
                                return_value=""), \
                 mock.patch.object(Tdox, "_ask", return_value="q"):
             _, out, _ = self._capture(Tdox.menu, self.conn)
+        self.assertIn("1  new investigation", out)
         for text in ("p  phone", "l  ip / location"):
-            self.assertIn(text, out)
+            self.assertNotIn(text, out)
         for key in ("p", "l"):
             with self.subTest(key=key), \
                     mock.patch.object(Tdox, "_direct_phone") as phone, \
