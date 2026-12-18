@@ -67,7 +67,7 @@ except ImportError:  # pragma: no cover - optional dependency
     phonenumbers = None
 
 VERSION = "44.0"
-BUILD = "2026-12-17T12:00:00Z"
+BUILD = "2026-12-18T16:15:00Z"
 
 # --------------------------------------------------------------------------
 # configuration
@@ -1446,13 +1446,30 @@ def self_update_command(check_only: bool = False) -> int:
     return 0
 
 
-def maybe_auto_update() -> None:
-    """Check for a newer file on every start and install it. Never fatal."""
+def _reexec_self() -> bool:
+    """Restart the updated file so the new code runs in this same start."""
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except OSError:
+        pass
+    argv = [sys.executable, str(SELF_PATH)] + list(sys.argv[1:])
+    try:
+        os.execv(sys.executable, argv)
+    except OSError as exc:
+        debug_log("reexec after update", exc)
+        return False
+    return True
+
+
+def maybe_auto_update() -> bool:
+    """Check for a newer file on every start and install it. Never fatal.
+    Returns True only when a new file was installed."""
     if CFG.offline or os.environ.get("TDOX_NO_AUTO_UPDATE"):
-        return
+        return False
     state = read_updater_state()
     if not state.get("enabled"):
-        return
+        return False
     now = time.time()
     try:
         latest = fetch_latest_commit(timeout=4.0)
@@ -1464,7 +1481,7 @@ def maybe_auto_update() -> None:
         except (OSError, ValueError, TypeError) as exc:
             debug_log("updater state", exc)
             pass
-        return
+        return False
     state["last_check"] = now
     state["last_error"] = ""
     if latest["sha"] == state.get("last_sha"):
@@ -1473,7 +1490,8 @@ def maybe_auto_update() -> None:
         except (OSError, ValueError, TypeError) as exc:
             debug_log("updater state", exc)
             pass
-        return
+        return False
+    applied = False
     try:
         source, remote_version = download_update(
             latest["sha"], timeout=8.0,
@@ -1483,6 +1501,7 @@ def maybe_auto_update() -> None:
                 and _update_is_newer(remote_version, latest.get("date", ""))):
             backup = apply_update(source)
             state["backup"] = str(backup)
+            applied = True
             if not CFG.quiet:
                 sys.stderr.write(
                     f"  auto-update: tdox {VERSION} → {remote_version} "
@@ -1497,6 +1516,7 @@ def maybe_auto_update() -> None:
     except (OSError, ValueError, TypeError) as exc:
         debug_log("updater state", exc)
         pass
+    return applied
 
 
 def auto_update_command(value: str) -> int:
@@ -13052,16 +13072,23 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
                 or extra.get("unconfirmed"):
             continue
         text = " ".join((hit.detail or "", hit.title or "",
-                         str(extra.get("bio") or "")))
+                         str(extra.get("bio") or ""),
+                         str(extra.get("note") or ""),
+                         str(extra.get("description") or ""),
+                         str(extra.get("contact") or "")))
         if hit.source not in PIVOT_EMAIL_SKIP:
             role_allowed = hit.source == "security-txt"
             for email in extract_emails(text):
                 clean = _trace_email_valid(email, allow_role=role_allowed)
                 if clean and clean not in buckets["email"]:
                     buckets["email"].append(clean)
-            for key in ("emails", "post_emails"):
+            for key in ("email", "emails", "post_emails", "commit_emails",
+                        "public_email", "contact_email", "business_email",
+                        "email_address", "verified_email"):
                 values = extra.get(key)
-                for email in values if isinstance(values, list) else []:
+                for email in values if isinstance(values, list) else [values]:
+                    if not isinstance(email, str):
+                        continue
                     clean = _trace_email_valid(email, allow_role=role_allowed)
                     if clean and clean not in buckets["email"]:
                         buckets["email"].append(clean)
@@ -13143,7 +13170,8 @@ def _pivot_buckets(hits: Iterable[Hit]) -> dict:
             if isinstance(value, str) and SNOWFLAKE_RE.fullmatch(value.strip()) \
                     and value.strip() not in buckets["discord_id"]:
                 buckets["discord_id"].append(value.strip())
-        for key in ("phone", "phones", "telephone", "telephones"):
+        for key in ("phone", "phones", "phone_number", "phone_numbers",
+                    "telephone", "telephones", "mobile", "msisdn", "e164"):
             values = extra.get(key)
             for value in values if isinstance(values, list) else [values]:
                 if isinstance(value, str) and PHONE_RE.fullmatch(value.strip()):
@@ -13969,15 +13997,8 @@ def trace_candidates(hits: Iterable[Hit], target: str = "",
                             email, allow_role=role_allowed)
                         if clean:
                             put("email", clean, hit.source, email_weak)
-        for key in ("phone", "phones"):
-            phone_values = extra.get(key)
-            for value in (phone_values if isinstance(phone_values, list)
-                          else [phone_values]):
-                if isinstance(value, str) and PHONE_RE.fullmatch(value.strip()):
-                    put("phone", value.strip(), hit.source, weak)
-        for phone in extract_phones(text):
-            if phone.startswith("+"):
-                put("phone", phone, hit.source, weak)
+        for phone in _identity_phones(hit):
+            put("phone", phone, hit.source, weak)
         if hit.kind == "number" and hit.source == "phone" \
                 and PHONE_RE.fullmatch(str(hit.title or "").strip()):
             put("phone", str(hit.title).strip(), hit.source)
@@ -14364,8 +14385,9 @@ async def phone_full(session, phone, stream, limiter=None):
     confidence = 85 if info["valid"] and phonenumbers is not None else 55
     hit = Hit("phone", "number", info["e164"] or phone,
               detail="  ".join(parts) or "number parsed", confidence=confidence,
-              extra={**info, "engine": ("phonenumbers" if phonenumbers
-                                        else "builtin")})
+              extra={**info, "phone": info["e164"] or phone,
+                     "engine": ("phonenumbers" if phonenumbers
+                                else "builtin")})
     await stream.emit(hit)
     hits = [hit]
     # LeakCheck Public accepts email addresses, email hashes and usernames
@@ -16904,7 +16926,7 @@ PHONE_EXTRACT_RE = re.compile(
     r"(?<![\w.])(\+?\d[\d\s().-]{6,17}\d)(?![\w.])")
 
 IDENTITY_NAME_KEYS = ("name", "display_name", "full_name", "realname",
-                      "real_name")
+                      "real_name", "global_name")
 IDENTITY_WEIGHTS = {
     "keybase": 3, "keybase-proof": 2, "github": 3, "github-gpg": 3,
     "security-txt": 2, "urlscan": 2, "urlscan-ip": 2, "telegram-site": 3,
@@ -16912,7 +16934,7 @@ IDENTITY_WEIGHTS = {
     "hn-mention": 1, "kick": 3, "minecraft": 3,
     "bitcoin-peer": 2, "ethereum-peer": 2, "email-pivot": 2,
     "discord-pivot": 2, "discord-history": 2, "discord-guild": 2,
-    "discord-user": 3,
+    "discord-user": 3, "discord-lookup": 3, "discord-profile": 3,
     "github-commits": 3, "github-email": 3, "github-name": 2, "riot": 2,
     "steam": 3, "steam-pivot": 3, "codeberg": 2,
     "gitlab": 2, "dockerhub": 2, "chesscom": 2, "spotify": 2,
@@ -16940,7 +16962,8 @@ IDENTITY_PRIORITY = {
     "spotify": 2, "spotify-pivot": 2, "tiktok": 2, "youtube": 2,
     "instagram": 2, "twitter": 2, "facebook": 2,
     "discord": 2, "discord-history": 2, "discord-guild": 2,
-    "discord-user": 3, "steam": 1, "steam-pivot": 1,
+    "discord-user": 3, "discord-lookup": 4, "discord-profile": 4,
+    "steam": 1, "steam-pivot": 1,
     "roblox": 1,
     "roblox-pivot": 1, "telegram": 2, "telegram-search": 3,
     "reddit": 1, "hackernews": 1,
@@ -17408,14 +17431,18 @@ def _identity_location(value: Any, handle: str = "") -> str:
 def _identity_emails(hit: Hit) -> List[str]:
     extra = hit.extra or {}
     found: List[str] = []
-    for key in ("email", "emails", "commit_emails", "post_emails"):
+    for key in ("email", "emails", "commit_emails", "post_emails",
+                "public_email", "contact_email", "business_email",
+                "email_address", "verified_email"):
         value = extra.get(key)
         if isinstance(value, str):
             found.append(value)
         elif isinstance(value, list):
             found.extend(v for v in value if isinstance(v, str))
     text = " ".join((hit.detail or "", str(extra.get("bio") or ""),
-                     str(extra.get("note") or "")))
+                     str(extra.get("note") or ""),
+                     str(extra.get("description") or ""),
+                     str(extra.get("contact") or "")))
     found.extend(extract_emails(text))
     out: List[str] = []
     for email in found:
@@ -17515,7 +17542,8 @@ def _identity_bio(hit: Hit) -> str:
 def _identity_phones(hit: Hit) -> List[str]:
     extra = hit.extra or {}
     out: List[str] = []
-    for key in ("phone", "phones", "telephone", "telephones"):
+    for key in ("phone", "phones", "phone_number", "phone_numbers",
+                "telephone", "telephones", "mobile", "msisdn", "e164"):
         value = extra.get(key)
         for row in value if isinstance(value, list) else [value]:
             if isinstance(row, str) and row.strip():
@@ -17524,10 +17552,59 @@ def _identity_phones(hit: Hit) -> List[str]:
                         out.append(number)
     # Only a number with a country code is a person's number in free text.
     text = " ".join((str(extra.get("bio") or ""),
-                     str(extra.get("note") or "")))
+                     str(extra.get("note") or ""),
+                     str(extra.get("description") or ""),
+                     str(extra.get("contact") or "")))
     for row in extract_phones(text):
         if row.startswith("+") and row not in out:
             out.append(row)
+    for row in extract_phones(str(hit.detail or "")):
+        if row.startswith("+") and row not in out:
+            out.append(row)
+    if hit.source == "phone" and hit.kind == "number":
+        for row in extract_phones(str(hit.title or "")):
+            if row.startswith("+") and row not in out:
+                out.append(row)
+    return out[:5]
+
+
+def _identity_ips(hit: Hit, cdn_ips: Optional[set] = None) -> List[str]:
+    """Public IP addresses published in a person-related hit."""
+    extra = hit.extra if isinstance(hit.extra, dict) else {}
+    if (not extra or extra.get("cdn") or extra.get("edge_network")
+            or extra.get("origin_hidden")
+            or extra.get("location_is_datacenter")
+            or extra.get("infra") or extra.get("third_party")
+            or extra.get("unconfirmed")):
+        return []
+    skip = cdn_ips or set()
+    raw_values: List[Any] = []
+    for key in ("ip", "ips", "ip_address", "ipaddress", "client_ip",
+                "victim_ip"):
+        value = extra.get(key)
+        if isinstance(value, list):
+            raw_values.extend(value)
+        elif isinstance(value, str):
+            raw_values.append(value)
+    text = " ".join((hit.title or "", hit.detail or "",
+                     str(extra.get("bio") or ""),
+                     str(extra.get("note") or ""),
+                     str(extra.get("description") or "")))
+    raw_values.extend(extract_ips(text)[:3])
+    out: List[str] = []
+    for value in raw_values:
+        raw = str(value or "").strip()
+        try:
+            address = ipaddress.ip_address(raw)
+        except ValueError:
+            continue
+        if not address.is_global:
+            continue
+        ip = str(address)
+        if ip in skip or _is_edge_ip(ip):
+            continue
+        if ip not in out:
+            out.append(ip)
     return out[:5]
 
 
@@ -17697,8 +17774,8 @@ def _candidate_compare(case: Case, hit: Hit, facts: dict) -> dict:
         if _pivot_seen_key("url", link) in facts["links"]:
             signals.append("same linked profile")
             break
-    for key in ("display_name", "name", "full_name", "realname",
-                "real_name"):
+    for key in ("global_name", "display_name", "name", "full_name",
+                "realname", "real_name"):
         value = _identity_name(extra.get(key), case.target)
         if value and value.casefold() in facts["names"]:
             signals.append("same display name")
@@ -17775,7 +17852,7 @@ def build_identity(case: Case) -> dict:
     target_label = _identity_target_label(case)
     buckets: Dict[str, Dict[str, dict]] = {
         "names": {}, "locations": {}, "emails": {}, "phones": {},
-        "links": {}, "bios": {},
+        "ips": {}, "links": {}, "bios": {},
     }
 
     def add(bucket: str, value: str, source: str, weight: int,
@@ -17803,28 +17880,47 @@ def build_identity(case: Case) -> dict:
                    == ekey for row in entry["evidence"]):
             entry["evidence"].append(evidence)
 
+    items = [hit for hit in case.hits if isinstance(hit, Hit)]
     has_geo_consensus = any(hit.source == "geo-consensus"
-                            for hit in case.hits)
+                            for hit in items)
     cdn_names: List[str] = []
-    for hit in case.hits:
+    for hit in items:
         extra = hit.extra if isinstance(hit.extra, dict) else {}
         cdn = str(extra.get("cdn") or extra.get("edge_network") or "").strip()
         if cdn and cdn not in cdn_names:
             cdn_names.append(cdn)
-    for hit in case.hits:
+    cdn_ips = _cdn_ips_from_hits(items)
+    person_ips: set = set()
+    if case.target_type != "ip":
+        for probe in items:
+            if _identity_hit_scope(case, probe) == "related":
+                continue
+            if probe.source in IDENTITY_TECH_SOURCES:
+                continue
+            for ip in _identity_ips(probe, cdn_ips):
+                person_ips.add(ip)
+    for hit in items:
         # A commenter, a friend, a group affiliate, a group or a server is
         # someone else or an organisation. Never put them on this card.
         scope = _identity_hit_scope(case, hit)
         if scope == "related":
             continue
-        if case.target_type != "ip" and hit.source in IDENTITY_TECH_SOURCES:
+        extra = hit.extra if isinstance(hit.extra, dict) else {}
+        allow_geo_ip = (
+            case.target_type != "ip"
+            and hit.source == "geo-consensus"
+            and str(hit.title or "").strip() in person_ips
+            and not (extra.get("cdn") or extra.get("edge_network")
+                     or extra.get("origin_hidden")
+                     or extra.get("location_is_datacenter")))
+        if case.target_type != "ip" and hit.source in IDENTITY_TECH_SOURCES \
+                and not allow_geo_ip:
             continue
         if case.target_type == "ip" and has_geo_consensus \
                 and hit.source in IDENTITY_GEO_SOURCES \
                 and hit.source != "geo-consensus":
             # One voted place, not five conflicting cities.
             continue
-        extra = hit.extra or {}
         if not extra:
             continue
         source = hit.source
@@ -17841,6 +17937,19 @@ def build_identity(case: Case) -> dict:
         def put(bucket: str, value: str) -> None:
             add(bucket, value, source, weight, dict(evidence))
 
+        if case.target_type == "ip":
+            raw_ip = str(hit.title or "").strip()
+            try:
+                if (raw_ip and ipaddress.ip_address(raw_ip)
+                        == ipaddress.ip_address(handle)):
+                    put("ips", raw_ip)
+            except ValueError:
+                pass
+        elif source not in IDENTITY_TECH_SOURCES:
+            for ip in _identity_ips(hit, cdn_ips):
+                put("ips", ip)
+        if allow_geo_ip:
+            put("ips", str(hit.title or "").strip())
         for key in IDENTITY_NAME_KEYS:
             value = _identity_name(extra.get(key), handle)
             if value:
@@ -17864,6 +17973,24 @@ def build_identity(case: Case) -> dict:
         bio = _identity_bio(hit)
         if bio:
             put("bios", bio)
+    if items:
+        own_target = handle.strip()
+        own_evidence = {"source": "target", "tier": "target",
+                        "path": target_label, "via": target_label, "url": "",
+                        "detail": "target", "confidence": 90}
+        if (case.target_type == "email" and EMAIL_RE.fullmatch(own_target)
+                and own_target.casefold() not in buckets["emails"]):
+            add("emails", own_target, "target", 0, dict(own_evidence))
+        if (case.target_type == "phone" and PHONE_RE.fullmatch(own_target)
+                and own_target.casefold() not in buckets["phones"]):
+            add("phones", own_target, "target", 0, dict(own_evidence))
+        if case.target_type == "ip":
+            try:
+                own_ip = str(ipaddress.ip_address(own_target))
+            except ValueError:
+                own_ip = ""
+            if own_ip and own_ip.casefold() not in buckets["ips"]:
+                add("ips", own_ip, "target", 0, dict(own_evidence))
 
     def tier_of(entry: dict) -> str:
         return max(entry.get("tiers") or ["handle"],
@@ -17912,6 +18039,7 @@ def build_identity(case: Case) -> dict:
                 row["confidence"] = min(row["confidence"], geo_cap)
     emails = rank("emails", 60, 12, 96)
     phones = rank("phones", 55, 10, 90)
+    ips = rank("ips", 55, 10, 90)
     links = rank("links", 55, 10, 90)
 
     # A display name that is itself a handle is compared with the target
@@ -17943,7 +18071,7 @@ def build_identity(case: Case) -> dict:
 
     score = 0
     for rows, points in ((names, 40), (locations, 15), (emails, 25),
-                         (links, 10), (phones, 10), (bios, 10)):
+                         (links, 10), (phones, 10), (ips, 10), (bios, 10)):
         if rows:
             score += points
     if names and names[0]["sources"] and len(names[0]["sources"]) > 1:
@@ -17966,7 +18094,7 @@ def build_identity(case: Case) -> dict:
         if len(firm) > 2:
             conflicts.append(f"{len(firm)} different {label}s: "
                              + ", ".join(firm)[:120])
-    all_rows = names + bios + locations + emails + phones + links
+    all_rows = names + bios + locations + emails + phones + ips + links
     lead_count = sum(1 for row in all_rows if not strong(row))
     tier_counts = {"target": 0, "linked": 0, "handle": 0}
     for row in all_rows:
@@ -18050,12 +18178,30 @@ def build_identity(case: Case) -> dict:
             geo_note = (f"{', '.join(cdn_names)} CDN edge: shared proxy "
                         "address, not the user's IP; no user location is "
                         "claimed")
+    if case.target_type != "ip" and any(
+            "geo-consensus" in row["sources"] for row in locations):
+        geo_hit = next((hit for hit in items
+                        if hit.source == "geo-consensus"), None)
+        geo_extra = (geo_hit.extra or {}) if geo_hit else {}
+        geo_note = "IP geolocation is a network estimate, not a street address"
+        if geo_extra.get("city_uncertain"):
+            geo_note += " · providers disagree on the city"
+        elif geo_extra.get("city_unconfirmed"):
+            geo_note += (" · only one provider named a city, "
+                         "so the city is hidden")
+        if geo_extra.get("exit_node"):
+            geo_note += " · proxy/VPN/hosting exit node"
+        elif geo_extra.get("hosting_network"):
+            geo_note += (" · hosting/datacenter network ("
+                         f"{geo_extra['hosting_network']}), "
+                         "not a home address")
+        verdict += "; " + geo_note
     return {
-        "found": bool(names or bios or emails or locations or phones or links
-                      or cdn_names),
+        "found": bool(names or bios or emails or locations or phones or ips
+                      or links or cdn_names),
         "target": {"type": case.target_type, "value": case.target},
         "names": names, "bios": bios, "locations": locations,
-        "emails": emails, "phones": phones, "links": links,
+        "emails": emails, "phones": phones, "ips": ips, "links": links,
         "confidence": min(97, score),
         "summary": summary,
         "verdict": verdict,
@@ -18063,7 +18209,7 @@ def build_identity(case: Case) -> dict:
         "conflicts": conflicts,
         "lead_count": lead_count,
         "sources": sorted({source for rows in (names, bios, locations,
-                                               emails, phones, links)
+                                               emails, phones, ips, links)
                             for row in rows for source in row["sources"]}),
         "candidates": _identity_candidates(case),
     }
@@ -18085,8 +18231,9 @@ IDENTITY_ROLE_EMAILS = {"abuse", "hostmaster", "postmaster", "webmaster",
                         "dmarc", "whois", "cert", "security", "spam",
                         "soc", "dns", "phishing"}
 IDENTITY_ROWS = (("name", "names"), ("bio", "bios"),
-                 ("location", "locations"), ("email", "emails"),
-                 ("phone", "phones"), ("link", "links"))
+                 ("location", "locations"), ("ip", "ips"),
+                 ("email", "emails"), ("phone", "phones"),
+                 ("link", "links"))
 
 
 def render_exposure(case: Case) -> None:
@@ -19083,7 +19230,7 @@ def _jaccard(left: set, right: set) -> float:
 def _hit_display_name(hit: Hit) -> str:
     """A real display name from enrichment, never the queried handle."""
     extra = hit.extra or {}
-    for key in ("display_name", "name", "full_name"):
+    for key in ("global_name", "display_name", "name", "full_name"):
         value = extra.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()
@@ -21006,6 +21153,7 @@ def menu(conn) -> None:
             print(f"  cases      {overview['cases']} in {overview['targets']} "
                   f"targets · {overview['hits']} hits")
             print(f"  data       {OUTDIR}")
+            print(f"  build      {BUILD[:10]}")
             token_state = discord_token_source()
             print(f"  discord    "
                   f"{'token via ' + token_state if token_state else 'no token · d to add'}"
@@ -21394,7 +21542,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             return 2
         return list_sites_command()
 
-    maybe_auto_update()
+    if maybe_auto_update() is True:
+        _reexec_self()
 
     if not CFG.target and not CFG.input_file:
         if not sys.stdin.isatty():

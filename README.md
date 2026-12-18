@@ -6,9 +6,10 @@ also checks emails, Discord ids, phone numbers, IPs, domains, BTC/ETH wallets
 and single URLs. Every page is verified by its own identity fields, related
 profiles are clustered, and the evidence stays in local SQLite.
 
-Every run now builds an **identity card**: real name, location, email,
+Every run now builds an **identity card**: real name, location, IP, email,
 phone and links, each with its source path and a tier that separates the
-target from other accounts. `--dossier` shows the
+target from other accounts. An IP row shows published addresses; a
+geolocated city is labelled a network estimate, never a street address. `--dossier` shows the
 card alone in a few seconds. An **exposure block** shows leaked records,
 breach sources, exposed data classes and infostealer logs. `--tool leaks`
 runs only the leak checks. `--trace` follows a chain from one clue to the
@@ -102,10 +103,13 @@ loopback test servers. A broken, older or oversized file is rejected before
 anything is written. The old file goes to `~/.tdox/backups` and the swap
 is atomic. Auto-update is on by default: each start checks for a newer
 build and installs it before the scan or menu begins, and only a newer
-build is installed. `--auto-update on` enables it, `--auto-update off`
-disables it, `--auto-update status` shows the last check, and the console
-settings menu has the same toggle (`u`). Cases, tokens and settings stay
-untouched. No signing key or repository secret is needed.
+build is installed. After it installs a new file, TDOX restarts itself
+with the same arguments, so the new menu and scan code apply at once.
+The console prints a `build` line with the build date. `--auto-update on`
+enables it, `--auto-update off` disables it, `--auto-update status` shows
+the last check, and the console settings menu has the same toggle (`u`).
+Cases, tokens and settings stay untouched. No signing key or repository
+secret is needed.
 
 `update.sh` and `install.sh` fetch the same code without any signature
 check or key setup. A failed fetch or checkout leaves the installed files
@@ -131,6 +135,7 @@ registry, case count, recent cases and all actions.
   registry   bundle (144)
   cases      12 in 4 targets · 87 hits
   data       /home/you/.tdox
+  build      2026-12-18
   discord    no token · d to add · alerts off
 
   SCAN                       CASES
@@ -918,6 +923,35 @@ the terminal report.
   `main` is a stub, and never runs `pip --user` inside a venv. The README has
   copy-paste blocks, so no `sh` step is needed.
 
+## What v82 adds
+
+- **IP and location on the identity card.** The card has its own `ip`
+  row. For username, email and other person targets, a public IP found in
+  a person-related hit (an infostealer record, a published profile or a
+  bio) is kept, and its `geo-consensus` city/country is added with the
+  source path and a network-estimate warning. Server, mail-host, RDAP and
+  CDN edge addresses stay off the card.
+- **No missing profile fields.** Discord `global_name` now appears as the
+  name (`V1P` for the Discord id in the tests). Email fields
+  (`public_email`, `contact_email`, `business_email`, `description`,
+  `contact`) and phone fields (`e164`, `phone_numbers`, `mobile`,
+  `description`, `contact`, plus `+` numbers in detail text) are read on
+  the card, in pivots and in trace. A phone target keeps its own number
+  and an email target keeps its own address even when only mail
+  infrastructure answered.
+- **Pivot and trace parity.** The same new email and phone fields feed
+  `--trace` and auto-pivots, so an address or number in a profile's
+  description is followed to its own lookup instead of stopping at the
+  site hit.
+- **Old menu after an update fixed.** Auto-update replaces the file at
+  start, but the running process used to keep the old code in memory for
+  that whole session, so an updated install could still show the old
+  `DIRECT` menu. The process now restarts itself with the same arguments
+  after installing an update, and the menu prints the build date. The
+  start menu has only `1 new investigation` plus registry/system items;
+  all direct lookups (email, phone, IP, socials) live inside new
+  investigation.
+
 ## What v81 adds
 
 - **One handle search for every account type.** A Discord id, Roblox id or
@@ -1243,7 +1277,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1215 tests cover source paths, tiers, similar-handle scoring, stricter
+1230 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
