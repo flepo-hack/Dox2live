@@ -1421,7 +1421,7 @@ class ToolsAndDoctorTests(unittest.TestCase):
 
     def test_tools_registry_consistency(self):
         allowed = {"username", "email", "discord_id", "phone", "ip",
-                   "domain", "wallet", "url", "steam", "roblox"}
+                   "domain", "wallet", "url", "steam", "roblox", "name"}
         self.assertGreater(len(Tdox.TOOLKIT), 30)
         for name, spec in Tdox.TOOLKIT.items():
             with self.subTest(tool=name):

@@ -19,9 +19,13 @@ from one clue to the next: username -> Telegram -> email -> mail domain -> IP.
 
 - 144 bundled sites, fast first run.
 - 5,191 unique sites with `--full` (4,930 without WhatsMyName).
-- 69 single-run modules with `--tool` (including `facebook`, `instagram`,
+- 71 single-run modules with `--tool` (including `facebook`, `instagram`,
   `snapchat` and `twitter`/`x`).
-- 10 target types, no paid data, no account, no quota.
+- 11 target types, including `--type name` for candidate profiles by full
+  name. No account and no API key is needed for the core checks.
+- **Coverage block.** Every scan ends with what ran, how many sites were
+  blocked and which modules could not run without an optional key. Dead or
+  repeatedly blocked sites are skipped automatically (7-day retry).
 - Every hit is probed twice with impossible usernames. A site that reports
   those as profiles is rejected as `catch-all`.
 - Discord: token finder, saved token file, public risk score and leak checks.
@@ -948,6 +952,57 @@ the terminal report.
   `main` is a stub, and never runs `pip --user` inside a venv. The README has
   copy-paste blocks, so no `sh` step is needed.
 
+## What v85 adds
+
+- **Coverage report (`#1`).** The board ends with `COVERAGE` (sites checked,
+  top block reasons, how many dead sites were skipped) and `NOT RUN` (the
+  modules that did not run, e.g. HIBP without a key). The same data is in
+  JSON under `stats.modules_skipped` and `stats.sites_skipped_dead`, and in
+  `--tool` runs.
+- **Site health (`#4`, `#11`).** A site with at least 4 checks, zero hits
+  and a recent block/timeout is skipped by the grid. The record is retried
+  after 7 days, and `--only-failed` still runs it. Dead sites no longer
+  slow every scan.
+- **Anti-fail.** Rejected site results are counted per reason, task
+  exceptions become `internal-error`, and a missing optional key is
+  recorded as a skip instead of looking like an empty result. With no HIBP
+  key, `--tool hibp` also runs the keyless XposedOrNot, LeakCheck and
+  Hudson Rock checks instead of returning nothing.
+
+## What v86 adds
+
+- **Infrastructure identity card (`#6`).** An IP or domain target shows an
+  `INFRA` block first: network/ASN, range, abuse contact, geo estimate,
+  ports, hostnames, PTR, registrar, nameservers, DNS and MX, each with its
+  source. Web pages merely hosted on the address are no longer shown as
+  the owner's name or bio; linked neighbour IPs stay out of the card.
+- **Database upkeep (`#7`).** `http_cache` only stores bodies up to 64 KB,
+  and `persist_case` prunes cache entries older than 2x `cache_ttl`
+  (minimum 1 hour). `--db-stats` prints the file size, rows and bytes per
+  table. `--compact-db` prunes old cases and cache rows, then VACUUMs.
+- **Offline replay (`#12`).** `--replay CASE_ID` (or a unique prefix)
+  re-renders a saved case with no network call. `--all` removes the 15-hit
+  per-source cap on the board and the 3-row cap in the identity card.
+  JSON, CSV, HTML and Markdown exports already contain every hit.
+
+## What v87 adds
+
+- **Keyless web and name search (`#3`, `#8`).** `--type name "Full Name"`
+  and `--tool name` search GitHub full names, ORCID, Bluesky actor search,
+  Wikipedia, Wikidata and DuckDuckGo Instant Answer without any API key.
+  `--tool web TARGET` runs the same keyless public indexes for a handle,
+  email, phone, domain or IP. Every result is a lead (`search_only`,
+  `web-result`), never a value on the identity card.
+- **Honest limits.** General search engines (DuckDuckGo HTML, Bing, Brave,
+  Startpage, Mojeek, SearXNG) block automated queries from this host
+  without a paid key or captcha bypass, so TDOX does not pretend to query
+  them. A source that gives no answer is listed under `NOT RUN`. ORCID name
+  matches are filtered to the exact name; noisy index rows are dropped.
+- **Live smoke script (`#5`).** `scripts/live_smoke.py` is a separate tool
+  (not part of `Tdox.py`) that runs keyless public lookups against known
+  targets and prints PASS/FAIL per source. Use it after a parser change:
+  `python3 scripts/live_smoke.py`.
+
 ## What v84 adds
 
 - **API keys in config.json.** Keys can live in `~/.tdox/config.json`
@@ -1352,7 +1407,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1258 tests cover source paths, tiers, similar-handle scoring, stricter
+1303 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1446,3 +1501,8 @@ HIBP domain breach parsing, Hudson Rock IP records with masked secrets
 dropped, private-IP rejection and the domain leak-pass wiring. v84 covers
 API key config and environment precedence, keyed HIBP pastes and stealer
 logs, the URLScan key header and the paste count in the exposure block.
+v85 covers the coverage block, keyless module skips, dead-site auto-skip
+and the HTTP cache body cap. v86 covers the infrastructure card for IP and
+domain targets, database stats and compaction, offline replay and `--all`.
+v87 covers the keyless web indexes, ORCID name matching, the `name`
+target type and the live smoke script.

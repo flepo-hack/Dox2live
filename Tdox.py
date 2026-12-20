@@ -67,7 +67,7 @@ except ImportError:  # pragma: no cover - optional dependency
     phonenumbers = None
 
 VERSION = "44.0"
-BUILD = "2026-12-20T17:30:00Z"
+BUILD = "2026-12-20T22:00:00Z"
 
 # --------------------------------------------------------------------------
 # configuration
@@ -206,6 +206,10 @@ class Config:
     trace: bool = False
     depth: int = 2
     deep: bool = False
+    all_hits: bool = False
+    replay: Optional[str] = None
+    db_stats: bool = False
+    compact_db: bool = False
     update: bool = False
     check_update: bool = False
     auto_update: Optional[str] = None
@@ -368,6 +372,8 @@ def _defaults() -> Dict[str, Any]:
         "audit": 0, "no_wmn": False, "tool": None, "list_tools": False,
         "doctor": False, "dossier": False,
         "trace": False, "depth": 2, "deep": False,
+        "all_hits": False, "replay": None, "db_stats": False,
+        "compact_db": False,
         "update": False, "check_update": False, "auto_update": None,
         "phone_region": None, "config_path": "", "strict": True,
         "find_token": False, "save_token": None, "forget_token": False,
@@ -408,8 +414,8 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
     parser.add_argument("--type", dest="target_type",
                         choices=("username", "email", "discord_id", "phone",
                                  "ip", "domain", "wallet", "url", "steam",
-                                 "roblox"),
-                        help="force the target type")
+                                 "roblox", "name"),
+                        help="force the target type (name = full-name search)")
     parser.add_argument("--phone-region", dest="phone_region", metavar="XX",
                         default=None,
                         help="ISO region for local phone numbers (default US)")
@@ -533,6 +539,17 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
                         help="config file (default ~/.tdox/config.json)")
     parser.add_argument("--doctor", action="store_true", default=None,
                         help="check the install, data dir, tokens and endpoints")
+    parser.add_argument("--all", dest="all_hits", action="store_true",
+                        default=None,
+                        help="show every hit on the board (no per-source cap)")
+    parser.add_argument("--replay", metavar="CASE_ID", default=None,
+                        help="re-render a saved case offline (no network)")
+    parser.add_argument("--db-stats", dest="db_stats", action="store_true",
+                        default=None,
+                        help="show case database size and table counts")
+    parser.add_argument("--compact-db", dest="compact_db",
+                        action="store_true", default=None,
+                        help="prune expired cache and VACUUM the case database")
     parser.add_argument("--update", action="store_true", default=None,
                         help="install the latest Tdox.py from GitHub and exit")
     parser.add_argument("--check-update", dest="check_update",
@@ -614,6 +631,10 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
         parser.error("--trace and --dossier cannot be combined")
     if values["trace"] and values["fast"]:
         parser.error("--trace needs the enrichment pass; drop --fast")
+    if values["replay"] and (ns.target or values["input_file"]):
+        parser.error("--replay does not take a target")
+    if values["replay"] and values["tool"]:
+        parser.error("--replay cannot be combined with --tool")
     if values["deep"] and values["fast"]:
         parser.error("--deep and --fast cannot be combined")
     token_commands = [values["find_token"], values["save_token"] is not None,
@@ -2027,6 +2048,12 @@ def validate_target(value: str, target_type: str) -> str:
     elif target_type == "url":
         if not URL_RE.fullmatch(v) or not _is_http_url(v):
             raise ValueError("url must start with http:// or https://")
+    elif target_type == "name":
+        if not 2 <= len(v) <= 80 or not re.fullmatch(r"[\w .,'\-]+", v):
+            raise ValueError(
+                "name must be 2-80 characters of letters, spaces and . , ' -")
+        if not re.search(r"[^\W\d_]", v):
+            raise ValueError("name needs at least one letter")
     else:
         raise ValueError(f"unknown target type: {target_type}")
     return v
@@ -2930,12 +2957,17 @@ def cache_get(key: str, ttl: float):
                 "", 0.0, True)
 
 
+CACHE_STORE_MAX_BODY = 64 * 1024
+
+
 def cache_put(key: str, page: Page) -> None:
     if not key or page.status not in (200, 404, 410):
         return
     if page.status == 200 and not page.body:
         return
-    if len(page.body) > MAX_BODY:
+    # Full pages are still parsed for this run, but only small answers are
+    # kept on disk. A 512 KB body per site filled the case database.
+    if len(page.body) > CACHE_STORE_MAX_BODY:
         return
     try:
         conn = _cache_conn()
@@ -2988,7 +3020,7 @@ def persist_case(conn, case, stream) -> None:
     save_case(conn, case)
     record_site_stats(conn, case)
     prune_cases(conn, CFG.keep_cases)
-    prune_cache()
+    prune_cache(max_age=max(3600.0, CFG.cache_ttl * 2))
 
 
 def load_last_case(conn, target: str):
@@ -3014,6 +3046,46 @@ def load_failed_sites(conn, target: str) -> Optional[set]:
 
 BLOCKED_REASONS = {"http-401", "http-403", "http-429", "blocked",
                    "forbidden", "wmn-inconclusive"}
+DEAD_SITE_MIN_CHECKS = 4
+DEAD_SITE_RETRY_DAYS = 7
+DEAD_SITE_REASONS = BLOCKED_REASONS | {
+    "bot-wall", "catch-all", "timeout", "TimeoutError",
+    "ClientConnectorError", "ServerDisconnectedError",
+    "ClientConnectorCertificateError", "ClientPayloadError",
+    "ClientOSError"}
+
+
+def dead_site_reason(name: str, stats: Optional[Dict[str, dict]],
+                     now: Optional[datetime] = None) -> str:
+    """Reason to skip a site with a long record of blocks and zero hits.
+
+    A site is skipped only after DEAD_SITE_MIN_CHECKS failures in a row (the
+    stats keep a cumulative hit count, so any hit keeps it in the grid) and
+    only for a recent block. After DEAD_SITE_RETRY_DAYS it is tried again.
+    """
+    stat = (stats or {}).get(name)
+    if not stat:
+        return ""
+    try:
+        checked = max(0, int(stat.get("checked") or 0))
+        hits = max(0, int(stat.get("hits") or 0))
+    except (TypeError, ValueError):
+        return ""
+    reason = str(stat.get("last_reason") or "")
+    if checked < DEAD_SITE_MIN_CHECKS or hits > 0:
+        return ""
+    if reason not in DEAD_SITE_REASONS and not reason.startswith("http-5"):
+        return ""
+    last = str(stat.get("last_checked") or "")
+    if last:
+        try:
+            age = (now or datetime.now()) - datetime.strptime(
+                last, "%Y-%m-%d %H:%M:%S")
+            if age.days >= DEAD_SITE_RETRY_DAYS:
+                return ""
+        except ValueError:
+            pass
+    return reason
 
 
 def order_sites(sites: List[dict], stats: Dict[str, dict]) -> List[dict]:
@@ -3236,15 +3308,115 @@ def prune_cases(conn, keep: int) -> int:
     return removed
 
 
-def prune_cache(days: int = 7) -> None:
+def prune_cache(days: float = 7,
+                max_age: Optional[float] = None) -> int:
+    removed = 0
     try:
         conn = _cache_conn()
-        cutoff = time.time() - days * 86400
+        span = float(max_age) if max_age is not None else float(days) * 86400
+        cutoff = time.time() - span
         with conn:
-            conn.execute("DELETE FROM http_cache WHERE fetched_at < ?",
-                         (cutoff,))
+            cur = conn.execute(
+                "DELETE FROM http_cache WHERE fetched_at < ? OR "
+                "length(body) > ?", (cutoff, CACHE_STORE_MAX_BODY))
+            removed = max(0, int(cur.rowcount or 0))
     except sqlite3.Error:
         pass
+    return removed
+
+
+def format_bytes(value: Any) -> str:
+    try:
+        size = float(value or 0)
+    except (TypeError, ValueError):
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return (f"{int(size)} {unit}" if unit == "B"
+                    else f"{size:.1f} {unit}")
+        size /= 1024.0
+    return f"{size:.1f} GB"
+
+
+def db_stats(conn) -> dict:
+    """Row counts and stored bytes per table, plus the SQLite file size."""
+    stats: Dict[str, Any] = {"path": str(CASE_DB), "size_bytes": 0,
+                             "tables": {}, "freelist_pages": 0,
+                             "page_size": 0, "page_count": 0}
+    try:
+        stats["size_bytes"] = CASE_DB.stat().st_size if CASE_DB.exists() else 0
+    except OSError:
+        pass
+    try:
+        stats["page_size"] = int(
+            conn.execute("PRAGMA page_size").fetchone()[0])
+        stats["page_count"] = int(
+            conn.execute("PRAGMA page_count").fetchone()[0])
+        stats["freelist_pages"] = int(
+            conn.execute("PRAGMA freelist_count").fetchone()[0])
+    except sqlite3.Error:
+        pass
+    for table in ("cases", "hits", "http_cache", "site_results",
+                  "site_stats"):
+        try:
+            rows = int(conn.execute(
+                f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            cols = [row[1] for row in
+                    conn.execute(f"PRAGMA table_info({table})")]
+            total = 0
+            for col in cols:
+                value = conn.execute(
+                    f"SELECT SUM(length(CAST({col} AS BLOB))) "
+                    f"FROM {table}").fetchone()[0]
+                total += int(value or 0)
+            stats["tables"][table] = {"rows": rows, "bytes": total}
+        except sqlite3.Error:
+            stats["tables"][table] = {"rows": 0, "bytes": 0}
+    return stats
+
+
+def compact_db() -> dict:
+    """Prune expired/oversized cache rows and old cases, then VACUUM."""
+    global _CACHE_CONN, _CACHE_PATH
+    before = 0
+    if CASE_DB.exists():
+        try:
+            before = CASE_DB.stat().st_size
+        except OSError:
+            before = 0
+    if _CACHE_CONN is not None:
+        try:
+            _CACHE_CONN.close()
+        except sqlite3.Error:
+            pass
+        _CACHE_CONN = None
+        _CACHE_PATH = None
+    conn = db_init()
+    removed_cache = 0
+    removed_cases = 0
+    try:
+        try:
+            cur = conn.execute(
+                "DELETE FROM http_cache WHERE fetched_at < ? OR "
+                "length(body) > ?",
+                (time.time() - max(3600.0, CFG.cache_ttl * 2),
+                 CACHE_STORE_MAX_BODY))
+            removed_cache = max(0, int(cur.rowcount or 0))
+        except sqlite3.Error:
+            pass
+        removed_cases = prune_cases(conn, CFG.keep_cases)
+        conn.commit()
+        try:
+            conn.execute("VACUUM")
+        except sqlite3.Error:
+            pass
+        stats = db_stats(conn)
+    finally:
+        conn.close()
+    stats["freed_bytes"] = max(0, before - int(stats.get("size_bytes", 0)))
+    stats["removed_cache_rows"] = removed_cache
+    stats["removed_cases"] = removed_cases
+    return stats
 
 
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -3309,6 +3481,8 @@ class Stream:
         self.hits: list = []
         self.reject_reasons: Dict[str, int] = {}
         self.failures: Dict[str, str] = {}
+        self.skipped: Dict[str, str] = {}
+        self.health_skipped: List[str] = []
         self.site_results: Dict[str, str] = {}
         self.diff_new: List[Hit] = []
         self.diff_gone: List[Hit] = []
@@ -3340,6 +3514,12 @@ class Stream:
             sys.stderr.flush()
         except OSError:
             pass
+
+    def skip(self, module: str, reason: str) -> None:
+        """Record a check that could not run, so coverage stays honest."""
+        name = str(module or "").strip()
+        if name and name not in self.skipped:
+            self.skipped[name] = str(reason or "not run")
 
     def note(self, text: str, color: str = "") -> None:
         """One status line through the Stream, so the progress bar stays clean."""
@@ -3414,6 +3594,59 @@ class Stream:
 
     async def stop(self) -> None:
         self._stop_event().set()
+
+
+def _skip_module(stream, module: str, reason: str) -> None:
+    fn = getattr(stream, "skip", None)
+    if callable(fn):
+        fn(module, reason)
+
+
+def coverage_summary(stream: Optional[Stream] = None) -> dict:
+    """What ran, what was blocked and what was skipped because of a key."""
+    if stream is None:
+        return {}
+    checked = int(stream.scanned or stream.checked or 0)
+    total = int(getattr(stream, "total", 0) or 0)
+    skipped_sites = list(getattr(stream, "health_skipped", []) or [])
+    skipped = dict(getattr(stream, "skipped", {}) or {})
+    reasons = dict(sorted((stream.reject_reasons or {}).items(),
+                          key=lambda item: (-item[1], item[0])))
+    return {
+        "sites_total": total,
+        "sites_checked": checked,
+        "sites_skipped_dead": len(skipped_sites),
+        "site_reject_reasons": reasons,
+        "modules_skipped": skipped,
+    }
+
+
+def render_coverage(stream: Optional[Stream] = None,
+                    summary: Optional[dict] = None) -> None:
+    """Print the coverage block: site grid outcome and key-gated skips."""
+    data = summary if summary is not None else coverage_summary(stream)
+    if not data:
+        return
+    skipped = data.get("modules_skipped") or {}
+    checked = int(data.get("sites_checked") or 0)
+    total = int(data.get("sites_total") or 0)
+    dead = int(data.get("sites_skipped_dead") or 0)
+    reasons = data.get("site_reject_reasons") or {}
+    if total:
+        bits = [f"{checked}/{total} sites checked"]
+        blockers = [(name, count) for name, count in reasons.items()
+                    if name not in ("miss", "ok")][:4]
+        if blockers:
+            bits.append("blocked: " + ", ".join(
+                f"{name} x{count}" for name, count in blockers))
+        if dead:
+            bits.append(f"{dead} dead sites skipped (health)")
+        print(f"  {c('36', 'COVERAGE')}  {c('90', ' · '.join(bits))}")
+    if skipped:
+        items = [f"{name} ({reason})" for name, reason in skipped.items()]
+        print(f"  {c('36', 'NOT RUN')}   "
+              f"{c('90', _clip(', '.join(items), 140))}")
+
 
 async def fetch_maigret_data(session, stream):
     cached = None
@@ -4596,6 +4829,20 @@ async def username_grid(session, username: str, sem, stream,
     sites = dedupe_sites(filter_sites(sites))
     if only is not None:
         sites = [site for site in sites if site["name"] in only]
+    elif stats and not CFG.only_failed:
+        kept = []
+        skipped_names: List[str] = []
+        for site in sites:
+            if dead_site_reason(str(site.get("name") or ""), stats):
+                skipped_names.append(str(site.get("name") or ""))
+            else:
+                kept.append(site)
+        sites = kept
+        try:
+            stream.health_skipped = list(
+                getattr(stream, "health_skipped", []) or []) + skipped_names
+        except AttributeError:
+            pass
     sites = order_sites(sites, stats or {})
     if top and len(sites) > top:
         sites = sites[:top]
@@ -5254,6 +5501,8 @@ async def steam_full(session, target, stream, limiter=None):
                             or os.environ.get("STEAM_COOKIE")):
         _steam_note("friend list needs STEAM_API_KEY or STEAM_COOKIE; "
                     "the rest of the profile is public", stream)
+        _skip_module(stream, "steam-friends",
+                     "no key (STEAM_API_KEY or STEAM_COOKIE not set)")
     hits.extend(friends)
     return hits
 
@@ -7322,6 +7571,9 @@ async def riot_connection_lookup(session, ctype, name, cid, stream,
     info = parse_riot_connection(name, cid)
     game, tag = info["game_name"], info["tag_line"]
     key = api_key("riot")
+    if not key and game and tag:
+        _skip_module(stream, "riot-api",
+                     "no key (RIOT_API_KEY not set)")
     if key and game and tag:
         regions = []
         for region in (os.environ.get("RIOT_REGION", "europe"),
@@ -11817,6 +12069,292 @@ async def person_name_search(session, name, stream, limiter=None):
     return hits
 
 
+OPEN_WEB_NOTE = ("keyless public indexes: Wikipedia, Wikidata, "
+                 "DuckDuckGo Instant Answer, GitHub, Bluesky")
+
+
+def parse_ddg_instant(data: Any) -> List[dict]:
+    """Abstract and related topics from the keyless DuckDuckGo IA API."""
+    out: List[dict] = []
+    if not isinstance(data, dict):
+        return out
+    seen = set()
+
+    def add(title: str, url: str, text: str) -> None:
+        title = strip_tags(str(title or "")).strip()[:120]
+        url = str(url or "").strip()
+        text = strip_tags(str(text or "")).strip()[:240]
+        if not (title or text):
+            return
+        key = (url or title).casefold()
+        if key in seen:
+            return
+        seen.add(key)
+        out.append({"title": title or url, "url": url, "text": text})
+
+    abstract = str(data.get("AbstractText") or "").strip()
+    heading = str(data.get("Heading") or "").strip()
+    if abstract:
+        add(heading or "DuckDuckGo abstract",
+            str(data.get("AbstractURL") or "").strip(), abstract)
+    for topic in data.get("RelatedTopics") or []:
+        if not isinstance(topic, dict):
+            continue
+        subtopics = topic.get("Topics")
+        if isinstance(subtopics, list):
+            for sub in subtopics:
+                if isinstance(sub, dict):
+                    add(str(sub.get("Text") or "").split(" - ")[0],
+                        str(sub.get("FirstURL") or ""),
+                        str(sub.get("Text") or ""))
+        else:
+            add(str(topic.get("Text") or "").split(" - ")[0],
+                str(topic.get("FirstURL") or ""),
+                str(topic.get("Text") or ""))
+    return out
+
+
+def parse_wikipedia_search(data: Any) -> List[dict]:
+    rows = (((data or {}).get("query") or {}).get("search")
+            if isinstance(data, dict) else None)
+    out: List[dict] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        title = str(row.get("title") or "").strip()
+        if not title:
+            continue
+        snippet = strip_tags(str(row.get("snippet") or "")).strip()[:200]
+        out.append({"title": title, "snippet": snippet,
+                    "url": "https://en.wikipedia.org/wiki/"
+                           + quote(title.replace(" ", "_"), safe="")})
+    return out
+
+
+def parse_wikidata_search(data: Any) -> List[dict]:
+    rows = (data or {}).get("search") if isinstance(data, dict) else None
+    out: List[dict] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        qid = str(row.get("id") or "").strip()
+        label = str(row.get("label") or qid).strip()
+        if not qid or not label:
+            continue
+        out.append({"title": label,
+                    "snippet": str(row.get("description") or "")[:200],
+                    "url": "https://www.wikidata.org/wiki/" + qid,
+                    "id": qid})
+    return out
+
+
+def parse_bluesky_actors(data: Any) -> List[dict]:
+    rows = data.get("actors") if isinstance(data, dict) else None
+    out: List[dict] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        handle = str(row.get("handle") or "").strip()
+        if not handle:
+            continue
+        out.append({"handle": handle,
+                    "name": str(row.get("displayName") or "").strip()[:80],
+                    "bio": str(row.get("description") or "").strip()[:160],
+                    "followers": row.get("followersCount"),
+                    "url": f"https://bsky.app/profile/{handle}"})
+    return out
+
+
+def parse_github_users_search(data: Any) -> List[dict]:
+    rows = data.get("items") if isinstance(data, dict) else None
+    out: List[dict] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        login = str(row.get("login") or "").strip()
+        if not login:
+            continue
+        out.append({"login": login,
+                    "url": str(row.get("html_url")
+                               or f"https://github.com/{login}"),
+                    "kind": str(row.get("type") or "").strip()})
+    return out
+
+
+def parse_orcid_name_rows(data: Any) -> List[dict]:
+    rows = data.get("expanded-result") if isinstance(data, dict) else None
+    out: List[dict] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        oid = str(row.get("orcid-id") or "").strip()
+        if not oid:
+            continue
+        given = str(row.get("given-names") or "").strip()
+        family = str(row.get("family-names") or "").strip()
+        credit = str(row.get("credit-name") or "").strip()
+        name = credit or " ".join(p for p in (given, family) if p)
+        inst = [str(item) for item in (row.get("institution-name") or [])
+                if isinstance(item, str) and item.strip()][:3]
+        out.append({"orcid": oid, "name": name or oid,
+                    "institutions": inst,
+                    "url": f"https://orcid.org/{oid}"})
+    return out
+
+
+async def web_search_pass(session, query, stream, limiter=None,
+                          name_mode: bool = False):
+    """Search keyless public indexes for a name or handle.
+
+    General search engines block automated queries without a paid key, so
+    TDOX queries the open APIs that answer without one. Every row is a
+    public index entry: a lead, never proof that it belongs to the target.
+    """
+    text = " ".join(str(query or "").split())
+    if not text or CFG.offline:
+        return []
+    github_query = f'"{text}" in:full_name' if name_mode else text
+    jobs = [
+        ("ddg", _json_page(
+            session, "https://api.duckduckgo.com/",
+            params={"q": text, "format": "json", "no_html": "1",
+                    "skip_disambig": "1"}, limiter=limiter, timeout=15)),
+        ("wikipedia", _json_page(
+            session, "https://en.wikipedia.org/w/api.php",
+            params={"action": "query", "list": "search", "srsearch": text,
+                    "format": "json", "srlimit": 8}, limiter=limiter,
+            timeout=15)),
+        ("wikidata", _json_page(
+            session, "https://www.wikidata.org/w/api.php",
+            params={"action": "wbsearchentities", "search": text,
+                    "language": "en", "format": "json", "limit": 8},
+            limiter=limiter, timeout=15)),
+        ("bluesky", _json_page(
+            session, "https://public.api.bsky.app/xrpc/"
+                     "app.bsky.actor.searchActors",
+            params={"q": text, "limit": 8}, limiter=limiter, timeout=15)),
+        ("github", _json_page(
+            session, "https://api.github.com/search/users",
+            params={"q": github_query, "per_page": 8},
+            headers={**HEADERS, "Accept": "application/vnd.github+json"},
+            limiter=limiter, timeout=15)),
+    ]
+    results = await asyncio.gather(*(job for _, job in jobs),
+                                   return_exceptions=True)
+    by_name = {name: result for (name, _), result in zip(jobs, results)}
+    hits: List[Hit] = []
+
+    async def emit(source, kind, title, detail, url, confidence, extra):
+        hit = Hit(source, kind, title, detail=detail, url=url,
+                  confidence=confidence,
+                  extra={**extra, "search_only": True, "weak_link": True,
+                         "query": text})
+        await stream.emit(hit)
+        hits.append(hit)
+
+    for source, label in (("ddg", "ddg-instant"),
+                          ("wikipedia", "wikipedia"),
+                          ("wikidata", "wikidata"),
+                          ("bluesky", "bluesky-search"),
+                          ("github", "github-search")):
+        if by_name.get(source) is None:
+            _skip_module(stream, label,
+                         "no answer (rate limited or blocked)")
+    tokens = [part.casefold() for part in re.findall(r"[\w'-]+", text)
+              if len(part) >= 3]
+
+    def relevant(*parts: str) -> bool:
+        if not tokens:
+            return True
+        hay = " ".join(str(part or "") for part in parts).casefold()
+        return any(token in hay for token in tokens)
+
+    ddg_rows = [row for row in parse_ddg_instant(by_name.get("ddg"))
+                if relevant(row["title"], row["text"])]
+    for row in ddg_rows[:8]:
+        await emit("ddg-instant", "web-result", row["title"],
+                   row["text"] or "public index entry (lead, not proof)",
+                   row["url"], 60, {"snippet": row["text"]})
+    for row in parse_wikipedia_search(by_name.get("wikipedia"))[:6]:
+        await emit("wikipedia", "web-result", row["title"],
+                   row["snippet"] or "Wikipedia search result",
+                   row["url"], 55, {"snippet": row["snippet"]})
+    for row in parse_wikidata_search(by_name.get("wikidata"))[:6]:
+        await emit("wikidata", "web-result", row["title"],
+                   row["snippet"] or "Wikidata entity",
+                   row["url"], 55, {"snippet": row["snippet"],
+                                    "wikidata": row["id"]})
+    actor_rows = parse_bluesky_actors(by_name.get("bluesky"))
+    if tokens:
+        actor_rows = [row for row in actor_rows
+                      if all(token in (row["name"] + " " + row["handle"]
+                                       ).casefold() for token in tokens)]
+    for row in actor_rows[:6]:
+        title = (row["name"] + " (@" + row["handle"] + ")"
+                 if row["name"] else "@" + row["handle"])
+        await emit("bluesky-search", "web-result", title,
+                   row["bio"] or "Bluesky actor search match (not proof)",
+                   row["url"], 62, {"handle": row["handle"],
+                                    "actor_name": row["name"],
+                                    "followers": row["followers"]})
+    for row in parse_github_users_search(by_name.get("github"))[:6]:
+        await emit("github-search", "web-result", row["login"],
+                   "GitHub user search result (lead, not proof)",
+                   row["url"], 60, {"login": row["login"],
+                                    "account_type": row["kind"]})
+    return hits
+
+
+async def orcid_name_search(session, name, stream, limiter=None):
+    """ORCID public registry name search (candidate leads, not proof)."""
+    parts = [part for part in re.split(r"[\s,]+", str(name or "").strip())
+             if part]
+    if not parts:
+        return []
+    if len(parts) >= 2:
+        query = ("family-name:" + quote(parts[-1], safe="")
+                 + " AND given-names:"
+                 + quote(" ".join(parts[:-1]), safe=""))
+    else:
+        query = quote(parts[0], safe="")
+    data = await _json_page(
+        session, "https://pub.orcid.org/v3.0/expanded-search/",
+        params={"q": query, "rows": 10},
+        headers={**HEADERS, "Accept": "application/json"},
+        limiter=limiter, timeout=15)
+    wanted = _normalise_person_name(name)
+    hits: List[Hit] = []
+    for row in parse_orcid_name_rows(data)[:8]:
+        if wanted and _normalise_person_name(row["name"]) != wanted:
+            continue
+        detail = "ORCID name match (lead, not proof)"
+        if row["institutions"]:
+            detail += "  institution=" + ", ".join(row["institutions"])
+        hit = Hit("orcid", "candidate", row["name"], detail=detail,
+                  url=row["url"], confidence=65, scope="handle",
+                  extra={"orcid": row["orcid"], "name": row["name"],
+                         "links": [row["url"]], "weak_link": True})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
+
+
+async def name_pass(session, name, stream, limiter=None):
+    """Candidate real-world profiles for a full name (leads, not proof)."""
+    if CFG.offline:
+        return []
+    jobs = [
+        person_name_search(session, name, stream, limiter),
+        orcid_name_search(session, name, stream, limiter),
+        web_search_pass(session, name, stream, limiter, name_mode=True),
+    ]
+    hits: List[Hit] = []
+    for result in await asyncio.gather(*jobs, return_exceptions=True):
+        if isinstance(result, list):
+            hits.extend(item for item in result if isinstance(item, Hit))
+    return hits
+
+
 async def http_headers(session, url, stream, limiter=None):
     """Status, server, redirects, cookies and security headers of one URL."""
     if not _is_http_url(url):
@@ -15623,6 +16161,8 @@ async def emailrep_check(session, email, stream, limiter=None):
     # showing a silent 404 as a clean result.
     key = api_key("emailrep")
     if not key:
+        _skip_module(stream, "emailrep",
+                     "no key (EMAILREP_API_KEY not set)")
         return []
     data = await _json_page(
         session, f"https://emailrep.io/{quote(email, safe='')}",
@@ -16922,6 +17462,8 @@ async def hibp_check(session, email, stream):
     """Have I Been Pwned, only when the user sets an HIBP key."""
     key = api_key("hibp")
     if not key:
+        _skip_module(stream, "hibp-breaches",
+                     "no key (HIBP_API_KEY not set)")
         return []
     page = await fetch_page(
         session, "GET",
@@ -16964,6 +17506,8 @@ async def hibp_pastes(session, email, stream):
     """Public paste sites that list an email (needs an HIBP key)."""
     key = api_key("hibp")
     if not key:
+        _skip_module(stream, "hibp-pastes",
+                     "no key (HIBP_API_KEY not set)")
         return []
     page = await fetch_page(
         session, "GET",
@@ -17020,6 +17564,8 @@ async def hibp_stealer_domains(session, email, stream):
     """
     key = api_key("hibp")
     if not key:
+        _skip_module(stream, "hibp-stealerlogs",
+                     "no key (HIBP_API_KEY not set)")
         return []
     page = await fetch_page(
         session, "GET",
@@ -17060,13 +17606,25 @@ async def hibp_stealer_domains(session, email, stream):
 
 
 async def hibp_full(session, email, stream):
-    """All HIBP checks for one email: breaches, pastes, stealer logs."""
+    """HIBP checks for one email; keyless breach sources when no key.
+
+    Without an HIBP key the keyed calls record their skip reason and the
+    keyless public sources (XposedOrNot, LeakCheck, Hudson Rock) still run,
+    so the tool never returns an empty shell just because of a missing key.
+    """
+    jobs = [
+        hibp_check(session, email, stream),
+        hibp_pastes(session, email, stream),
+        hibp_stealer_domains(session, email, stream),
+    ]
+    if not api_key("hibp"):
+        jobs.extend([
+            xposedornot(session, email, stream),
+            leakcheck(session, email, stream),
+            hudson_rock(session, email, stream),
+        ])
     hits: List[Hit] = []
-    for result in await asyncio.gather(
-            hibp_check(session, email, stream),
-            hibp_pastes(session, email, stream),
-            hibp_stealer_domains(session, email, stream),
-            return_exceptions=True):
+    for result in await asyncio.gather(*jobs, return_exceptions=True):
         if isinstance(result, list):
             hits.extend(item for item in result if isinstance(item, Hit))
     return hits
@@ -18178,6 +18736,83 @@ def _identity_candidates(case: Case) -> List[dict]:
     return rows
 
 
+def _infra_card(case: Case) -> dict:
+    """Network and hosting facts for an IP or domain target.
+
+    An IP address or domain is infrastructure, not a person. Its card lists
+    the network, geo estimate, ports and DNS facts with their sources so a
+    web page that shares the address is not shown as the owner.
+    """
+    if case.target_type not in ("ip", "domain"):
+        return {}
+    rows: List[dict] = []
+    seen: set = set()
+
+    def add(label: str, value: Any, source: str, limit: int = 120) -> None:
+        if isinstance(value, (list, tuple, set)):
+            value = ", ".join(str(item) for item in value
+                              if item not in (None, ""))
+        text = str(value or "").strip()
+        if not text:
+            return
+        key = (label, text.casefold())
+        if key in seen:
+            return
+        seen.add(key)
+        rows.append({"label": label, "value": _clip(text, limit),
+                     "source": source})
+
+    target_low = str(case.target or "").strip().lower()
+    for hit in case.hits or []:
+        extra = hit.extra if isinstance(hit.extra, dict) else {}
+        if not extra:
+            continue
+        own_title = str(hit.title or "").strip().lower()
+        own_extra = str(extra.get("ip") or extra.get("domain")
+                        or extra.get("host") or "").strip().lower()
+        if own_title != target_low and own_extra != target_low:
+            # A linked neighbour IP or subdomain is not this target.
+            continue
+        src = hit.source
+        if case.target_type == "ip":
+            groups = (
+                ("asn", ("asn", "as_number")),
+                ("network", ("network", "netname", "company", "as_name",
+                             "asn_org", "org", "organization", "isp",
+                             "owner", "handle")),
+                ("range", ("range", "cidr", "prefix")),
+                ("country", ("country",)),
+                ("geo", ("location",)),
+                ("ptr", ("ptr", "reverse", "reverse_dns", "hostname")),
+                ("ports", ("ports",)),
+                ("hostnames", ("hostnames",)),
+                ("abuse", ("abuse",)),
+                ("cdn", ("cdn", "edge_network")),
+            )
+        else:
+            groups = (
+                ("registrar", ("registrar", "registrar_name")),
+                ("org", ("org", "organization", "registrant", "owner",
+                         "company")),
+                ("created", ("created", "creation_date", "registered")),
+                ("expires", ("expires", "expiry", "expiration_date")),
+                ("updated", ("updated",)),
+                ("nameservers", ("nameservers", "NS", "ns",
+                                 "name_servers")),
+                ("ip", ("A", "AAAA", "ips", "ip", "addresses")),
+                ("mx", ("MX", "mx", "mx_hosts")),
+                ("txt", ("TXT", "txt")),
+                ("cdn", ("cdn", "edge_network")),
+            )
+        for label, keys in groups:
+            for key in keys:
+                if extra.get(key):
+                    add(label, extra.get(key), src)
+                    break
+    return {"type": case.target_type, "target": case.target,
+            "rows": rows if CFG.all_hits else rows[:24]}
+
+
 def build_identity(case: Case) -> dict:
     """Merge every hit into one identity card with a source path per value."""
     handle = (case.target or "").strip()
@@ -18233,10 +18868,19 @@ def build_identity(case: Case) -> dict:
             for ip in _identity_ips(probe, cdn_ips):
                 person_ips.add(ip)
     for hit in items:
+        if isinstance(hit.extra, dict) and hit.extra.get("search_only"):
+            # A public index result is a lead in the hits list, never a
+            # value on the identity card.
+            continue
         # A commenter, a friend, a group affiliate, a group or a server is
         # someone else or an organisation. Never put them on this card.
         scope = _identity_hit_scope(case, hit)
         if scope == "related":
+            continue
+        if case.target_type in ("ip", "domain") \
+                and hit.source not in IDENTITY_TECH_SOURCES \
+                and hit.source != "cdn":
+            # A web page hosted on an address or domain is not the owner.
             continue
         extra = hit.extra if isinstance(hit.extra, dict) else {}
         allow_geo_ip = (
@@ -18545,6 +19189,7 @@ def build_identity(case: Case) -> dict:
                                                emails, phones, ips, links)
                             for row in rows for source in row["sources"]}),
         "candidates": _identity_candidates(case),
+        "infra": _infra_card(case),
     }
 
 
@@ -18644,10 +19289,20 @@ def render_dossier(case: Case) -> None:
     print(f"  {c('36', 'IDENTITY')}  {c('90', 'value · tier · source path' + target_text)}")
     sources_seen = len(dossier.get("sources") or [])
     weak_seen = False
-    for label, key in IDENTITY_ROWS:
+    infra = dossier.get("infra") or {}
+    infra_shown = bool(infra.get("rows"))
+    if infra_shown:
+        print(f"  {c('36', 'INFRA')}     {c('90', str(infra.get('type') or '') + ' · network, hosting and geo facts (not a person)')}")
+        infra_rows = infra["rows"] if CFG.all_hits else infra["rows"][:12]
+        for item in infra_rows:
+            print(f"    {str(item.get('label') or ''):<10} "
+                  f"{c('1', _clip(str(item.get('value') or ''), 78))}  "
+                  f"{c('90', '[' + str(item.get('source') or '') + ']')}")
+        print()
+    for label, key in (() if infra_shown else IDENTITY_ROWS):
         rows = dossier.get(key) or []
         width = 86 if label == "bio" else 58
-        for row in rows[:3]:
+        for row in (rows if CFG.all_hits else rows[:3]):
             sources = ", ".join(row["sources"][:3])
             tier = _identity_tier_label(row.get("tier", "handle"),
                                         bool(row.get("own")),
@@ -18670,7 +19325,9 @@ def render_dossier(case: Case) -> None:
                 if url.startswith("http"):
                     line += "  " + c("34", _clip(url, 64))
                 print(line)
-    for cand in (dossier.get("candidates") or [])[:6]:
+    candidates = ([] if infra_shown
+                  else (dossier.get("candidates") or []))
+    for cand in (candidates if CFG.all_hits else candidates[:6]):
         verdict = str(cand.get("verdict") or "same handle only")
         tone = {"possible match": "32", "different account": "31"}.get(
             verdict, "33")
@@ -18880,6 +19537,13 @@ TOOLKIT: Dict[str, dict] = {
     "identity": {"kinds": ("username", "email", "phone"),
                  "help": "real name, location, email, phone, links",
                  "func": lambda s, t, st, l: identity_lookup(s, t, st, l)},
+    "name": {"kinds": ("name",),
+             "help": "candidate profiles and web index entries for a name",
+             "func": lambda s, t, st, l: name_pass(s, t, st, l)},
+    "web": {"kinds": ("username", "name", "email", "phone", "domain",
+                     "ip", "url"),
+            "help": "keyless public web indexes (no API key)",
+            "func": lambda s, t, st, l: web_search_pass(s, t, st, l)},
     "email": {"kinds": ("email",),
               "help": "name, accounts, breaches and mail hosts",
               "func": lambda s, t, st, l: identity_pass_email(s, t, st, l)},
@@ -19020,7 +19684,7 @@ TOOLKIT: Dict[str, dict] = {
               "help": "exposure intel: breaches, stealer logs, blocklists",
               "func": lambda s, t, st, l: csint_pass(s, t, st, l)},
     "hibp": {"kinds": ("email",),
-             "help": "HIBP breaches, pastes, stealer logs (needs key)",
+             "help": "breaches, pastes, stealer logs; keyless fallback",
              "func": lambda s, t, st, l: hibp_full(s, t, st)},
     "mx": {"kinds": ("email",), "help": "Mail exchanger records",
            "func": lambda s, t, st, l: email_full(s, t, st, l)},
@@ -19082,7 +19746,7 @@ def list_tools_command() -> int:
             kinds = "most types"
         print(f"  {name:<14} {kinds:<24} {spec['help']}")
     print("\n  types: username, email, discord_id, phone, ip, domain, "
-          "wallet, url")
+          "wallet, url, name")
     return 0
 
 
@@ -19103,8 +19767,11 @@ def run_tool(name: str, target: str, target_type: str) -> int:
     if key == "trace":
         return trace_command(target, target_type, CFG.depth)
 
+    tool_stream = Stream()
+    tool_started = time.monotonic()
+
     async def probe():
-        stream = Stream()
+        stream = tool_stream
         limiter = HostLimiter(CFG.per_host, CFG.rate)
         timeout = aiohttp.ClientTimeout(total=max(30.0, CFG.timeout * 3))
         async with aiohttp.ClientSession(headers=HEADERS,
@@ -19131,9 +19798,12 @@ def run_tool(name: str, target: str, target_type: str) -> int:
     case = Case(case_id=secrets.token_hex(5), target=target,
                 target_type=target_type,
                 created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    stream = tool_stream
+    stream.duration = time.monotonic() - tool_started
     case.hits = sort_hits(dedupe_hits(hits))
     case.dossier = build_identity(case)
     case.exposure = exposure_summary(case)
+    case.coverage = coverage_summary(stream)
     stdio = any(value == "-" for value in
                 (CFG.json_out, CFG.csv_out, CFG.html_out, CFG.md_out))
     has_export = any(value is not None for value in
@@ -19142,13 +19812,13 @@ def run_tool(name: str, target: str, target_type: str) -> int:
         render_board(case)
     if CFG.json_out is not None:
         _write_output(CFG.json_out,
-                      json.dumps(case_payload(case), indent=2,
+                      json.dumps(case_payload(case, stream), indent=2,
                                  default=str) + "\n")
     export_hits_csv(case)
     if CFG.html_out is not None:
         path = (OUTDIR / ".stdout.html" if CFG.html_out == "-"
                 else Path(CFG.html_out).expanduser())
-        path = export_html(case, None, path)
+        path = export_html(case, stream, path)
         if CFG.html_out == "-":
             _write_output("-", Path(path).read_text(encoding="utf-8"))
         else:
@@ -19156,7 +19826,7 @@ def run_tool(name: str, target: str, target_type: str) -> int:
     if CFG.md_out is not None:
         path = (OUTDIR / ".stdout.md" if CFG.md_out == "-"
                 else Path(CFG.md_out).expanduser())
-        path = export_markdown(case, None, path)
+        path = export_markdown(case, stream, path)
         if CFG.md_out == "-":
             _write_output("-", Path(path).read_text(encoding="utf-8"))
         else:
@@ -19456,6 +20126,12 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
                         if isinstance(result, list):
                             hits.extend(result)
 
+            elif target_type == "name":
+                if not CFG.offline:
+                    stream.phase = "name"
+                    hits.extend(await name_pass(
+                        session, target, stream, limiter))
+
             # Every type then follows what it found: an email, a published
             # name, an IP or a domain. Two bounded rounds, no guessing.
             if hits and not CFG.fast and not CFG.offline:
@@ -19480,6 +20156,7 @@ async def run_case(target, target_type, top=0, full=False, no_bundle=False,
     if previous is not None:
         stream.diff_new, stream.diff_gone = diff_hits(previous.hits, case.hits)
         stream.changes = field_changes(previous.hits, case.hits)
+    case.coverage = coverage_summary(stream)
     return case, stream
 
 
@@ -19799,7 +20476,7 @@ def next_steps(target: str, target_type: str) -> List[str]:
     return steps
 
 
-def render_board(case: Case) -> None:
+def render_board(case: Case, stream: Optional["Stream"] = None) -> None:
     clear_screen()
     if not CFG.no_banner:
         for line in BANNER:
@@ -19821,7 +20498,8 @@ def render_board(case: Case) -> None:
 
     for source in sorted(groups, key=lambda s: -max(h.confidence for _, h in groups[s])):
         print(f"  {c('36', '[' + source.upper() + ']')}")
-        for idx, hit in groups[source][:15]:
+        rows = groups[source] if CFG.all_hits else groups[source][:15]
+        for idx, hit in rows:
             pin = c("33", "*") if idx in case.pins else " "
             conf = f" {c('90', 'conf=' + str(hit.confidence))}" if hit.confidence else ""
             print(f"   {pin} [{idx:>3}] {hit.kind:<14} "
@@ -19831,6 +20509,12 @@ def render_board(case: Case) -> None:
             if hit.url:
                 print(f"        {c('34', hit.url)}")
         print()
+    if stream is not None:
+        render_coverage(stream)
+    else:
+        cached = getattr(case, "coverage", None)
+        if cached:
+            render_coverage(summary=cached)
 
 
 def pin_hit(case: Case, idx: int) -> None:
@@ -19939,6 +20623,11 @@ def case_payload(case: Case, stream: Optional[Stream] = None) -> dict:
             "duration_sec": round(stream.duration, 2),
             "reject_reasons": dict(stream.reject_reasons),
         })
+        if getattr(stream, "skipped", None):
+            stats["modules_skipped"] = dict(stream.skipped)
+        dead = len(getattr(stream, "health_skipped", []) or [])
+        if dead:
+            stats["sites_skipped_dead"] = dead
     payload = {
         "tool": "tdox",
         "version": VERSION,
@@ -21226,7 +21915,8 @@ def _site_health(conn) -> None:
         rate = 100 * int(stat["hits"]) / checked
         print(f"  {name[:24]:<24} {stat['checked']:>8} {stat['hits']:>5} "
               f"{rate:>5.0f}%  {stat['last_reason']}")
-    print("\n  blocked sites move down the queue automatically.")
+    print("\n  blocked sites move down the queue; dead sites are skipped "
+          "after 4 blocked checks (retried after 7 days).")
     _pause()
 
 
@@ -21841,6 +22531,76 @@ def doctor_command() -> int:
     return 0
 
 
+def db_stats_command() -> int:
+    if not CASE_DB.exists():
+        print(f"  no case database yet ({CASE_DB})")
+        return 0
+    conn = db_init()
+    try:
+        stats = db_stats(conn)
+    finally:
+        conn.close()
+    if CFG.json_out is not None:
+        _write_output(CFG.json_out, json.dumps(stats, indent=2) + "\n")
+        return 0
+    print(f"\n  CASE DATABASE  {stats['path']}")
+    print(f"  size           {format_bytes(stats['size_bytes'])}"
+          f"  ({stats['page_count']} pages, {stats['freelist_pages']} free)")
+    for table, row in stats["tables"].items():
+        print(f"    {table:<14} {row['rows']:>8} rows  "
+              f"{format_bytes(row['bytes']):>10}")
+    print()
+    return 0
+
+
+def compact_db_command() -> int:
+    stats = compact_db()
+    if CFG.json_out is not None:
+        _write_output(CFG.json_out, json.dumps(stats, indent=2) + "\n")
+        return 0
+    print(f"  removed {stats['removed_cache_rows']} cache rows, "
+          f"{stats['removed_cases']} old cases")
+    print(f"  database size now {format_bytes(stats['size_bytes'])} "
+          f"(freed {format_bytes(stats['freed_bytes'])})")
+    return 0
+
+
+def replay_command(case_id: str) -> int:
+    """Re-render one saved case offline, without any network call."""
+    wanted = str(case_id or "").strip()
+    if not wanted:
+        sys.stderr.write("  error: --replay needs a case id\n")
+        return 2
+    conn = db_init()
+    try:
+        try:
+            cases = load_cases(conn)
+        except sqlite3.Error as exc:
+            sys.stderr.write(f"  error: {exc}\n")
+            return 1
+    finally:
+        conn.close()
+    matches = [case for case in cases if case.case_id == wanted]
+    if not matches:
+        matches = [case for case in cases
+                   if case.case_id.lower().startswith(wanted.lower())]
+    if not matches:
+        sys.stderr.write(f"  no saved case with id {wanted}\n")
+        return 2
+    if len(matches) > 1:
+        sys.stderr.write(f"  ambiguous case id {wanted}: "
+                         + ", ".join(c.case_id for c in matches[:8])
+                         + "\n")
+        return 2
+    case = matches[0]
+    stdio = any(value == "-" for value in
+                (CFG.json_out, CFG.csv_out, CFG.html_out, CFG.md_out))
+    if not stdio:
+        render_board(case)
+    _export_single(case, None)
+    return 0
+
+
 def main(argv: Optional[Iterable[str]] = None) -> int:
     global CFG
     CFG = parse_args(argv)
@@ -21859,6 +22619,15 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     if CFG.doctor:
         return doctor_command()
+    if CFG.db_stats:
+        return db_stats_command()
+    if CFG.compact_db:
+        return compact_db_command()
+    if CFG.replay:
+        if CFG.target or CFG.input_file:
+            sys.stderr.write("\n  error: --replay does not take a target\n")
+            return 2
+        return replay_command(CFG.replay)
 
     if CFG.find_token:
         return find_token_command()
