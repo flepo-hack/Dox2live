@@ -12,12 +12,14 @@ target from other accounts. An IP row shows published addresses; a
 geolocated city is labelled a network estimate, never a street address. `--dossier` shows the
 card alone in a few seconds. An **exposure block** shows leaked records,
 breach sources, exposed data classes and infostealer logs. `--tool leaks`
-runs only the leak checks. `--trace` follows a chain from one clue to the
-next: username -> Telegram -> email -> mail domain -> IP.
+runs only the leak checks. `--tool csint` is the closed-source exposure
+layer: breach listings, infostealer records and IP blocklists from public
+or officially keyed APIs, never leaked passwords. `--trace` follows a chain
+from one clue to the next: username -> Telegram -> email -> mail domain -> IP.
 
 - 144 bundled sites, fast first run.
 - 5,191 unique sites with `--full` (4,930 without WhatsMyName).
-- 68 single-run modules with `--tool` (including `facebook`, `instagram`,
+- 69 single-run modules with `--tool` (including `facebook`, `instagram`,
   `snapchat` and `twitter`/`x`).
 - 10 target types, no paid data, no account, no quota.
 - Every hit is probed twice with impossible usernames. A site that reports
@@ -176,6 +178,9 @@ python3 Tdox.py alice --trace
 python3 Tdox.py alice --trace --deep
 python3 Tdox.py alice --tool leaks
 python3 Tdox.py me@example.com --tool leaks
+python3 Tdox.py alice --tool csint
+python3 Tdox.py adobe.com --tool csint
+python3 Tdox.py 8.8.8.8 --tool csint
 python3 Tdox.py alice --tool identity
 python3 Tdox.py alice --tool github
 python3 Tdox.py spotify --tool spotify
@@ -375,6 +380,26 @@ connection id, not the display name.
   65-module phone-name search built on paid records. It matches the public
   parts and keeps every claim sourced.
 
+## CSINT exposure layer
+
+`--tool csint TARGET` (alias `exposure`) is the closed-source intelligence
+side: breach and infostealer indexes that publish metadata through public
+or officially keyed APIs. TDOX does not buy or bundle leaked corpora, does
+not return passwords or raw leaked records, and does not use logins,
+paywalls or captcha bypasses.
+
+- email: XposedOrNot, LeakCheck public, Hudson Rock and HIBP (when
+  `HIBP_API_KEY` is set);
+- username: LeakCheck public and Hudson Rock, marked `same handle, not
+  proof`;
+- domain: LeakCheck public and the public HIBP breach list for that domain
+  (breach names, dates, record counts and data classes, no API key);
+- ip: Hudson Rock infostealer records for the address (`same IP, not proof
+  of the person`, masked logins and passwords dropped, private IPs never
+  sent) plus Spamhaus and SpamCop blocklists.
+
+`--tool leaks` uses the same checks for username, email and domain.
+
 ## Toolbox
 
 Each module runs alone on a matching target. No registry, no grid, fast:
@@ -397,8 +422,8 @@ Modules: `identity`, `email`, `domain`, `leaks`, `hibp`, `github`,
 `dockerhub`, `npm`, `pypi`, `telegram`, `tsearch`,
 `hackernews`, `reddit`, `stackoverflow`, `lichess`, `chesscom`, `steam`,
 `roblox`, `keybase`, `mastodon`, `bluesky`, `youtube`, `wayback`,
-`gravatar`, `emailrep`, `xposedornot`, `leakcheck`, `hudsonrock`, `mx`,
-`dns`, `rdap`, `crtsh`,
+`gravatar`, `emailrep`, `xposedornot`, `leakcheck`, `hudsonrock`, `csint`
+(`exposure` is an alias), `mx`, `dns`, `rdap`, `crtsh`,
 `ip`, `dnsbl`, `ptr`, `phone`, `wallet`, `url`, `spotify`, `tiktok`,
 `dmarc`, `trace`, `headers`, `securitytxt`, `urlscan`, `mentions`, `kick`,
 `minecraft`, `devto`, `codeforces`, `leetcode`, `huggingface`, `crates`,
@@ -923,6 +948,26 @@ the terminal report.
   `main` is a stub, and never runs `pip --user` inside a venv. The README has
   copy-paste blocks, so no `sh` step is needed.
 
+## What v83 adds
+
+- **CSINT exposure layer.** `--tool csint TARGET` (alias `exposure`) checks
+  username, email, domain and IP targets against the exposure sources
+  TDOX can legally use: XposedOrNot, LeakCheck public, Hudson Rock, HIBP
+  and the Spamhaus/SpamCop blocklists.
+- **HIBP domain breaches.** A domain scan now lists the breaches HIBP
+  publishes for that domain (names, dates, record counts and data
+  classes) without an API key. Domain rows never fetch account or paste
+  contents. `--tool leaks` for a domain includes the same list.
+- **Infostealer IP records.** `--tool csint 8.8.8.8` reads Hudson Rock
+  infostealer records seen with that public IP: machine name, OS, family,
+  Windows user, saved-login count and date. The masked logins and
+  passwords that the API returns are dropped; the row is marked
+  `same IP, not proof of the person`, and private IPs are never sent.
+- **Honest CSINT boundary.** No leaked corpora, no password values, no
+  SSN/passport/bank lookups and no login, paywall or captcha bypass. A
+  closed-source record is only included when a public free API or an
+  official key (`HIBP_API_KEY`) returns it.
+
 ## What v82 adds
 
 - **IP and location on the identity card.** The card has its own `ip`
@@ -1277,7 +1322,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1230 tests cover source paths, tiers, similar-handle scoring, stricter
+1242 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1366,4 +1411,6 @@ start menu and the direct social choices inside the new-investigation
 screen. v80 covers Discord guild-badge resolution through the public
 widget/invite endpoints, VaultCord's public Discord username index, and
 Telegram post emails in the identity card, clusters and entity graph,
-and the soft-404 placeholder filter.
+and the soft-404 placeholder filter. v83 covers the CSINT tool routing,
+HIBP domain breach parsing, Hudson Rock IP records with masked secrets
+dropped, private-IP rejection and the domain leak-pass wiring.

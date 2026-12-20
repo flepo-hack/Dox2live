@@ -67,7 +67,7 @@ except ImportError:  # pragma: no cover - optional dependency
     phonenumbers = None
 
 VERSION = "44.0"
-BUILD = "2026-12-18T16:15:00Z"
+BUILD = "2026-12-20T15:30:00Z"
 
 # --------------------------------------------------------------------------
 # configuration
@@ -16698,6 +16698,36 @@ def parse_xposed(data: Any) -> dict:
     return out
 
 
+def parse_hibp_breaches(data: Any) -> List[dict]:
+    """Rows from the public HIBP breach list, reduced to safe metadata."""
+    if not isinstance(data, list):
+        return []
+    out: List[dict] = []
+    seen = set()
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("Name") or row.get("Title") or "").strip()[:60]
+        key = name.lower()
+        if not name or key in seen:
+            continue
+        seen.add(key)
+        fields: List[str] = []
+        for item in row.get("DataClasses") or []:
+            if isinstance(item, str) and item and item not in fields:
+                fields.append(item[:40])
+        try:
+            pwn = max(0, int(row.get("PwnCount") or 0))
+        except (TypeError, ValueError):
+            pwn = 0
+        out.append({"name": name,
+                    "domain": str(row.get("Domain") or "")[:80],
+                    "date": str(row.get("BreachDate") or "")[:10],
+                    "records": pwn,
+                    "fields": fields[:12]})
+    return out
+
+
 def dnsbl_reason(values: Any) -> str:
     """Spamhaus or SpamCop reason from the returned A records."""
     for value in values or []:
@@ -16873,6 +16903,60 @@ async def hibp_check(session, email, stream):
     return hits
 
 
+async def hibp_domain_breaches(session, domain, stream):
+    """Breaches publicly listed for a domain by Have I Been Pwned.
+
+    The domain filter needs no API key and returns breach metadata only:
+    names, dates, record counts and data classes. No account or paste
+    contents are requested.
+    """
+    host = str(domain or "").strip().lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if not DOMAIN_RE.fullmatch(host):
+        return []
+    page = await fetch_page(
+        session, "GET", "https://haveibeenpwned.com/api/v3/breaches",
+        headers=HEADERS, params={"domain": host}, timeout=25)
+    if page.error or page.status != 200:
+        return []
+    try:
+        data = json.loads(page.body)
+    except PARSE_ERRORS:
+        return []
+    rows = parse_hibp_breaches(data)
+    if not rows:
+        return []
+    fields: List[str] = []
+    for row in rows:
+        for item in row["fields"]:
+            if item not in fields:
+                fields.append(item)
+    hits: List[Hit] = []
+    summary = Hit("hibp-domain", "exposure",
+                  f"{len(rows)} domain breach(es)",
+                  detail="fields=" + ",".join(fields[:8]),
+                  url="https://haveibeenpwned.com/", confidence=90,
+                  extra={"domain": host, "breaches": len(rows),
+                         "fields": fields[:12],
+                         "sources": [row["name"] for row in rows]})
+    await stream.emit(summary)
+    hits.append(summary)
+    for row in rows[:20]:
+        detail = f"breach date {row['date'] or '?'}"
+        if row["records"]:
+            detail += f"  records={row['records']}"
+        hit = Hit("hibp-domain", "breach", row["name"], detail=detail,
+                  url="https://haveibeenpwned.com/", confidence=90,
+                  extra={"domain": row["domain"] or host,
+                         "pwn_count": row["records"],
+                         "fields": row["fields"],
+                         "breach_date": row["date"]})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
+
+
 async def leaks_pass(session, target, stream, limiter=None):
     if EMAIL_RE.fullmatch(target):
         jobs = [
@@ -16882,7 +16966,8 @@ async def leaks_pass(session, target, stream, limiter=None):
             hibp_check(session, target, stream),
         ]
     elif DOMAIN_RE.fullmatch(target):
-        jobs = [leakcheck(session, target, stream)]
+        jobs = [leakcheck(session, target, stream),
+                hibp_domain_breaches(session, target, stream)]
     else:
         jobs = [username_leaks(session, target, stream)]
     hits: List[Hit] = []
@@ -16890,6 +16975,81 @@ async def leaks_pass(session, target, stream, limiter=None):
         if isinstance(result, list):
             hits.extend(item for item in result if isinstance(item, Hit))
     return hits
+
+
+async def hudson_rock_ip(session, ip, stream):
+    """Infostealer records whose infected machine used this public IP.
+
+    The free Hudson Rock API returns masked logins and passwords. TDOX keeps
+    only counts and machine metadata, never the masked values, and marks the
+    row as shared-IP evidence, not proof of the person behind the address.
+    """
+    try:
+        address = ipaddress.ip_address(str(ip or "").strip())
+    except ValueError:
+        return []
+    if not address.is_global:
+        return []
+    ip = str(address)
+    data = await _json_page(
+        session,
+        "https://cavalier.hudsonrock.com/api/json/v2/osint-tools/"
+        "search-by-ip", params={"ip": ip}, timeout=25)
+    rows = data.get("stealers") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    hits: List[Hit] = []
+    for row in rows[:10]:
+        info = stealer_summary(row)
+        if info is None:
+            continue
+        parts = []
+        if info["family"]:
+            parts.append(f"family={info['family']}")
+        if info["os"]:
+            parts.append(f"os={info['os']}")
+        if info["windows_user"]:
+            parts.append(f"windows-user={info['windows_user']}")
+        if info["services"]:
+            parts.append(f"saved-logins={info['services']}")
+        if info["date"]:
+            parts.append(f"date={info['date']}")
+        hit = Hit("hudsonrock", "infostealer",
+                  info["computer"] or "infected machine",
+                  detail=("  ".join(parts) or "infostealer record")
+                  + "  same IP, not proof of the person",
+                  confidence=80,
+                  extra={"ip": ip, "attribution": "weak_ip",
+                         "ip_shared": True, **info})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
+
+
+async def csint_pass(session, target, stream, limiter=None):
+    """Exposure checks across public and officially licensed sources.
+
+    This is the closed-source intelligence (CSINT) side of TDOX: breach
+    listings, infostealer records and IP blocklists reachable through public
+    or keyed official APIs. It never returns passwords, raw leaked records
+    or data that needs a login, paywall or captcha bypass.
+    """
+    try:
+        address = ipaddress.ip_address(str(target or "").strip())
+    except ValueError:
+        address = None
+    if address is not None:
+        if not address.is_global:
+            return []
+        hits: List[Hit] = []
+        for result in await asyncio.gather(
+                hudson_rock_ip(session, str(address), stream),
+                dnsbl_check(session, str(address), stream),
+                return_exceptions=True):
+            if isinstance(result, list):
+                hits.extend(item for item in result if isinstance(item, Hit))
+        return hits
+    return await leaks_pass(session, target, stream, limiter)
 
 
 async def dnsbl_check(session, ip, stream, limiter=None):
@@ -18680,6 +18840,9 @@ TOOLKIT: Dict[str, dict] = {
     "leaks": {"kinds": ("username", "email", "domain"),
               "help": "breach, paste and infostealer exposure",
               "func": lambda s, t, st, l: leaks_pass(s, t, st, l)},
+    "csint": {"kinds": ("username", "email", "domain", "ip"),
+              "help": "exposure intel: breaches, stealer logs, blocklists",
+              "func": lambda s, t, st, l: csint_pass(s, t, st, l)},
     "hibp": {"kinds": ("email",), "help": "HIBP (needs HIBP_API_KEY)",
              "func": lambda s, t, st, l: hibp_check(s, t, st)},
     "mx": {"kinds": ("email",), "help": "Mail exchanger records",
@@ -18719,7 +18882,8 @@ TOOLKIT: Dict[str, dict] = {
 
 TOOL_ALIASES = {"x": "twitter", "fb": "facebook", "ig": "instagram",
                 "insta": "instagram", "snap": "snapchat",
-                "tg": "telegram", "mail": "email"}
+                "tg": "telegram", "mail": "email",
+                "exposure": "csint"}
 
 
 def _tool_key(name: str) -> str:
