@@ -948,6 +948,25 @@ the terminal report.
   `main` is a stub, and never runs `pip --user` inside a venv. The README has
   copy-paste blocks, so no `sh` step is needed.
 
+## What v84 adds
+
+- **API keys in config.json.** Keys can live in `~/.tdox/config.json`
+  (`github_token`, `hibp_api_key`, `urlscan_api_key`, `emailrep_api_key`,
+  `steam_api_key`, `riot_api_key`) or in the matching environment variable
+  (`GITHUB_TOKEN`, `HIBP_API_KEY`, `URLSCAN_API_KEY`, `EMAILREP_API_KEY`,
+  `STEAM_API_KEY`, `RIOT_API_KEY`). The environment wins when both are
+  set. `--doctor` shows set/not set without printing values. No keys ship
+  with TDOX; the tool never extracts keys from other services.
+- **HIBP keyed exposure.** With `HIBP_API_KEY`, an email check also lists
+  public pastes and stealer-log websites (domains only; HIBP never returns
+  passwords). `--tool hibp` runs breaches, pastes and stealer logs
+  together; `--tool csint` and `--tool leaks` include them too.
+- **URLScan key.** `URLSCAN_API_KEY` (config `urlscan_api_key`) is sent as
+  the `API-Key` header, which raises the public rate limit.
+- **One key source for everything.** GitHub, Steam, Riot, EmailRep, URLScan
+  and HIBP lookups read the same helper, so a key in config.json works
+  everywhere.
+
 ## What v83 adds
 
 - **CSINT exposure layer.** `--tool csint TARGET` (alias `exposure`) checks
@@ -1224,7 +1243,13 @@ escapes table pipes. CSV keeps one row per hit.
   "categories": ["code", "social"],
   "fast": false,
   "quiet": false,
-  "webhook": "https://example/hook"
+  "webhook": "https://example/hook",
+  "github_token": "",
+  "hibp_api_key": "",
+  "urlscan_api_key": "",
+  "emailrep_api_key": "",
+  "steam_api_key": "",
+  "riot_api_key": ""
 }
 ```
 
@@ -1234,8 +1259,13 @@ Precedence: command line, then environment, then the file. Environment:
 `TDOX_CATEGORIES`, `TDOX_INCLUDE`, `TDOX_EXCLUDE`, `TDOX_DATA_DIR`,
 `TDOX_WEBHOOK`, `TDOX_OFFLINE`, `TDOX_QUIET`, `TDOX_VERBOSE`,
 `TDOX_STRICT`, `DISCORD_USER_TOKEN`, `SPOTIFY_TOKEN`, `GITHUB_TOKEN`,
-`HIBP_API_KEY`, `EMAILREP_API_KEY`, `STEAM_API_KEY`, `STEAM_COOKIE`,
-`RIOT_API_KEY`, `RIOT_REGION` (default `europe`).
+`HIBP_API_KEY`, `URLSCAN_API_KEY`, `EMAILREP_API_KEY`, `STEAM_API_KEY`,
+`STEAM_COOKIE`, `RIOT_API_KEY`, `RIOT_REGION` (default `europe`).
+For API keys the environment wins over `config.json` (`github_token`,
+`hibp_api_key`, `urlscan_api_key`, `emailrep_api_key`, `steam_api_key`,
+`riot_api_key`). Keys are never printed: `--doctor` shows `set` or
+`not set`. No key ships with TDOX; keep `config.json` at mode 600 when it
+holds keys. The tool does not extract keys from other services.
 The Steam key is free and only unlocks the friends list. The profile, old
 names, groups and commenters need no key. `STEAM_COOKIE` is your own
 `steamcommunity.com` cookie; it reads the friends page that Steam shows to
@@ -1322,7 +1352,7 @@ values. Hudson Rock returns masked IPs and masked passwords.
 python3 -m unittest discover -s tests -v
 ```
 
-1242 tests cover source paths, tiers, similar-handle scoring, stricter
+1258 tests cover source paths, tiers, similar-handle scoring, stricter
 value checks, the new sources, signal parsing, verification, bot walls,
 catch-all probes,
 the cache key, token handling, Discord risk flags and the missing-profile
@@ -1413,4 +1443,6 @@ widget/invite endpoints, VaultCord's public Discord username index, and
 Telegram post emails in the identity card, clusters and entity graph,
 and the soft-404 placeholder filter. v83 covers the CSINT tool routing,
 HIBP domain breach parsing, Hudson Rock IP records with masked secrets
-dropped, private-IP rejection and the domain leak-pass wiring.
+dropped, private-IP rejection and the domain leak-pass wiring. v84 covers
+API key config and environment precedence, keyed HIBP pastes and stealer
+logs, the URLScan key header and the paste count in the exposure block.

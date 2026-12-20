@@ -67,7 +67,7 @@ except ImportError:  # pragma: no cover - optional dependency
     phonenumbers = None
 
 VERSION = "44.0"
-BUILD = "2026-12-20T15:30:00Z"
+BUILD = "2026-12-20T17:30:00Z"
 
 # --------------------------------------------------------------------------
 # configuration
@@ -115,6 +115,12 @@ _CONFIG_FIELDS = {
     "categories": list,
     "include": list,
     "exclude": list,
+    "github_token": str,
+    "hibp_api_key": str,
+    "urlscan_api_key": str,
+    "emailrep_api_key": str,
+    "steam_api_key": str,
+    "riot_api_key": str,
 }
 
 _ENV_FIELDS = {
@@ -203,9 +209,44 @@ class Config:
     update: bool = False
     check_update: bool = False
     auto_update: Optional[str] = None
+    github_token: Optional[str] = None
+    hibp_api_key: Optional[str] = None
+    urlscan_api_key: Optional[str] = None
+    emailrep_api_key: Optional[str] = None
+    steam_api_key: Optional[str] = None
+    riot_api_key: Optional[str] = None
 
 
 CFG = Config()
+
+# API keys: environment first, then the matching config.json field.
+API_KEY_ENV = {
+    "github": ("GITHUB_TOKEN", "github_token"),
+    "hibp": ("HIBP_API_KEY", "hibp_api_key"),
+    "urlscan": ("URLSCAN_API_KEY", "urlscan_api_key"),
+    "emailrep": ("EMAILREP_API_KEY", "emailrep_api_key"),
+    "steam": ("STEAM_API_KEY", "steam_api_key"),
+    "riot": ("RIOT_API_KEY", "riot_api_key"),
+}
+
+
+def api_key(service: str) -> str:
+    """A service key from the environment first, then config.json.
+
+    config.json is ~/.tdox/config.json (or --config / TDOX_CONFIG). Keys
+    are never printed by the tool.
+    """
+    env_name, field_name = API_KEY_ENV.get(str(service or "").lower(),
+                                           ("", ""))
+    if not env_name:
+        return ""
+    value = str(os.environ.get(env_name) or "").strip()
+    if value:
+        return value
+    value = str(getattr(CFG, field_name, None) or "").strip()
+    if value.lower() in ("none", "null"):
+        return ""
+    return value
 
 # Network and parse errors that a lookup may ignore. Program bugs such as
 # KeyError or AttributeError are not in these tuples, so they stay visible.
@@ -330,6 +371,9 @@ def _defaults() -> Dict[str, Any]:
         "update": False, "check_update": False, "auto_update": None,
         "phone_region": None, "config_path": "", "strict": True,
         "find_token": False, "save_token": None, "forget_token": False,
+        "github_token": None, "hibp_api_key": None,
+        "urlscan_api_key": None, "emailrep_api_key": None,
+        "steam_api_key": None, "riot_api_key": None,
     }
 
 
@@ -504,7 +548,7 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
     values = _defaults()
     raw = _read_config(Path(config_path))
     for key, kind in _CONFIG_FIELDS.items():
-        if key in raw:
+        if key in raw and raw[key] is not None:
             try:
                 values[key] = _coerce(raw[key], kind)
             except (TypeError, ValueError):
@@ -4967,7 +5011,7 @@ async def _steam_friend_hits(session, players: List[dict], stream,
 
 async def steam_friends(session, steam_id: str, stream, limiter=None):
     """Friends need STEAM_API_KEY. Without it Steam keeps the list private."""
-    key = os.environ.get("STEAM_API_KEY")
+    key = api_key("steam")
     if not key:
         return []
     data = await _json_page(
@@ -5206,7 +5250,7 @@ async def steam_full(session, target, stream, limiter=None):
     if not friends:
         friends = await steam_friends_public(session, steam_id, stream,
                                              limiter)
-    if not friends and not (os.environ.get("STEAM_API_KEY")
+    if not friends and not (api_key("steam")
                             or os.environ.get("STEAM_COOKIE")):
         _steam_note("friend list needs STEAM_API_KEY or STEAM_COOKIE; "
                     "the rest of the profile is public", stream)
@@ -7277,7 +7321,7 @@ async def riot_connection_lookup(session, ctype, name, cid, stream,
     """Public Riot ID from a Discord connection. Uses RIOT_API_KEY if set."""
     info = parse_riot_connection(name, cid)
     game, tag = info["game_name"], info["tag_line"]
-    key = os.environ.get("RIOT_API_KEY", "").strip()
+    key = api_key("riot")
     if key and game and tag:
         regions = []
         for region in (os.environ.get("RIOT_REGION", "europe"),
@@ -8580,7 +8624,7 @@ async def github_profile_html(session, username, stream, limiter=None):
 
 async def github_full(session, username, stream, limiter=None):
     gh_headers = {**HEADERS, "Accept": "application/vnd.github+json"}
-    gh_token = os.environ.get("GITHUB_TOKEN")
+    gh_token = api_key("github")
     if gh_token:
         gh_headers["Authorization"] = f"Bearer {gh_token}"
     data = await _json_page(
@@ -11427,9 +11471,13 @@ async def urlscan_domain(session, domain, stream, limiter=None):
     domain = str(domain or "").strip().lower()
     if not DOMAIN_RE.fullmatch(domain):
         return []
+    headers = HEADERS
+    key = api_key("urlscan")
+    if key:
+        headers = {**HEADERS, "API-Key": key}
     data = await _json_page(
         session, "https://urlscan.io/api/v1/search/",
-        params={"q": f"domain:{domain}", "size": 20},
+        params={"q": f"domain:{domain}", "size": 20}, headers=headers,
         limiter=limiter, timeout=25)
     parsed = parse_urlscan(data, domain)
     if not parsed["scans"]:
@@ -11566,7 +11614,7 @@ async def github_email_commits(session, email, limiter=None) -> dict:
     """Exact author-email matches from GitHub's public commit search."""
     headers = {**HEADERS,
                "Accept": "application/vnd.github.cloak-preview+json"}
-    token = os.environ.get("GITHUB_TOKEN")
+    token = api_key("github")
     if token:
         headers["Authorization"] = f"Bearer {token}"
     data = await _json_page(
@@ -11579,7 +11627,7 @@ async def github_email_commits(session, email, limiter=None) -> dict:
 async def github_email_search(session, email, stream, limiter=None):
     """Resolve an email through exact public commits, then the user index."""
     headers = {**HEADERS, "Accept": "application/vnd.github+json"}
-    token = os.environ.get("GITHUB_TOKEN")
+    token = api_key("github")
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
@@ -11711,7 +11759,7 @@ async def person_name_search(session, name, stream, limiter=None):
     if not wanted or not needle:
         return []
     headers = {**HEADERS, "Accept": "application/vnd.github+json"}
-    token = os.environ.get("GITHUB_TOKEN")
+    token = api_key("github")
     if token:
         headers["Authorization"] = f"Bearer {token}"
     data = await _json_page(
@@ -15573,7 +15621,7 @@ async def follow_bio_links(session, hits, stream, limiter=None,
 async def emailrep_check(session, email, stream, limiter=None):
     # EmailRep needs a key now. Without one, skip the call instead of
     # showing a silent 404 as a clean result.
-    key = os.environ.get("EMAILREP_API_KEY")
+    key = api_key("emailrep")
     if not key:
         return []
     data = await _json_page(
@@ -16757,9 +16805,11 @@ def exposure_summary(case: Case) -> dict:
     weak_reported = 0
     stealers = 0
     weak_stealers = 0
+    pastes = 0
+    weak_pastes = 0
     found = False
     for hit in case.hits:
-        if hit.kind not in ("breach", "infostealer", "exposure"):
+        if hit.kind not in ("breach", "infostealer", "exposure", "paste"):
             continue
         found = True
         extra = hit.extra or {}
@@ -16769,6 +16819,11 @@ def exposure_summary(case: Case) -> dict:
                 weak_stealers += 1
             else:
                 stealers += 1
+        if hit.kind == "paste":
+            if weak:
+                weak_pastes += 1
+            else:
+                pastes += 1
         if hit.kind == "breach" and hit.title:
             bucket = weak_sources if weak else sources
             if hit.title not in bucket:
@@ -16804,9 +16859,11 @@ def exposure_summary(case: Case) -> dict:
             records = max(records, count)
     return {"found": found, "records": records,
             "breaches": max(len(sources), reported_breaches),
-            "stealers": stealers, "weak_records": weak_records,
+            "stealers": stealers, "pastes": pastes,
+            "weak_records": weak_records,
             "weak_breaches": max(len(weak_sources), weak_reported),
-            "weak_stealers": weak_stealers, "sources": sources[:12],
+            "weak_stealers": weak_stealers, "weak_pastes": weak_pastes,
+            "sources": sources[:12],
             "weak_sources": weak_sources[:12], "fields": fields[:12],
             "weak_fields": weak_fields[:12]}
 
@@ -16862,8 +16919,8 @@ async def username_leaks(session, username, stream):
 
 
 async def hibp_check(session, email, stream):
-    """Have I Been Pwned, only when the user sets HIBP_API_KEY."""
-    key = os.environ.get("HIBP_API_KEY")
+    """Have I Been Pwned, only when the user sets an HIBP key."""
+    key = api_key("hibp")
     if not key:
         return []
     page = await fetch_page(
@@ -16900,6 +16957,118 @@ async def hibp_check(session, email, stream):
                            detail="fields=" + ",".join(fields[:8]),
                            url="https://haveibeenpwned.com/", confidence=95,
                            extra={"fields": fields, "breaches": len(hits)}))
+    return hits
+
+
+async def hibp_pastes(session, email, stream):
+    """Public paste sites that list an email (needs an HIBP key)."""
+    key = api_key("hibp")
+    if not key:
+        return []
+    page = await fetch_page(
+        session, "GET",
+        "https://haveibeenpwned.com/api/v3/pasteaccount/"
+        + quote(email, safe=""),
+        headers={**HEADERS, "hibp-api-key": key,
+                 "Accept": "application/json"}, timeout=25)
+    if page.error or page.status != 200:
+        return []
+    try:
+        rows = json.loads(page.body)
+    except PARSE_ERRORS:
+        return []
+    if not isinstance(rows, list):
+        return []
+    sources: List[str] = []
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        source = str(row.get("Source") or "").strip()[:40]
+        if not source:
+            continue
+        if source not in sources:
+            sources.append(source)
+        items.append({"source": source,
+                      "date": str(row.get("Date") or "")[:10]})
+    if not items:
+        return []
+    hits: List[Hit] = [Hit("hibp-paste", "exposure",
+                           f"{len(items)} paste(s)",
+                           detail="sites=" + ",".join(sources[:6]),
+                           url="https://haveibeenpwned.com/", confidence=85,
+                           extra={"fields": ["paste"],
+                                  "pastes": len(items),
+                                  "paste_sources": sources[:12]})]
+    await stream.emit(hits[0])
+    for item in items[:10]:
+        hit = Hit("hibp-paste", "paste", item["source"],
+                  detail=(f"paste date {item['date']}" if item["date"]
+                          else "public paste"),
+                  url="https://haveibeenpwned.com/", confidence=85,
+                  extra={"paste": item["source"], "email": email})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
+
+
+async def hibp_stealer_domains(session, email, stream):
+    """HIBP stealer-log websites for an email (needs an HIBP key).
+
+    The API returns only website domains where the address appeared in an
+    infostealer log. It never returns passwords or log lines.
+    """
+    key = api_key("hibp")
+    if not key:
+        return []
+    page = await fetch_page(
+        session, "GET",
+        "https://haveibeenpwned.com/api/v3/stealerlogsbyemail/"
+        + quote(email, safe=""),
+        headers={**HEADERS, "hibp-api-key": key,
+                 "Accept": "application/json"}, timeout=25)
+    if page.error or page.status != 200:
+        return []
+    try:
+        rows = json.loads(page.body)
+    except PARSE_ERRORS:
+        return []
+    domains: List[str] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, str):
+            continue
+        value = row.strip().lower()[:80]
+        if value and value not in domains:
+            domains.append(value)
+    if not domains:
+        return []
+    hits: List[Hit] = [Hit("hibp-stealer", "exposure",
+                           f"{len(domains)} stealer-log site(s)",
+                           detail="sites=" + ",".join(domains[:8]),
+                           url="https://haveibeenpwned.com/", confidence=95,
+                           extra={"fields": ["website domains"],
+                                  "stealer_sites": len(domains)})]
+    await stream.emit(hits[0])
+    for value in domains[:20]:
+        hit = Hit("hibp-stealer", "infostealer", value,
+                  detail="website domain in a stealer log",
+                  url="https://haveibeenpwned.com/", confidence=95,
+                  extra={"email": email, "domain": value})
+        await stream.emit(hit)
+        hits.append(hit)
+    return hits
+
+
+async def hibp_full(session, email, stream):
+    """All HIBP checks for one email: breaches, pastes, stealer logs."""
+    hits: List[Hit] = []
+    for result in await asyncio.gather(
+            hibp_check(session, email, stream),
+            hibp_pastes(session, email, stream),
+            hibp_stealer_domains(session, email, stream),
+            return_exceptions=True):
+        if isinstance(result, list):
+            hits.extend(item for item in result if isinstance(item, Hit))
     return hits
 
 
@@ -16964,6 +17133,8 @@ async def leaks_pass(session, target, stream, limiter=None):
             leakcheck(session, target, stream),
             hudson_rock(session, target, stream),
             hibp_check(session, target, stream),
+            hibp_pastes(session, target, stream),
+            hibp_stealer_domains(session, target, stream),
         ]
     elif DOMAIN_RE.fullmatch(target):
         jobs = [leakcheck(session, target, stream),
@@ -17241,7 +17412,7 @@ async def github_identity(session, username, stream, limiter=None):
     SSH keys and the author name/email inside public commits."""
     hits: List[Hit] = []
     gh_headers = {**HEADERS, "Accept": "application/vnd.github+json"}
-    token = os.environ.get("GITHUB_TOKEN")
+    token = api_key("github")
     if token:
         gh_headers["Authorization"] = f"Bearer {token}"
     base = "https://api.github.com/users/" + quote(username, safe="")
@@ -17487,6 +17658,8 @@ async def identity_pass_email(session, email, stream, limiter=None):
         leakcheck(session, email, stream),
         hudson_rock(session, email, stream),
         hibp_check(session, email, stream),
+        hibp_pastes(session, email, stream),
+        hibp_stealer_domains(session, email, stream),
     ]
     hits: List[Hit] = []
     for result in await asyncio.gather(*jobs, return_exceptions=True):
@@ -18410,6 +18583,9 @@ def render_exposure(case: Case) -> None:
     if summary.get("stealers"):
         bits.append(f"{summary['stealers']} "
                     f"{_plural(summary['stealers'], 'stealer log')}")
+    if summary.get("pastes"):
+        bits.append(f"{summary['pastes']} "
+                    f"{_plural(summary['pastes'], 'paste')}")
     if bits:
         print(f"  {c('31', 'EXPOSURE')}  {c('1', ' · '.join(bits))}")
     else:
@@ -18843,8 +19019,9 @@ TOOLKIT: Dict[str, dict] = {
     "csint": {"kinds": ("username", "email", "domain", "ip"),
               "help": "exposure intel: breaches, stealer logs, blocklists",
               "func": lambda s, t, st, l: csint_pass(s, t, st, l)},
-    "hibp": {"kinds": ("email",), "help": "HIBP (needs HIBP_API_KEY)",
-             "func": lambda s, t, st, l: hibp_check(s, t, st)},
+    "hibp": {"kinds": ("email",),
+             "help": "HIBP breaches, pastes, stealer logs (needs key)",
+             "func": lambda s, t, st, l: hibp_full(s, t, st)},
     "mx": {"kinds": ("email",), "help": "Mail exchanger records",
            "func": lambda s, t, st, l: email_full(s, t, st, l)},
     "dns": {"kinds": ("domain",), "help": "A, AAAA, MX, NS and TXT",
@@ -19905,6 +20082,8 @@ def export_markdown(case: Case, stream: Optional[Stream] = None,
             lines.append(f"- breach sources: {exposure['breaches']}")
         if exposure.get("stealers"):
             lines.append(f"- infostealer logs: {exposure['stealers']}")
+        if exposure.get("pastes"):
+            lines.append(f"- pastes: {exposure['pastes']}")
         if exposure.get("fields"):
             lines.append("- data classes: " +
                          ", ".join(exposure["fields"][:10]))
@@ -20118,7 +20297,8 @@ def export_html(case: Case, stream: Optional[Stream] = None,
         chips = []
         for value, label in ((exposure.get("records"), "leaked record"),
                              (exposure.get("breaches"), "breach source"),
-                             (exposure.get("stealers"), "stealer log")):
+                             (exposure.get("stealers"), "stealer log"),
+                             (exposure.get("pastes"), "paste")):
             if value:
                 chips.append(f"<div class=card><b>{value}</b>"
                              f"<span>{esc(_plural(value, label))}</span></div>")
@@ -21611,8 +21791,15 @@ def doctor_command() -> int:
                         ("spotify token", SPOTIFY_TOKEN_FILE),
                         ("spotify key", SPOTIFY_KEY_FILE)):
         row(label, True, "saved" if path.exists() else "not saved (optional)")
-    row("steam key", True, "set" if os.environ.get("STEAM_API_KEY")
+    row("steam key", True, "set" if api_key("steam")
         else "not set (optional; friends need it or STEAM_COOKIE)")
+    for label, service in (("github key", "github"),
+                           ("hibp key", "hibp"),
+                           ("urlscan key", "urlscan"),
+                           ("emailrep key", "emailrep"),
+                           ("riot key", "riot")):
+        row(label, True, "set" if api_key(service)
+            else "not set (optional)")
     row("steam cookie", True, "set" if os.environ.get("STEAM_COOKIE")
         else "not set (optional; reads the friends page)")
     updater = read_updater_state()
